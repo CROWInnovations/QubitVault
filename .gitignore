@@ -1,0 +1,30 @@
+# .NET build outputs & caches
+[Bb]in/
+[Oo]bj/
+[Dd]ist/
+TestResults/
+*.user
+*.suo
+*.pdb
+*.cache
+
+# OS & editor metadata
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+Desktop.ini
+
+# Secrets, keys, local vaults & large models (OPSEC policy)
+.env
+.env.*
+*.pem
+*.pfx
+*.p12
+*.key
+*.jks
+*.keystore
+*.priv.json
+.pqc_usb_vault/
+**/*.gguf

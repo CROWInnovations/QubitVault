@@ -1,0 +1,490 @@
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.IO.Compression;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+internal static class QubitVaultSetupProgram
+{
+    private const string MagicFooter = "QVSETUP2";
+    private const string UninstallRegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\QubitVault";
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateHardLink(string lpFileName, string lpExistingFileName, IntPtr lpSecurityAttributes);
+
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        bool silent = false;
+        bool uninstall = false;
+        bool registerShell = true;
+        bool addToPath = true;
+        bool createShortcuts = true;
+        bool startWatcher = false;
+        string installDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Programs",
+            "QubitVault");
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            string a = args[i];
+            if (a.Equals("--silent", StringComparison.OrdinalIgnoreCase) || a.Equals("/S", StringComparison.OrdinalIgnoreCase))
+                silent = true;
+            else if (a.Equals("--uninstall", StringComparison.OrdinalIgnoreCase) || a.Equals("/UNINSTALL", StringComparison.OrdinalIgnoreCase))
+                uninstall = true;
+            else if (a.Equals("--no-registry", StringComparison.OrdinalIgnoreCase))
+            {
+                registerShell = false;
+                startWatcher = false;
+            }
+            else if (a.Equals("--start-watcher", StringComparison.OrdinalIgnoreCase))
+                startWatcher = true;
+            else if (a.Equals("--no-watcher", StringComparison.OrdinalIgnoreCase))
+                startWatcher = false;
+            else if (a.Equals("--no-path", StringComparison.OrdinalIgnoreCase))
+                addToPath = false;
+            else if (a.Equals("--no-shortcuts", StringComparison.OrdinalIgnoreCase))
+                createShortcuts = false;
+            else if (a.Equals("--install-dir", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                installDir = Path.GetFullPath(args[++i]);
+        }
+
+        if (uninstall && silent)
+        {
+            PerformUninstall(installDir, registerShell, createShortcuts);
+            return 0;
+        }
+
+        if (silent)
+        {
+            PerformInstall(installDir, registerShell, addToPath, createShortcuts, startWatcher);
+            return 0;
+        }
+
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        Application.Run(new SetupWizardForm(installDir, uninstall));
+        return 0;
+    }
+
+    private static void StopRunningInstancesInDirectory(string fullDir)
+    {
+        int myPid = Process.GetCurrentProcess().Id;
+        string prefix = fullDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        foreach (string pName in new[] { "QubitVault", "qz" })
+        {
+            foreach (Process p in Process.GetProcessesByName(pName))
+            {
+                try
+                {
+                    if (p.Id == myPid) continue;
+                    string mod = p.MainModule.FileName;
+                    if (mod != null && mod.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        p.Kill();
+                        p.WaitForExit(5000);
+                    }
+                }
+                catch { /* ignore inaccessible process */ }
+                finally { p.Dispose(); }
+            }
+        }
+    }
+
+    internal static void PerformInstall(string installDir, bool registerShell, bool addToPath, bool createShortcuts, bool startWatcher = true)
+    {
+        string fullDir = Path.GetFullPath(installDir);
+        Directory.CreateDirectory(fullDir);
+        StopRunningInstancesInDirectory(fullDir);
+
+        string selfExe = Process.GetCurrentProcess().MainModule.FileName;
+        using (var fs = new FileStream(selfExe, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            if (fs.Length < 24)
+                throw new InvalidDataException("Installer payload footer missing.");
+            fs.Seek(-16, SeekOrigin.End);
+            byte[] footer = new byte[16];
+            int r = fs.Read(footer, 0, 16);
+            if (r != 16)
+                throw new InvalidDataException("Truncated installer footer.");
+
+            long zipLen = BitConverter.ToInt64(footer, 0);
+            string magic = Encoding.ASCII.GetString(footer, 8, 8);
+            if (magic != MagicFooter || zipLen <= 0 || zipLen > fs.Length - 16)
+                throw new InvalidDataException("This binary does not contain an embedded QUBIT VAULT Setup payload.");
+
+            long zipStart = fs.Length - 16 - zipLen;
+            fs.Seek(zipStart, SeekOrigin.Begin);
+            byte[] zipBytes = new byte[zipLen];
+            int totalRead = 0;
+            while (totalRead < zipLen)
+            {
+                int n = fs.Read(zipBytes, totalRead, (int)Math.Min(65536, zipLen - totalRead));
+                if (n <= 0) break;
+                totalRead += n;
+            }
+
+            using (var ms = new MemoryStream(zipBytes, writable: false))
+            using (var za = new ZipArchive(ms, ZipArchiveMode.Read))
+            {
+                foreach (var entry in za.Entries)
+                {
+                    if (string.IsNullOrEmpty(entry.Name)) continue;
+                    string safeName = Path.GetFileName(entry.FullName);
+                    string outPath = Path.Combine(fullDir, safeName);
+                    string tmpPath = outPath + ".tmp";
+                    using (var es = entry.Open())
+                    using (var outFs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                    {
+                        es.CopyTo(outFs);
+                    }
+                    if (File.Exists(outPath)) File.Delete(outPath);
+                    File.Move(tmpPath, outPath);
+                }
+            }
+        }
+
+        // Remove any legacy Uninstall-QubitVault.cmd file from older installations
+        string oldCmd = Path.Combine(fullDir, "Uninstall-QubitVault.cmd");
+        try { if (File.Exists(oldCmd)) File.Delete(oldCmd); } catch { }
+
+        // Create zero-disk-space NTFS hardlink qz.exe -> QubitVault.exe so 'qz' CLI works in terminal just like '7z'
+        string mainExe = Path.Combine(fullDir, "QubitVault.exe");
+        string qzAlias = Path.Combine(fullDir, "qz.exe");
+        try
+        {
+            if (File.Exists(qzAlias)) File.Delete(qzAlias);
+            if (!CreateHardLink(qzAlias, mainExe, IntPtr.Zero))
+                File.Copy(mainExe, qzAlias, overwrite: true);
+        }
+        catch { /* non-fatal */ }
+
+        if (registerShell)
+        {
+            string pathFlag = addToPath ? "" : " --no-path";
+            var psi = new ProcessStartInfo(mainExe, "context-menu --install --install-dir \"" + fullDir + "\"" + pathFlag)
+            {
+                WorkingDirectory = fullDir,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            using (var p = Process.Start(psi))
+            {
+                string err = p.StandardError.ReadToEnd();
+                p.WaitForExit(30000);
+                if (p.ExitCode != 0)
+                    throw new InvalidOperationException("Shell integration failed: " + err);
+            }
+
+            using (var uk = Registry.CurrentUser.CreateSubKey(UninstallRegKey))
+            {
+                uk.SetValue("DisplayName", "QUBIT VAULT (QZip Post-Quantum 7-Zip & Multi-USB Vault)");
+                uk.SetValue("DisplayVersion", "2.1.0");
+                uk.SetValue("Publisher", "CROW Innovations (https://crowinnovations.com)");
+                uk.SetValue("InstallLocation", fullDir);
+                uk.SetValue("DisplayIcon", mainExe + ",0");
+                uk.SetValue("UninstallString", "\"" + mainExe + "\" --uninstall");
+                uk.SetValue("NoModify", 1, RegistryValueKind.DWord);
+                uk.SetValue("NoRepair", 1, RegistryValueKind.DWord);
+            }
+        }
+
+        if (createShortcuts)
+        {
+            CreateShortcut(
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "QUBIT VAULT (QZip).lnk"),
+                mainExe, fullDir, mainExe, "QUBIT VAULT · QZip Post-Quantum 7-Zip & Multi-USB Vault");
+            CreateShortcut(
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "QUBIT VAULT (QZip).lnk"),
+                mainExe, fullDir, mainExe, "QUBIT VAULT · QZip Post-Quantum 7-Zip & Multi-USB Vault");
+        }
+
+        if (startWatcher && File.Exists(mainExe))
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo(mainExe, "--watch-usb")
+                {
+                    WorkingDirectory = fullDir,
+                    UseShellExecute = true,
+                    WindowStyle = ProcessWindowStyle.Hidden,
+                });
+            }
+            catch { /* non-fatal */ }
+        }
+    }
+
+    internal static void PerformUninstall(string installDir, bool removeRegistry = true, bool removeShortcuts = true)
+    {
+        string fullDir = Path.GetFullPath(installDir);
+        StopRunningInstancesInDirectory(fullDir);
+
+        string mainExe = Path.Combine(fullDir, "QubitVault.exe");
+        if (removeRegistry && File.Exists(mainExe))
+        {
+            var psi = new ProcessStartInfo(mainExe, "context-menu --uninstall --remove-path --install-dir \"" + fullDir + "\"")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            using (var p = Process.Start(psi))
+                p.WaitForExit(20000);
+        }
+
+        if (removeRegistry)
+        {
+            try { Registry.CurrentUser.DeleteSubKeyTree(UninstallRegKey, false); } catch { }
+        }
+        if (removeShortcuts)
+        {
+            try { File.Delete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "QUBIT VAULT (QZip).lnk")); } catch { }
+            try { File.Delete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "QUBIT VAULT (QZip).lnk")); } catch { }
+        }
+
+        string selfExe = Path.GetFullPath(Process.GetCurrentProcess().MainModule.FileName);
+        string[] ownedFiles = { "QubitVault.exe", "qz.exe", "qubit_vault.ico", "LICENSE", "NOTICE", "Uninstall-QubitVault.cmd" };
+        foreach (string fn in ownedFiles)
+        {
+            string fp = Path.Combine(fullDir, fn);
+            if (!string.Equals(fp, selfExe, StringComparison.OrdinalIgnoreCase))
+            {
+                try { if (File.Exists(fp)) File.Delete(fp); } catch { }
+            }
+        }
+        try
+        {
+            if (Directory.Exists(fullDir) && Directory.GetFileSystemEntries(fullDir).Length == 0)
+                Directory.Delete(fullDir, false);
+        }
+        catch { }
+    }
+
+    private static void CreateShortcut(string lnkPath, string targetExe, string workDir, string iconExe, string desc)
+    {
+        try
+        {
+            Type t = Type.GetTypeFromProgID("WScript.Shell");
+            if (t == null) return;
+            dynamic shell = Activator.CreateInstance(t);
+            dynamic sc = shell.CreateShortcut(lnkPath);
+            sc.TargetPath = targetExe;
+            sc.WorkingDirectory = workDir;
+            sc.IconLocation = iconExe + ",0";
+            sc.Description = desc;
+            sc.Save();
+        }
+        catch { /* non-fatal */ }
+    }
+}
+
+internal sealed class SetupWizardForm : Form
+{
+    private readonly TextBox _dirBox;
+    private readonly CheckBox _chkContext;
+    private readonly CheckBox _chkPath;
+    private readonly CheckBox _chkShortcuts;
+    private readonly Label _statusLbl;
+    private readonly Button _installBtn;
+    private readonly Button _uninstallBtn;
+
+    public SetupWizardForm(string defaultDir, bool startInUninstall)
+    {
+        Text = "QUBIT VAULT v2.1.0 Setup — QZip Post-Quantum 7-Zip (CROW Innovations)";
+        ClientSize = new Size(640, 470);
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MaximizeBox = false;
+        StartPosition = FormStartPosition.CenterScreen;
+        BackColor = Color.FromArgb(13, 17, 23);
+        ForeColor = Color.FromArgb(226, 232, 240);
+        Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
+
+        try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+
+        var bannerBox = new PictureBox
+        {
+            Location = new Point(0, 0),
+            Size = new Size(640, 185),
+            SizeMode = PictureBoxSizeMode.Zoom,
+            BackColor = Color.White,
+        };
+        using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("qubit_vault_banner.png"))
+        {
+            if (s != null) bannerBox.Image = Image.FromStream(s);
+        }
+        Controls.Add(bannerBox);
+
+        var dirLbl = new Label
+        {
+            Text = "1. Installation Folder (Per-User Default — No Admin Required):",
+            Location = new Point(22, 200),
+            Size = new Size(500, 20),
+            Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+        };
+        Controls.Add(dirLbl);
+
+        _dirBox = new TextBox
+        {
+            Text = defaultDir,
+            Location = new Point(22, 224),
+            Size = new Size(505, 27),
+            BackColor = Color.FromArgb(22, 27, 34),
+            ForeColor = Color.White,
+            BorderStyle = BorderStyle.FixedSingle,
+        };
+        Controls.Add(_dirBox);
+
+        var browseBtn = new Button
+        {
+            Text = "Browse...",
+            Location = new Point(535, 222),
+            Size = new Size(83, 28),
+            FlatStyle = FlatStyle.Flat,
+            BackColor = Color.FromArgb(30, 41, 59),
+            ForeColor = Color.White,
+        };
+        browseBtn.Click += (s, e) =>
+        {
+            using (var dlg = new FolderBrowserDialog { SelectedPath = _dirBox.Text })
+            {
+                if (dlg.ShowDialog(this) == DialogResult.OK)
+                    _dirBox.Text = dlg.SelectedPath;
+            }
+        };
+        Controls.Add(browseBtn);
+
+        var optLbl = new Label
+        {
+            Text = "2. Windows Explorer Right-Click Menu, USB Auto-Login & 'qz' CLI:",
+            Location = new Point(22, 264),
+            Size = new Size(560, 20),
+            Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+        };
+        Controls.Add(optLbl);
+
+        _chkContext = new CheckBox
+        {
+            Text = "Add 'QUBIT VAULT (QZip)' right-click menu, .qz association & USB insertion auto-login",
+            Checked = true,
+            Location = new Point(26, 289),
+            Size = new Size(590, 24),
+        };
+        Controls.Add(_chkContext);
+
+        _chkPath = new CheckBox
+        {
+            Text = "Add 'qz' CLI to User PATH (run 'qz a', 'qz x', 'qz l', 'qz t' in any terminal)",
+            Checked = true,
+            Location = new Point(26, 316),
+            Size = new Size(590, 24),
+        };
+        Controls.Add(_chkPath);
+
+        _chkShortcuts = new CheckBox
+        {
+            Text = "Create QUBIT VAULT Desktop & Start Menu shortcuts",
+            Checked = true,
+            Location = new Point(26, 343),
+            Size = new Size(590, 24),
+        };
+        Controls.Add(_chkShortcuts);
+
+        _statusLbl = new Label
+        {
+            Text = "Credit: Original 7-Zip created by Igor Pavlov (Apache-2.0). Post-Quantum QZip by CROW Innovations.",
+            Location = new Point(22, 380),
+            Size = new Size(596, 32),
+            ForeColor = Color.FromArgb(148, 163, 184),
+        };
+        Controls.Add(_statusLbl);
+
+        _uninstallBtn = new Button
+        {
+            Text = "Uninstall",
+            Location = new Point(22, 420),
+            Size = new Size(120, 34),
+            FlatStyle = FlatStyle.Flat,
+            BackColor = Color.FromArgb(30, 41, 59),
+            ForeColor = Color.White,
+        };
+        _uninstallBtn.Click += OnUninstallClick;
+        Controls.Add(_uninstallBtn);
+
+        var closeBtn = new Button
+        {
+            Text = "Close",
+            Location = new Point(376, 420),
+            Size = new Size(88, 34),
+            FlatStyle = FlatStyle.Flat,
+            BackColor = Color.FromArgb(30, 41, 59),
+            ForeColor = Color.White,
+        };
+        closeBtn.Click += (s, e) => Close();
+        Controls.Add(closeBtn);
+
+        _installBtn = new Button
+        {
+            Text = "Install QUBIT VAULT",
+            Location = new Point(472, 420),
+            Size = new Size(146, 34),
+            FlatStyle = FlatStyle.Flat,
+            BackColor = Color.FromArgb(37, 99, 235),
+            ForeColor = Color.White,
+            Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+        };
+        _installBtn.Click += OnInstallClick;
+        Controls.Add(_installBtn);
+
+        if (startInUninstall)
+            Shown += (s, e) => OnUninstallClick(this, EventArgs.Empty);
+    }
+
+    private void OnInstallClick(object sender, EventArgs e)
+    {
+        try
+        {
+            _installBtn.Enabled = false;
+            _statusLbl.ForeColor = Color.FromArgb(96, 165, 250);
+            _statusLbl.Text = "Installing QUBIT VAULT (QubitVault.exe + Explorer QZip menu + USB Auto-Login)...";
+            Application.DoEvents();
+
+            QubitVaultSetupProgram.PerformInstall(
+                _dirBox.Text.Trim(),
+                _chkContext.Checked,
+                _chkPath.Checked,
+                _chkShortcuts.Checked,
+                startWatcher: _chkContext.Checked);
+
+            _statusLbl.ForeColor = Color.FromArgb(16, 185, 129);
+            _statusLbl.Text = "Installation complete! Right-click any file or folder in Explorer -> QUBIT VAULT (QZip).";
+        }
+        catch (Exception ex)
+        {
+            _statusLbl.ForeColor = Color.FromArgb(239, 68, 68);
+            _statusLbl.Text = "Error: " + ex.Message;
+            _installBtn.Enabled = true;
+        }
+    }
+
+    private void OnUninstallClick(object sender, EventArgs e)
+    {
+        try
+        {
+            QubitVaultSetupProgram.PerformUninstall(_dirBox.Text.Trim());
+            _statusLbl.ForeColor = Color.FromArgb(16, 185, 129);
+            _statusLbl.Text = "Removed QUBIT VAULT right-click menu, shortcuts, and installed binaries.";
+        }
+        catch (Exception ex)
+        {
+            _statusLbl.ForeColor = Color.FromArgb(239, 68, 68);
+            _statusLbl.Text = "Uninstall error: " + ex.Message;
+        }
+    }
+}

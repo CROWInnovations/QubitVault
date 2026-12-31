@@ -1,0 +1,490 @@
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Layout;
+using Avalonia.Media;
+using Avalonia.Platform.Storage;
+using Avalonia.Threading;
+using Pqc7Zip.Core;
+
+namespace Pqc7Zip.App;
+
+/// <summary>
+/// Standalone 3D Post-Quantum USB Vault & Multi-USB RAID-0 Login-Only Gate Window.
+/// Zero workspace menu leakage prior to authentication; live 2-second RAID-0 USB drive presence polling.
+/// </summary>
+public sealed class VaultLoginWindow : Window
+{
+    private readonly string _vaultRoot;
+    private readonly FortressUiSettings _settings;
+    private readonly FortressThemePreset _preset;
+    private readonly Lattice3DControl _lattice;
+    private readonly Border _loginCard;
+    private readonly Border _explorerCard;
+    private readonly Border _raidStrip;
+    private readonly TextBlock _raidHeadTxt;
+    private readonly TextBlock _raidCountTxt;
+    private readonly WrapPanel _raidNodesPanel;
+    private readonly TextBox _passBox;
+    private readonly StackPanel _totpGroup;
+    private readonly TextBox _totpBox;
+    private readonly StackPanel _ssoGroup;
+    private readonly TextBox _ssoSubjectBox;
+    private readonly TextBlock _errorTxt;
+    private readonly Button _unlockBtn;
+
+    private readonly TextBlock _expTitle;
+    private readonly TextBlock _expEpoch;
+    private readonly TextBox _addPathBox;
+    private readonly TextBox _extractDirBox;
+    private readonly TextBlock _expStatusTxt;
+    private readonly StackPanel _filesListPanel;
+
+    private readonly DispatcherTimer _raidPollTimer;
+    private byte[]? _unlockedDek;
+
+    public VaultLoginWindow(string vaultRoot, FortressUiSettings? settings = null)
+    {
+        _vaultRoot = Path.GetFullPath(vaultRoot);
+        _settings = settings ?? ThemeManager.Load();
+        _preset = ThemeManager.GetPreset(_settings.ThemeId);
+
+        Icon = BrandAssets.GetWindowIcon();
+        Title = "QUBIT VAULT · 3D Post-Quantum USB Vault Gate (QZip)";
+        Width = 940;
+        Height = 650;
+        MinWidth = 680;
+        MinHeight = 520;
+        WindowStartupLocation = WindowStartupLocation.CenterScreen;
+        Background = ThemeManager.Brush(_preset.WindowBg, _settings.MasterBrightness);
+        FontSize = _settings.FontBodyPx;
+        ThemeManager.ApplyInteractiveHoverStyles(this, _preset, _settings);
+
+        var rootGrid = new Grid();
+        _lattice = new Lattice3DControl { IsLightMode = _preset.IsLight };
+        rootGrid.Children.Add(_lattice);
+
+        // 1. Login Card (centered, compact, minimal-color)
+        _raidHeadTxt = MakeText("RAID-0 ARRAY", 11, FontWeight.Bold, _preset.TxtSecondary);
+        _raidCountTxt = MakeText("1 / 1 ATTACHED", 11, FontWeight.SemiBold, _preset.TxtMuted, mono: true);
+        _raidNodesPanel = new WrapPanel { Orientation = Orientation.Horizontal };
+
+        var scanGateBtn = MakeButton("Scan USBs");
+        scanGateBtn.Height = 24;
+        scanGateBtn.FontSize = 11;
+        scanGateBtn.Padding = new Thickness(8, 0);
+        ToolTip.SetTip(scanGateBtn, "Force an immediate hardware bus scan for attached RAID-0 USB drives");
+
+        var raidHeaderGrid = new SpacedGrid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto"), ColumnSpacing = 8 };
+        raidHeaderGrid.Children.Add(_raidHeadTxt);
+        Grid.SetColumn(_raidCountTxt, 1);
+        raidHeaderGrid.Children.Add(_raidCountTxt);
+        Grid.SetColumn(scanGateBtn, 2);
+        raidHeaderGrid.Children.Add(scanGateBtn);
+
+        _raidStrip = new Border
+        {
+            Background = ThemeManager.Brush(_preset.InputBg),
+            BorderBrush = ThemeManager.Brush(_preset.BorderSubtle),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(5),
+            Padding = new Thickness(10, 8),
+            IsVisible = false,
+            Child = new StackPanel { Spacing = 6, Children = { raidHeaderGrid, _raidNodesPanel } },
+        };
+
+        _passBox = MakeInput("Enter vault passphrase...", password: true);
+        _totpBox = MakeInput("000000", mono: true);
+        _totpGroup = MakeField("2. Authenticator Code (6-Digit TOTP)", _totpBox);
+        _totpGroup.IsVisible = false;
+
+        _ssoSubjectBox = MakeInput("operator@domain.local");
+        _ssoGroup = MakeField("Authorized SSO Identity Subject", _ssoSubjectBox);
+        _ssoGroup.IsVisible = false;
+
+        _errorTxt = new TextBlock
+        {
+            Foreground = ThemeManager.Brush("#DC2626"),
+            FontSize = 12,
+            TextWrapping = TextWrapping.Wrap,
+            IsVisible = false,
+        };
+
+        _unlockBtn = MakeButton("Unseal Vault", primary: true);
+        _unlockBtn.HorizontalAlignment = HorizontalAlignment.Stretch;
+        _unlockBtn.HorizontalContentAlignment = HorizontalAlignment.Center;
+        _unlockBtn.Click += OnUnlockClicked;
+
+        var titleTxt = MakeText("QUBIT VAULT · USB GATE", 16.5, FontWeight.Bold, _preset.TxtPrimary);
+        var subTxt = MakeText("Enter required credentials in sequence to unseal session keys.", 12, FontWeight.Normal, _preset.TxtMuted);
+        var hwBadge = MakeMetaChip("Hardware Locked");
+        hwBadge.IsVisible = false;
+
+        var badgeRow = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto") };
+        badgeRow.Children.Add(MakeMetaChip("QZip · FIPS 203 ML-KEM-1024"));
+        Grid.SetColumn(hwBadge, 2);
+        badgeRow.Children.Add(hwBadge);
+
+        var brandTitleRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, VerticalAlignment = VerticalAlignment.Center };
+        if (BrandAssets.GetCrowEmblemBitmap() is { } crowBmp)
+            brandTitleRow.Children.Add(new Image { Source = crowBmp, Width = 36, Height = 36 });
+        brandTitleRow.Children.Add(new StackPanel { Spacing = 2, Children = { titleTxt, subTxt } });
+
+        _loginCard = new Border
+        {
+            Width = 455,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Background = ThemeManager.Brush(_preset.CardBg),
+            BorderBrush = ThemeManager.Brush(_preset.BorderStrong),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(18),
+            Child = new StackPanel
+            {
+                Spacing = 11,
+                Children =
+                {
+                    badgeRow,
+                    brandTitleRow,
+                    _raidStrip,
+                    MakeField("1. Vault Passphrase", _passBox),
+                    _totpGroup,
+                    _ssoGroup,
+                    _errorTxt,
+                    _unlockBtn,
+                },
+            },
+        };
+        rootGrid.Children.Add(_loginCard);
+
+        // 2. Unlocked Encrypted Vault Workspace Card
+        _expTitle = MakeText("Unlocked QUBIT VAULT (QZip USB)", 15, FontWeight.Bold, _preset.TxtPrimary);
+        _expEpoch = MakeText("PFS Ratchet Epoch: —", 11.5, FontWeight.Normal, _preset.TxtMuted, mono: true);
+        var lockBtn = MakeButton("Lock Vault", danger: true);
+        lockBtn.Click += (_, _) => LockVaultSession();
+
+        var expTop = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+        expTop.Children.Add(new StackPanel { Spacing = 2, Children = { _expTitle, _expEpoch } });
+        Grid.SetColumn(lockBtn, 1);
+        expTop.Children.Add(lockBtn);
+
+        _addPathBox = MakeInput("File or folder path to encrypt into vault...");
+        var browseAddBtn = MakeButton("Browse...");
+        browseAddBtn.Click += async (_, _) =>
+        {
+            var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions { AllowMultiple = false, Title = "Select File to Add to USB Vault" });
+            if (files.Count > 0) _addPathBox.Text = files[0].Path.LocalPath;
+        };
+        var addVaultBtn = MakeButton("Add to Vault", primary: true);
+        addVaultBtn.Click += OnAddFileToVault;
+
+        var addRow = new SpacedGrid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto"), ColumnSpacing = 8 };
+        addRow.Children.Add(_addPathBox);
+        Grid.SetColumn(browseAddBtn, 1); addRow.Children.Add(browseAddBtn);
+        Grid.SetColumn(addVaultBtn, 2); addRow.Children.Add(addVaultBtn);
+
+        _extractDirBox = MakeInput("Destination folder on computer to decrypt into...");
+        var browseExtBtn = MakeButton("Folder...");
+        browseExtBtn.Click += async (_, _) =>
+        {
+            var dirs = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions { AllowMultiple = false, Title = "Select Extraction Folder" });
+            if (dirs.Count > 0) _extractDirBox.Text = dirs[0].Path.LocalPath;
+        };
+        var extAllBtn = MakeButton("Decrypt All");
+        extAllBtn.Click += OnExtractAllFromVault;
+
+        var extRow = new SpacedGrid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto"), ColumnSpacing = 8 };
+        extRow.Children.Add(_extractDirBox);
+        Grid.SetColumn(browseExtBtn, 1); extRow.Children.Add(browseExtBtn);
+        Grid.SetColumn(extAllBtn, 2); extRow.Children.Add(extAllBtn);
+
+        _expStatusTxt = MakeText("", 12, FontWeight.SemiBold, _preset.TxtSecondary);
+        _expStatusTxt.IsVisible = false;
+        _filesListPanel = new StackPanel { Spacing = 2 };
+
+        _explorerCard = new Border
+        {
+            Width = 760,
+            MaxHeight = 560,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Background = ThemeManager.Brush(_preset.CardBg),
+            BorderBrush = ThemeManager.Brush(_preset.BorderStrong),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(16),
+            IsVisible = false,
+            Child = new StackPanel
+            {
+                Spacing = 10,
+                Children =
+                {
+                    expTop,
+                    addRow,
+                    extRow,
+                    _expStatusTxt,
+                    new Border
+                    {
+                        Background = ThemeManager.Brush(_preset.InputBg),
+                        BorderBrush = ThemeManager.Brush(_preset.BorderSubtle),
+                        BorderThickness = new Thickness(1),
+                        CornerRadius = new CornerRadius(5),
+                        Padding = new Thickness(8),
+                        Height = 260,
+                        Child = new ScrollViewer { Content = _filesListPanel },
+                    },
+                },
+            },
+        };
+        rootGrid.Children.Add(_explorerCard);
+        Content = rootGrid;
+
+        _raidPollTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+        _raidPollTimer.Tick += (_, _) => RefreshLoginMetadata(titleTxt, hwBadge);
+        scanGateBtn.Click += (_, _) => RefreshLoginMetadata(titleTxt, hwBadge);
+        RefreshLoginMetadata(titleTxt, hwBadge);
+        _raidPollTimer.Start();
+
+        Closed += (_, _) =>
+        {
+            _raidPollTimer.Stop();
+            CryptoEngine.Zeroize(_unlockedDek);
+            _unlockedDek = null;
+        };
+    }
+
+    private void RefreshLoginMetadata(TextBlock titleTxt, Control hwBadge)
+    {
+        if (_unlockedDek is not null) return;
+        try
+        {
+            var meta = UsbVaultEngine.InspectVaultLoginMetadata(_vaultRoot);
+            titleTxt.Text = meta.VaultLabel;
+            hwBadge.IsVisible = meta.HardwareLocked;
+            _totpGroup.IsVisible = meta.TotpRequired;
+            _ssoGroup.IsVisible = meta.SsoRequired;
+
+            if (meta.MemberCount <= 1)
+            {
+                _raidStrip.IsVisible = false;
+                _unlockBtn.IsEnabled = true;
+                _unlockBtn.Content = "Unseal Vault";
+            }
+            else
+            {
+                _raidStrip.IsVisible = true;
+                _raidHeadTxt.Text = $"RAID-0 ARRAY ({meta.MemberCount}-OF-{meta.MemberCount} REQUIRED)";
+                _raidCountTxt.Text = $"{meta.AttachedCount} / {meta.MemberCount} ATTACHED";
+                _raidNodesPanel.Children.Clear();
+                foreach (var n in meta.MemberNodes)
+                {
+                    string shortMp = n.Attached
+                        ? (n.MountPoint.Length <= 4 ? n.MountPoint : Path.GetFileName(n.MountPoint.TrimEnd(Path.DirectorySeparatorChar)))
+                        : "Insert";
+                    var chip = new Border
+                    {
+                        Background = ThemeManager.Brush(_preset.CardBg),
+                        BorderBrush = ThemeManager.Brush(n.Attached ? _preset.BorderStrong : _preset.BorderSubtle),
+                        BorderThickness = new Thickness(1),
+                        CornerRadius = new CornerRadius(4),
+                        Padding = new Thickness(8, 3),
+                        Margin = new Thickness(0, 0, 5, 4),
+                        Child = MakeText($"USB #{n.MemberIndex + 1} · {shortMp}", 11, FontWeight.SemiBold,
+                            n.Attached ? _preset.TxtPrimary : _preset.TxtMuted, mono: true),
+                    };
+                    _raidNodesPanel.Children.Add(chip);
+                }
+                _unlockBtn.IsEnabled = meta.AllMembersPresent;
+                _unlockBtn.Content = meta.AllMembersPresent
+                    ? $"Unseal {meta.MemberCount}-Drive Vault"
+                    : $"Attach All {meta.MemberCount} USB Drives ({meta.AttachedCount}/{meta.MemberCount})";
+            }
+        }
+        catch (Exception ex)
+        {
+            _errorTxt.Text = ex.Message;
+            _errorTxt.IsVisible = true;
+        }
+    }
+
+    private void OnUnlockClicked(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    {
+        try
+        {
+            var (dek, info) = UsbVaultEngine.AuthenticateUsbVault(
+                _vaultRoot,
+                _passBox.Text ?? "",
+                _totpBox.Text ?? "",
+                _ssoSubjectBox.Text ?? "");
+            _unlockedDek = dek;
+            _lattice.IsDeniedState = false;
+            _errorTxt.IsVisible = false;
+            _loginCard.IsVisible = false;
+            _explorerCard.IsVisible = true;
+
+            int mCnt = info["member_count"]?.GetValue<int>() ?? 1;
+            int epoch = info["pfs_ratchet_epoch"]?.GetValue<int>() ?? 2;
+            _expTitle.Text = info["vault_label"]?.GetValue<string>() ?? "Unlocked PQC USB Vault";
+            _expEpoch.Text = $"PFS Ratchet Epoch: #{epoch} · {(mCnt > 1 ? $"{mCnt}-Drive RAID-0" : "Single USB")}";
+            RenderFilesList(UsbVaultEngine.VaultListFiles(_vaultRoot, _unlockedDek));
+        }
+        catch (Exception ex)
+        {
+            _lattice.IsDeniedState = true;
+            _errorTxt.Text = ex.Message.StartsWith("Quantum RAID-0 Array incomplete", StringComparison.Ordinal)
+                ? ex.Message
+                : "Authentication denied.";
+            _errorTxt.IsVisible = true;
+        }
+    }
+
+    private void OnAddFileToVault(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    {
+        if (_unlockedDek is null || string.IsNullOrWhiteSpace(_addPathBox.Text)) return;
+        try
+        {
+            int count = UsbVaultEngine.VaultStoreFiles(_vaultRoot, _unlockedDek, [_addPathBox.Text.Trim()]);
+            RenderFilesList(UsbVaultEngine.VaultListFiles(_vaultRoot, _unlockedDek));
+            _expStatusTxt.Text = $"Stored encrypted blocks across vault ({count} total file(s)).";
+            _expStatusTxt.IsVisible = true;
+        }
+        catch (Exception ex)
+        {
+            _expStatusTxt.Text = $"Error: {ex.Message}";
+            _expStatusTxt.IsVisible = true;
+        }
+    }
+
+    private void OnExtractAllFromVault(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    {
+        if (_unlockedDek is null || string.IsNullOrWhiteSpace(_extractDirBox.Text)) return;
+        try
+        {
+            string outD = UsbVaultEngine.ValidateSafeExtractionDestination(_extractDirBox.Text.Trim());
+            var list = UsbVaultEngine.VaultExtractFiles(_vaultRoot, _unlockedDek, outD);
+            _expStatusTxt.Text = $"Decrypted & verified {list.Count} file(s) -> {outD}";
+            _expStatusTxt.IsVisible = true;
+        }
+        catch (Exception ex)
+        {
+            _expStatusTxt.Text = $"Error: {ex.Message}";
+            _expStatusTxt.IsVisible = true;
+        }
+    }
+
+    private void LockVaultSession()
+    {
+        CryptoEngine.Zeroize(_unlockedDek);
+        _unlockedDek = null;
+        _passBox.Text = "";
+        _totpBox.Text = "";
+        _explorerCard.IsVisible = false;
+        _loginCard.IsVisible = true;
+    }
+
+    private void RenderFilesList(IReadOnlyList<VaultFileItem> files)
+    {
+        _filesListPanel.Children.Clear();
+        var hdr = new Grid { ColumnDefinitions = new ColumnDefinitions("*,105,70,130") };
+        hdr.Children.Add(MakeText("Encrypted Path", 11.5, FontWeight.Bold, _preset.TxtSecondary));
+        var hSz = MakeText("Bytes", 11.5, FontWeight.Bold, _preset.TxtSecondary); hSz.HorizontalAlignment = HorizontalAlignment.Right;
+        Grid.SetColumn(hSz, 1); hdr.Children.Add(hSz);
+        var hSt = MakeText("Stripes", 11.5, FontWeight.Bold, _preset.TxtSecondary); hSt.HorizontalAlignment = HorizontalAlignment.Right;
+        Grid.SetColumn(hSt, 2); hdr.Children.Add(hSt);
+        var hBl = MakeText("  BLAKE3", 11.5, FontWeight.Bold, _preset.TxtSecondary);
+        Grid.SetColumn(hBl, 3); hdr.Children.Add(hBl);
+        _filesListPanel.Children.Add(hdr);
+
+        if (files.Count == 0)
+        {
+            _filesListPanel.Children.Add(MakeText("Vault unlocked and empty — add files or folders above.", 12, FontWeight.Normal, _preset.TxtMuted));
+            return;
+        }
+
+        foreach (var f in files)
+        {
+            var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,105,70,130"), Margin = new Thickness(0, 3, 0, 0) };
+            row.Children.Add(MakeText(f.RelPath, 12, FontWeight.Normal, _preset.TxtPrimary));
+            var cSz = MakeText(f.Size.ToString("N0"), 12, FontWeight.Normal, _preset.TxtSecondary, mono: true);
+            cSz.HorizontalAlignment = HorizontalAlignment.Right;
+            Grid.SetColumn(cSz, 1); row.Children.Add(cSz);
+            var cSt = MakeText(f.StripeCount.ToString("N0"), 12, FontWeight.Normal, _preset.TxtSecondary, mono: true);
+            cSt.HorizontalAlignment = HorizontalAlignment.Right;
+            Grid.SetColumn(cSt, 2); row.Children.Add(cSt);
+            var cBl = MakeText("  " + f.Blake3[..12] + "..", 12, FontWeight.Normal, _preset.TxtMuted, mono: true);
+            Grid.SetColumn(cBl, 3); row.Children.Add(cBl);
+            _filesListPanel.Children.Add(row);
+        }
+    }
+
+    private TextBlock MakeText(string txt, double size, FontWeight weight, string hex, bool mono = false) =>
+        new()
+        {
+            Text = txt,
+            FontSize = size,
+            FontWeight = weight,
+            Foreground = ThemeManager.Brush(hex),
+            FontFamily = mono ? new FontFamily("Consolas, JetBrains Mono, monospace") : FontFamily.Default,
+        };
+
+    private Border MakeMetaChip(string txt) =>
+        new()
+        {
+            Background = ThemeManager.Brush(_preset.InputBg),
+            BorderBrush = ThemeManager.Brush(_preset.BorderSubtle),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(4),
+            Padding = new Thickness(8, 3),
+            Child = MakeText(txt, 11, FontWeight.SemiBold, _preset.TxtMuted),
+        };
+
+    private StackPanel MakeField(string label, Control input) =>
+        new()
+        {
+            Spacing = 4,
+            Children = { MakeText(label, 11.5, FontWeight.SemiBold, _preset.TxtSecondary), input },
+        };
+
+    private TextBox MakeInput(string watermark, bool password = false, bool mono = false) =>
+        new()
+        {
+            Watermark = watermark,
+            Height = 32,
+            FontSize = _settings.FontBodyPx,
+            PasswordChar = password ? '●' : '\0',
+            Background = ThemeManager.Brush(_preset.InputBg),
+            Foreground = ThemeManager.Brush(_preset.TxtPrimary),
+            BorderBrush = ThemeManager.Brush(_preset.BorderSubtle),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(5),
+            Padding = new Thickness(9, 5),
+            FontFamily = mono ? new FontFamily("Consolas, JetBrains Mono, monospace") : FontFamily.Default,
+        };
+
+    private Button MakeButton(string label, bool primary = false, bool danger = false)
+    {
+        var btn = new Button
+        {
+            Content = label,
+            Height = 32,
+            Padding = new Thickness(13, 0),
+            VerticalContentAlignment = VerticalAlignment.Center,
+            CornerRadius = new CornerRadius(5),
+            FontSize = 12.5,
+            FontWeight = FontWeight.SemiBold,
+            Background = primary
+                ? ThemeManager.Brush(_preset.BtnBg, _settings.ButtonBrightness)
+                : (danger ? ThemeManager.Brush("#991B1B") : ThemeManager.Brush(_preset.MenuBg)),
+            Foreground = primary || danger
+                ? ThemeManager.Brush("#FFFFFF")
+                : ThemeManager.Brush(_preset.TxtPrimary),
+            BorderBrush = primary
+                ? ThemeManager.Brush(_preset.BtnBg, _settings.ButtonBrightness)
+                : (danger ? ThemeManager.Brush("#B91C1C") : ThemeManager.Brush(_preset.BorderStrong)),
+            BorderThickness = new Thickness(1),
+        };
+        btn.Classes.Add("pqc-lift");
+        btn.Classes.Add(primary ? "pqc-primary" : (danger ? "pqc-danger" : "pqc-secondary"));
+        return btn;
+    }
+}

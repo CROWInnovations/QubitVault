@@ -1,0 +1,1861 @@
+using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Org.BouncyCastle.Crypto.Digests;
+
+namespace Pqc7Zip.Core;
+
+public sealed record SelfDestructPolicy
+{
+    public bool Enabled { get; init; }
+    public int CountdownAfterFirstFailSec { get; init; }
+    public int MaxFailedAttempts { get; init; }
+    public bool DuressPasswordEnabled { get; init; }
+    public int InactivitySelfDestructDays { get; init; }
+}
+
+public sealed record VaultSetupConfig
+{
+    public string VaultLabel { get; init; } = "QUBIT-VAULT-USB";
+    public string Passphrase { get; init; } = "";
+    public string DuressPassphrase { get; init; } = "";
+    public bool EnableTotp2Fa { get; init; }
+    public bool EnableSsoOidc { get; init; }
+    public string SsoIssuer { get; init; } = "https://local-oidc.pqc7z.internal";
+    public string SsoAllowedSubject { get; init; } = "";
+    public string SsoClientId { get; init; } = "pqc7z-usb-vault";
+    public string SsoAuthEndpoint { get; init; } = "";
+    public bool LockToThisHardwareId { get; init; }
+    public int Argon2MemoryKiB { get; init; } = 65536;
+    public int Argon2TimeCost { get; init; } = 3;
+    public string Codec { get; init; } = "ZSTD";
+    public bool AutoSizeToPartition { get; init; } = true;
+    public int PartitionQuotaPct { get; init; } = 98;
+    public int ChaffPreallocMb { get; init; }
+    public string? PortableExecutableSourcePath { get; init; }
+    public bool SealExistingUsbFilesIntoVault { get; init; } = true;
+    public bool WipeExistingUnencryptedUsbFiles { get; init; }
+    public bool BundlePortableAppOnUsb { get; init; } = true;
+    public SelfDestructPolicy SelfDestruct { get; init; } = new();
+}
+
+public sealed record RemovableUsbDriveInfo(
+    string RootPath,
+    string VolumeLabel,
+    string FileSystem,
+    long TotalBytes,
+    long FreeBytes,
+    bool HasPqcVault,
+    string? RaidArrayUuid,
+    int RaidMemberIndex,
+    int RaidMemberCount);
+
+public sealed record RaidMemberNode(int MemberIndex, bool Attached, string MountPoint);
+
+public sealed record VaultLoginMetadata(
+    string ArrayUuid,
+    string VaultLabel,
+    string RaidMode,
+    int MemberCount,
+    int AttachedCount,
+    bool AllMembersPresent,
+    IReadOnlyList<int> MissingIndices,
+    IReadOnlyList<RaidMemberNode> MemberNodes,
+    bool TotpRequired,
+    bool SsoRequired,
+    bool HardwareLocked,
+    string SsoClientId,
+    string SsoAuthEndpoint);
+
+public sealed record VaultFileItem(
+    string RelPath,
+    long Size,
+    int StripeCount,
+    string Sha384,
+    string Blake3,
+    string MtimeUtc);
+
+public sealed record UsbScanReport(
+    IReadOnlyList<RemovableUsbDriveInfo> MountedDrives,
+    IReadOnlyList<string> UnmountedUsbDiskHints);
+
+public static class UsbVaultEngine
+{
+    public const string VaultDirName = ".pqc_usb_vault";
+    public const int StripePlainChunkBytes = 512 * 1024;
+    public const int MaxRaidDrives = 32;
+    public const long MinReserveHeadroomBytes = 8L * 1024 * 1024;
+
+    private static readonly Dictionary<string, CancellationTokenSource> ActiveCountdowns = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly object TimerLock = new();
+
+    public static string ValidateSafeVaultTarget(string targetRoot)
+    {
+        if (string.IsNullOrWhiteSpace(targetRoot) || targetRoot.Contains('\0'))
+            throw new ArgumentException("Vault target path is empty or invalid.");
+
+        string full = Path.GetFullPath(targetRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (string.IsNullOrEmpty(full))
+            throw new ArgumentException("SAFETY BLOCK: Refusing filesystem root '/' as vault target.");
+
+        if (Directory.Exists(full) && new DirectoryInfo(full).LinkTarget is not null)
+            throw new ArgumentException($"SAFETY BLOCK: Refusing symlink target {full}");
+
+        var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        string home = Path.GetFullPath(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile))
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string appBase = Path.GetFullPath(AppContext.BaseDirectory)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+        var forbiddenExact = new List<string> { home, Environment.CurrentDirectory, "/", @"C:\", "C:", @"C:\Users", "/Users", "/home", "/Volumes" };
+        if (OperatingSystem.IsWindows())
+        {
+            string sysDrive = (Environment.GetEnvironmentVariable("SystemDrive") ?? "C:").TrimEnd('\\');
+            forbiddenExact.Add(sysDrive);
+            forbiddenExact.Add(sysDrive + "\\");
+        }
+        if (forbiddenExact.Any(f => string.Equals(full, f.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), cmp)))
+            throw new ArgumentException($"SAFETY BLOCK: Refusing protected root path {full}");
+
+        var forbiddenSubtrees = new List<string> { appBase };
+        if (OperatingSystem.IsWindows())
+        {
+            forbiddenSubtrees.AddRange([
+                Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+            ]);
+        }
+        else
+        {
+            forbiddenSubtrees.AddRange(["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/boot", "/proc", "/sys", "/dev", "/System", "/Applications", "/Library"]);
+        }
+
+        foreach (string rawTree in forbiddenSubtrees.Where(s => !string.IsNullOrWhiteSpace(s)))
+        {
+            string tree = Path.GetFullPath(rawTree).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (string.Equals(full, tree, cmp) || full.StartsWith(tree + Path.DirectorySeparatorChar, cmp))
+                throw new ArgumentException($"SAFETY BLOCK: Refusing protected system/application tree {tree}");
+        }
+
+        // Preserve drive root trailing slash on Windows non-system USB drives like E:\
+        if (OperatingSystem.IsWindows() && full.Length == 2 && full[1] == ':')
+            return full + "\\";
+        return full;
+    }
+
+    public static string ValidateSafeExtractionDestination(string outputDir)
+    {
+        if (string.IsNullOrWhiteSpace(outputDir) || outputDir.Contains('\0'))
+            throw new ArgumentException("Extraction destination folder is empty or invalid.");
+
+        string full = Path.GetFullPath(outputDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (string.IsNullOrEmpty(full))
+            throw new ArgumentException("SAFETY BLOCK: Refusing filesystem root '/' as extraction target.");
+
+        if (Directory.Exists(full) && new DirectoryInfo(full).LinkTarget is not null)
+            throw new ArgumentException($"SAFETY BLOCK: Refusing symlink extraction target {full}");
+
+        var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        string appBase = Path.GetFullPath(AppContext.BaseDirectory)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+        if (OperatingSystem.IsWindows())
+        {
+            string sysDrive = (Environment.GetEnvironmentVariable("SystemDrive") ?? "C:").TrimEnd('\\');
+            if (string.Equals(full, sysDrive, cmp))
+                throw new ArgumentException($"SAFETY BLOCK: Refusing OS drive root {sysDrive}\\ — select a subfolder.");
+
+            string[] winSystemTrees =
+            [
+                appBase,
+                Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+            ];
+            foreach (string rawTree in winSystemTrees.Where(s => !string.IsNullOrWhiteSpace(s)))
+            {
+                string tree = Path.GetFullPath(rawTree).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (string.Equals(full, tree, cmp) || full.StartsWith(tree + Path.DirectorySeparatorChar, cmp))
+                    throw new ArgumentException($"SAFETY BLOCK: Refusing protected OS/application directory {tree}");
+            }
+        }
+        else
+        {
+            foreach (string sysTree in new[] { appBase, "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/boot", "/proc", "/sys", "/dev", "/System" })
+            {
+                if (string.IsNullOrWhiteSpace(sysTree)) continue;
+                string tree = sysTree.TrimEnd('/');
+                if (string.Equals(full, tree, cmp) || full.StartsWith(tree + "/", cmp))
+                    throw new ArgumentException($"SAFETY BLOCK: Refusing protected OS/application directory {tree}");
+            }
+        }
+
+        if (full.EndsWith(Path.DirectorySeparatorChar + VaultDirName, cmp) || full.Contains(Path.DirectorySeparatorChar + VaultDirName + Path.DirectorySeparatorChar, cmp))
+            throw new ArgumentException("SAFETY BLOCK: Cannot extract directly into encrypted .pqc_usb_vault metadata directory.");
+
+        return full;
+    }
+
+    public static IReadOnlyList<RemovableUsbDriveInfo> ListRemovableUsbDrives() =>
+        ScanUsbStorage().MountedDrives;
+
+    /// <summary>
+    /// Performs a live forced OS hardware & volume scan for attached USB storage across
+    /// Windows (DriveType.Removable + Storage BusType==USB + WMI USBSTOR logical drives),
+    /// Linux (/sys/block removable/usb + /media, /run/media, /mnt), and macOS (/Volumes).
+    /// Strictly excludes the active OS system/boot drive.
+    /// </summary>
+    public static UsbScanReport ScanUsbStorage()
+    {
+        var results = new List<RemovableUsbDriveInfo>();
+        var unmountedHints = new List<string>();
+        var cmp = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var candidateRoots = new HashSet<string>(cmp);
+        var usbBusDriveRoots = QueryOsUsbBusDriveRoots(unmountedHints);
+
+        string sysRoot = OperatingSystem.IsWindows()
+            ? ((Environment.GetEnvironmentVariable("SystemDrive") ?? "C:").TrimEnd('\\') + "\\")
+            : "/";
+
+        foreach (var d in DriveInfo.GetDrives())
+        {
+            try
+            {
+                string rootFull = d.RootDirectory.FullName;
+                if (cmp.Equals(rootFull, sysRoot))
+                    continue;
+
+                bool hasVaultHeader = false;
+                try { hasVaultHeader = d.IsReady && File.Exists(Path.Combine(rootFull, VaultDirName, "vault_header.json")); }
+                catch { /* ignore */ }
+
+                bool isUsbCandidate = d.DriveType == DriveType.Removable
+                    || usbBusDriveRoots.Contains(rootFull.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
+                    || hasVaultHeader;
+
+                if (!OperatingSystem.IsWindows())
+                {
+                    if (rootFull.StartsWith("/media/", StringComparison.Ordinal)
+                        || rootFull.StartsWith("/run/media/", StringComparison.Ordinal)
+                        || rootFull.StartsWith("/mnt/", StringComparison.Ordinal)
+                        || (rootFull.StartsWith("/Volumes/", StringComparison.Ordinal)
+                            && !rootFull.Equals("/Volumes/Macintosh HD", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        isUsbCandidate = true;
+                    }
+                }
+
+                if (!isUsbCandidate) continue;
+                if (!d.IsReady)
+                {
+                    unmountedHints.Add($"{rootFull} (USB drive detected but media not ready / unformatted)");
+                    continue;
+                }
+                if (!candidateRoots.Add(rootFull)) continue;
+
+                string hdrPath = Path.Combine(rootFull, VaultDirName, "vault_header.json");
+                bool hasVault = File.Exists(hdrPath);
+                string? arrId = null;
+                int mIdx = 0, mCnt = 1;
+                if (hasVault)
+                {
+                    try
+                    {
+                        var h = JsonNode.Parse(File.ReadAllText(hdrPath))?.AsObject();
+                        arrId = h?["array_uuid"]?.GetValue<string>();
+                        mIdx = h?["member_index"]?.GetValue<int>() ?? 0;
+                        mCnt = h?["member_count"]?.GetValue<int>() ?? 1;
+                    }
+                    catch { /* ignore malformed */ }
+                }
+
+                results.Add(new RemovableUsbDriveInfo(
+                    rootFull,
+                    string.IsNullOrWhiteSpace(d.VolumeLabel) ? "USB Drive" : d.VolumeLabel,
+                    d.DriveFormat ?? "USB",
+                    d.TotalSize,
+                    d.AvailableFreeSpace,
+                    hasVault,
+                    arrId,
+                    mIdx,
+                    mCnt));
+            }
+            catch { /* drive detached mid-scan */ }
+        }
+
+        // Also check Linux/macOS directory-mounted USB volumes that DriveInfo may omit
+        if (!OperatingSystem.IsWindows())
+        {
+            string user = Environment.UserName;
+            foreach (string parentMnt in new[] { "/Volumes", $"/run/media/{user}", $"/media/{user}", "/media", "/mnt" })
+            {
+                if (!Directory.Exists(parentMnt)) continue;
+                try
+                {
+                    foreach (string sub in Directory.EnumerateDirectories(parentMnt))
+                    {
+                        if (sub.Equals("/Volumes/Macintosh HD", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (!candidateRoots.Add(sub)) continue;
+                        var di = new DriveInfo(sub);
+                        if (!di.IsReady) continue;
+                        string hdrPath = Path.Combine(sub, VaultDirName, "vault_header.json");
+                        bool hasVault = File.Exists(hdrPath);
+                        results.Add(new RemovableUsbDriveInfo(
+                            sub, Path.GetFileName(sub), di.DriveFormat ?? "USB",
+                            di.TotalSize, di.AvailableFreeSpace, hasVault, null, 0, 1));
+                    }
+                }
+                catch { /* ignore */ }
+            }
+        }
+
+        return new UsbScanReport(results, unmountedHints);
+    }
+
+    private static HashSet<string> QueryOsUsbBusDriveRoots(List<string> unmountedHints)
+    {
+        var cmp = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var roots = new HashSet<string>(cmp);
+
+        if (OperatingSystem.IsWindows())
+        {
+            const string psScript =
+                "$ErrorActionPreference='SilentlyContinue'; " +
+                "$letters = New-Object System.Collections.Generic.List[string]; " +
+                "$unmounted = New-Object System.Collections.Generic.List[string]; " +
+                "$usbDisks = @(Get-Disk | Where-Object { ($_.BusType -eq 'USB' -or $_.FriendlyName -match 'USB') -and -not $_.IsSystem -and -not $_.IsBoot }); " +
+                "foreach ($dk in $usbDisks) { " +
+                "  $parts = @(Get-Partition -DiskNumber $dk.Number | Where-Object { $_.DriveLetter }); " +
+                "  if ($parts.Count -gt 0) { foreach ($pt in $parts) { $letters.Add(([string]$pt.DriveLetter) + ':') } } " +
+                "  else { $unmounted.Add(('Disk #' + $dk.Number + ' (' + $dk.FriendlyName + ', ' + [math]::Round($dk.Size/1GB,1) + ' GB) has no drive letter')) } " +
+                "} " +
+                "$wmiUsb = @(Get-CimInstance Win32_DiskDrive | Where-Object { $_.InterfaceType -eq 'USB' -or $_.PNPDeviceID -like 'USB*' }); " +
+                "foreach ($wd in $wmiUsb) { " +
+                "  $parts = @(Get-CimAssociatedInstance -InputObject $wd -ResultClassName Win32_DiskPartition); " +
+                "  foreach ($wp in $parts) { " +
+                "    $lds = @(Get-CimAssociatedInstance -InputObject $wp -ResultClassName Win32_LogicalDisk); " +
+                "    foreach ($ld in $lds) { if ($ld.DeviceID) { $letters.Add([string]$ld.DeviceID) } } " +
+                "  } " +
+                "} " +
+                "[PSCustomObject]@{ letters = @($letters | Select-Object -Unique); unmounted = @($unmounted | Select-Object -Unique) } | ConvertTo-Json -Compress";
+
+            try
+            {
+                var psi = new ProcessStartInfo("powershell.exe")
+                {
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                };
+                psi.ArgumentList.Add("-NoProfile");
+                psi.ArgumentList.Add("-NonInteractive");
+                psi.ArgumentList.Add("-Command");
+                psi.ArgumentList.Add(psScript);
+                using var proc = Process.Start(psi);
+                string stdout = proc?.StandardOutput.ReadToEnd() ?? "";
+                proc?.WaitForExit(5000);
+                if (!string.IsNullOrWhiteSpace(stdout))
+                {
+                    var obj = JsonNode.Parse(stdout)?.AsObject();
+                    foreach (var l in obj?["letters"]?.AsArray() ?? [])
+                    {
+                        string? s = l?.GetValue<string>()?.Trim().TrimEnd('\\');
+                        if (!string.IsNullOrEmpty(s)) roots.Add(s);
+                    }
+                    foreach (var u in obj?["unmounted"]?.AsArray() ?? [])
+                    {
+                        string? s = u?.GetValue<string>()?.Trim();
+                        if (!string.IsNullOrEmpty(s)) unmountedHints.Add(s);
+                    }
+                }
+            }
+            catch { /* fallback to DriveInfo */ }
+        }
+        else if (OperatingSystem.IsLinux())
+        {
+            try
+            {
+                if (File.Exists("/proc/mounts") && Directory.Exists("/sys/block"))
+                {
+                    var usbDevs = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (string blkDir in Directory.EnumerateDirectories("/sys/block"))
+                    {
+                        string devName = Path.GetFileName(blkDir);
+                        string remPath = Path.Combine(blkDir, "removable");
+                        bool isRem = File.Exists(remPath) && File.ReadAllText(remPath).Trim() == "1";
+                        string? linkTarget = new DirectoryInfo(blkDir).LinkTarget;
+                        bool isUsbLink = linkTarget?.Contains("/usb", StringComparison.OrdinalIgnoreCase) == true;
+                        if (isRem || isUsbLink)
+                            usbDevs.Add("/dev/" + devName);
+                    }
+                    foreach (string line in File.ReadAllLines("/proc/mounts"))
+                    {
+                        string[] cols = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                        if (cols.Length >= 2 && usbDevs.Any(u => cols[0].StartsWith(u, StringComparison.Ordinal)) && cols[1] != "/")
+                            roots.Add(cols[1]);
+                    }
+                }
+            }
+            catch { /* fallback */ }
+        }
+
+        return roots;
+    }
+
+    public static bool IsRemovableUsbDriveRoot(string targetRoot)
+    {
+        string full = Path.GetFullPath(targetRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        return ListRemovableUsbDrives().Any(d =>
+            string.Equals(Path.GetFullPath(d.RootPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), full, cmp));
+    }
+
+    public static (long TotalBytes, long FreeBytes, long HeadroomBytes, long BudgetBytes) ComputeMemberPartitionBudget(string memberRoot, int quotaPct = 98)
+    {
+        int pct = Math.Clamp(quotaPct, 10, 99);
+        Directory.CreateDirectory(memberRoot);
+        var di = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(memberRoot)) ?? memberRoot);
+        long total = di.TotalSize;
+        long free = di.AvailableFreeSpace;
+        long headroom = Math.Max(MinReserveHeadroomBytes, total / 100);
+        long usable = Math.Max(0L, free - headroom);
+        long budget = (long)(usable * (pct / 100.0));
+        return (total, free, headroom, budget);
+    }
+
+    private static void CryptographicErase3Pass(string filePath)
+    {
+        if (!File.Exists(filePath)) return;
+        int sz = (int)Math.Max(4096L, new FileInfo(filePath).Length);
+        using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+        {
+            byte[][] passes = [RandomNumberGenerator.GetBytes(sz), new byte[sz], RandomNumberGenerator.GetBytes(sz)];
+            foreach (byte[] p in passes)
+            {
+                fs.Seek(0, SeekOrigin.Begin);
+                fs.Write(p, 0, p.Length);
+                fs.Flush(flushToDisk: true);
+            }
+        }
+        File.Delete(filePath);
+    }
+
+    // -------------------------------------------------------------------------
+    // Cross-Platform Port-Order-Independent RAID-0 Member Auto-Discovery
+    // -------------------------------------------------------------------------
+
+    private static List<string> CandidateScanRoots(string seedRoot, IReadOnlyList<string>? extraSearchRoots)
+    {
+        var cmp = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var seen = new HashSet<string>(cmp);
+        var ordered = new List<string>();
+
+        void TryAdd(string? p)
+        {
+            if (string.IsNullOrWhiteSpace(p)) return;
+            try
+            {
+                string full = Path.GetFullPath(p);
+                if (File.Exists(Path.Combine(full, VaultDirName, "vault_header.json")) && seen.Add(full))
+                    ordered.Add(full);
+            }
+            catch { /* ignore inaccessible mount */ }
+        }
+
+        TryAdd(seedRoot);
+        if (extraSearchRoots is not null)
+            foreach (string ex in extraSearchRoots) TryAdd(ex);
+
+        // Sibling directories under parent (folder-based arrays & cross-platform tests)
+        try
+        {
+            string? parent = Directory.GetParent(Path.GetFullPath(seedRoot).TrimEnd(Path.DirectorySeparatorChar))?.FullName;
+            if (!string.IsNullOrEmpty(parent) && Directory.Exists(parent))
+            {
+                foreach (string child in Directory.EnumerateDirectories(parent).OrderBy(x => x, StringComparer.Ordinal))
+                {
+                    if (new DirectoryInfo(child).LinkTarget is null)
+                        TryAdd(child);
+                }
+            }
+        }
+        catch { /* ignore */ }
+
+        // Mounted OS volumes across Windows (D:\..Z:\), Linux (/media, /run/media, /mnt), and macOS (/Volumes)
+        foreach (var d in ListRemovableUsbDrives())
+            TryAdd(d.RootPath);
+
+        if (!OperatingSystem.IsWindows())
+        {
+            string user = Environment.UserName;
+            foreach (string baseMnt in new[] { "/Volumes", "/mnt", "/media", $"/media/{user}", $"/run/media/{user}" })
+            {
+                if (!Directory.Exists(baseMnt)) continue;
+                try
+                {
+                    foreach (string sub in Directory.EnumerateDirectories(baseMnt))
+                        TryAdd(sub);
+                }
+                catch { /* ignore permission errors */ }
+            }
+        }
+        else
+        {
+            string sysDrive = (Environment.GetEnvironmentVariable("SystemDrive") ?? "C:").ToUpperInvariant().TrimEnd('\\');
+            for (char c = 'D'; c <= 'Z'; c++)
+            {
+                string drv = $"{c}:";
+                if (drv == sysDrive) continue;
+                if (Directory.Exists(drv + "\\"))
+                    TryAdd(drv + "\\");
+            }
+        }
+
+        return ordered;
+    }
+
+    public static (string ArrayUuid, JsonObject SeedHeader, int MemberCount, Dictionary<int, (string Root, JsonObject Header)> ByIndex, List<int> Missing)
+        DiscoverRaidArrayMembers(string seedRoot, IReadOnlyList<string>? extraSearchRoots = null)
+    {
+        string seedFull = Path.GetFullPath(seedRoot);
+        string seedHdrPath = Path.Combine(seedFull, VaultDirName, "vault_header.json");
+        if (!File.Exists(seedHdrPath))
+            throw new FileNotFoundException($"No PQC USB Vault found at {seedRoot}");
+
+        var seedHdr = JsonNode.Parse(File.ReadAllText(seedHdrPath))?.AsObject()
+            ?? throw new InvalidDataException("Invalid vault_header.json");
+        string arrayUuid = seedHdr["array_uuid"]?.GetValue<string>() ?? "SINGLE-LEGACY";
+        int memberCount = Math.Max(1, seedHdr["member_count"]?.GetValue<int>() ?? 1);
+
+        if (arrayUuid == "SINGLE-LEGACY" || memberCount == 1)
+        {
+            return (arrayUuid, seedHdr, 1, new Dictionary<int, (string, JsonObject)> { [0] = (seedFull, seedHdr) }, []);
+        }
+
+        var byIdx = new Dictionary<int, (string Root, JsonObject Header)>();
+        foreach (string cand in CandidateScanRoots(seedFull, extraSearchRoots))
+        {
+            try
+            {
+                var h = JsonNode.Parse(File.ReadAllText(Path.Combine(cand, VaultDirName, "vault_header.json")))?.AsObject();
+                if (h is null) continue;
+                if (h["array_uuid"]?.GetValue<string>() != arrayUuid) continue;
+                if ((h["member_count"]?.GetValue<int>() ?? -1) != memberCount) continue;
+                int mIdx = h["member_index"]?.GetValue<int>() ?? -1;
+                if (mIdx >= 0 && mIdx < memberCount && !byIdx.ContainsKey(mIdx))
+                    byIdx[mIdx] = (cand, h);
+            }
+            catch { /* skip */ }
+        }
+
+        var missing = Enumerable.Range(0, memberCount).Where(i => !byIdx.ContainsKey(i)).ToList();
+        return (arrayUuid, seedHdr, memberCount, byIdx, missing);
+    }
+
+    public static VaultLoginMetadata InspectVaultLoginMetadata(string targetRoot, IReadOnlyList<string>? extraSearchRoots = null)
+    {
+        var (arrayUuid, hdr, memberCount, byIdx, missing) = DiscoverRaidArrayMembers(targetRoot, extraSearchRoots);
+        var nodes = new List<RaidMemberNode>(memberCount);
+        for (int i = 0; i < memberCount; i++)
+        {
+            bool att = byIdx.TryGetValue(i, out var info);
+            nodes.Add(new RaidMemberNode(i, att, att ? info.Root : "WAITING_FOR_USB"));
+        }
+        var reqs = hdr["auth_requirements"]?.AsObject();
+        var sso = hdr["sso_config"]?.AsObject();
+        return new VaultLoginMetadata(
+            arrayUuid,
+            hdr["vault_label"]?.GetValue<string>() ?? "PQC-FORTRESS-USB",
+            hdr["raid_mode"]?.GetValue<string>() ?? (memberCount > 1 ? "N_OF_N_QUANTUM_RAID0" : "SINGLE_USB_VAULT"),
+            memberCount,
+            byIdx.Count,
+            missing.Count == 0,
+            missing,
+            nodes,
+            reqs?["totp_2fa_required"]?.GetValue<bool>() ?? false,
+            reqs?["sso_oidc_required"]?.GetValue<bool>() ?? false,
+            reqs?["hardware_device_lock"]?.GetValue<bool>() ?? false,
+            sso?["client_id"]?.GetValue<string>() ?? "pqc7z-usb-vault",
+            sso?["authorization_endpoint"]?.GetValue<string>() ?? "");
+    }
+
+    public static void ExecuteSilentSelfDestruct(string vaultRoot, IReadOnlyList<string>? extraSearchRoots = null)
+    {
+        var roots = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
+        {
+            Path.GetFullPath(vaultRoot),
+        };
+        try
+        {
+            var (_, _, _, byIdx, _) = DiscoverRaidArrayMembers(vaultRoot, extraSearchRoots);
+            foreach (var (r, _) in byIdx.Values)
+                roots.Add(Path.GetFullPath(r));
+        }
+        catch { /* wipe known root */ }
+
+        foreach (string r in roots)
+        {
+            string vdir = Path.Combine(r, VaultDirName);
+            if (!Directory.Exists(vdir)) continue;
+            lock (TimerLock)
+            {
+                if (ActiveCountdowns.Remove(vdir, out var cts))
+                {
+                    cts.Cancel();
+                    cts.Dispose();
+                }
+            }
+            foreach (string name in new[] { "keyslots.bin", "pfs_ratchet_sk.bin", "guard_hmac.bin", "guard_state.json" })
+                CryptographicErase3Pass(Path.Combine(vdir, name));
+            CodecsAndVolumes.AtomicWrite(Path.Combine(vdir, "keyslots.bin"), RandomNumberGenerator.GetBytes(2048));
+        }
+    }
+
+    private static string ComputeGuardMac(byte[] guardKey, JsonObject cleanState)
+    {
+        byte[] payload = CryptoEngine.CombineBytes("PQC7Z-GUARD-V1|"u8.ToArray(), CryptoEngine.CanonicalJsonBytes(cleanState));
+        return Convert.ToHexStringLower(HMACSHA384.HashData(guardKey, payload));
+    }
+
+    private static (byte[] GuardKey, JsonObject CleanState) LoadAndVerifyGuardState(
+        string vdir,
+        bool sdEnabled,
+        IReadOnlyList<string>? extraSearchRoots)
+    {
+        string gkPath = Path.Combine(vdir, "guard_hmac.bin");
+        string gsPath = Path.Combine(vdir, "guard_state.json");
+        string parentRoot = Directory.GetParent(vdir)?.FullName ?? vdir;
+        if (!File.Exists(gkPath) || !File.Exists(gsPath))
+        {
+            if (sdEnabled) ExecuteSilentSelfDestruct(parentRoot, extraSearchRoots);
+            throw new UnauthorizedAccessException("Invalid credentials or vault unavailable.");
+        }
+
+        byte[] gkey = File.ReadAllBytes(gkPath);
+        var st = JsonNode.Parse(File.ReadAllText(gsPath))?.AsObject()
+            ?? throw new UnauthorizedAccessException("Invalid guard state.");
+        string recMac = st["hmac_sha384"]?.GetValue<string>() ?? "";
+        st.Remove("hmac_sha384");
+        string expMac = ComputeGuardMac(gkey, st);
+        if (!CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(recMac), Encoding.ASCII.GetBytes(expMac)))
+        {
+            if (sdEnabled) ExecuteSilentSelfDestruct(parentRoot, extraSearchRoots);
+            throw new UnauthorizedAccessException("Invalid credentials or vault unavailable.");
+        }
+        return (gkey, st);
+    }
+
+    private static void SaveGuardState(string vdir, byte[] gkey, JsonObject cleanState)
+    {
+        var copy = cleanState.DeepClone().AsObject();
+        copy.Remove("hmac_sha384");
+        copy["hmac_sha384"] = ComputeGuardMac(gkey, copy);
+        CodecsAndVolumes.AtomicWrite(
+            Path.Combine(vdir, "guard_state.json"),
+            Encoding.UTF8.GetBytes(copy.ToJsonString(new JsonSerializerOptions { WriteIndented = true })));
+    }
+
+    private static void SealMemberKeyslot(
+        string vdir,
+        int memberIndex,
+        byte[] memberShare32,
+        byte[] maskedDek32,
+        byte[] pwWrappedKey,
+        JsonObject? hwKemPub,
+        string? totpSecretB32,
+        byte[]? ssoShare,
+        JsonObject signerPriv,
+        int ratchetEpoch)
+    {
+        var (pfsPub, pfsPriv) = CryptoEngine.GenerateHybridKemKeypair("P384-MLKEM1024", $"m{memberIndex}-pfs-epoch-{ratchetEpoch}");
+        var (pfsCapsule, kPfs) = CryptoEngine.HybridKemEncapsulate(pfsPub);
+
+        byte[] idxBytes = new byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(idxBytes, (uint)memberIndex);
+
+        var factors = new List<(string Label, byte[] Secret)>
+        {
+            ("argon2id", pwWrappedKey.ToArray()),
+            ("pfs_ratchet", kPfs),
+            ("member_idx", idxBytes),
+        };
+
+        JsonObject? hwCapsule = null;
+        if (hwKemPub is not null)
+        {
+            var (capHw, kHw) = CryptoEngine.HybridKemEncapsulate(hwKemPub);
+            hwCapsule = capHw;
+            factors.Add(("hardware_device_pqc_kem", kHw));
+        }
+        if (ssoShare is not null)
+            factors.Add(("sso_oidc_share", ssoShare.ToArray()));
+
+        byte[] combSalt = RandomNumberGenerator.GetBytes(32);
+        byte[] packed = CryptoEngine.PackLengthPrefixedFactors(factors);
+        byte[] kek = CryptoEngine.HkdfDerive(packed, combSalt, "pqc7z-usb-raid0-member-kek-v2"u8.ToArray(), 32, useSha512: true);
+        CryptoEngine.Zeroize(packed);
+        foreach (var (_, sec) in factors) CryptoEngine.Zeroize(sec);
+
+        byte[] nonce = RandomNumberGenerator.GetBytes(12);
+        var innerDoc = new JsonObject
+        {
+            ["member_index"] = memberIndex,
+            ["member_share_b64"] = CryptoEngine.B64E(memberShare32),
+            ["masked_dek_b64"] = CryptoEngine.B64E(maskedDek32),
+            ["totp_secret_b32"] = totpSecretB32 ?? "",
+            ["ratchet_epoch"] = ratchetEpoch,
+        };
+        byte[] innerPlain = CryptoEngine.CanonicalJsonBytes(innerDoc);
+
+        var slotMeta = new JsonObject
+        {
+            ["v"] = 2,
+            ["member_index"] = memberIndex,
+            ["ratchet_epoch"] = ratchetEpoch,
+            ["comb_salt"] = CryptoEngine.B64E(combSalt),
+            ["nonce"] = CryptoEngine.B64E(nonce),
+            ["pfs_capsule"] = pfsCapsule,
+            ["hw_capsule"] = hwCapsule,
+        };
+        byte[] aad = CryptoEngine.CanonicalJsonBytes(slotMeta);
+        byte[] ct;
+        try
+        {
+            ct = CryptoEngine.AeadEncrypt("CASCADE-AES256GCM-CHACHA20", kek, nonce, innerPlain, aad);
+        }
+        finally
+        {
+            CryptoEngine.Zeroize(kek);
+        }
+
+        slotMeta["ciphertext"] = CryptoEngine.B64E(ct);
+        byte[] slotBytes = CryptoEngine.CanonicalJsonBytes(slotMeta);
+        var sig = CryptoEngine.SignComposite(slotBytes, signerPriv);
+        var envelope = new JsonObject { ["slot"] = slotMeta, ["signature"] = sig };
+
+        CryptographicErase3Pass(Path.Combine(vdir, "pfs_ratchet_sk.bin"));
+        CodecsAndVolumes.AtomicWrite(Path.Combine(vdir, "pfs_ratchet_sk.bin"), CryptoEngine.CanonicalJsonBytes(pfsPriv));
+        CodecsAndVolumes.AtomicWrite(Path.Combine(vdir, "keyslots.bin"), CryptoEngine.CanonicalJsonBytes(envelope));
+    }
+
+    private static byte[] DeriveFinalRaidDek(string arrayUuid, byte[] arraySalt, byte[] maskedDek32, IReadOnlyList<byte[]> shares)
+    {
+        byte[] unmasked = maskedDek32.ToArray();
+        foreach (byte[] s in shares)
+            for (int i = 0; i < 32; i++)
+                unmasked[i] ^= s[i];
+
+        var labeled = new List<(string Label, byte[] Secret)>(shares.Count + 1);
+        for (int i = 0; i < shares.Count; i++)
+            labeled.Add(($"share_{i}", shares[i]));
+        labeled.Add(("unmasked_core", unmasked));
+
+        byte[] packed = CryptoEngine.PackLengthPrefixedFactors(labeled);
+        try
+        {
+            byte[] info = Encoding.UTF8.GetBytes($"pqc7z-raid0-final-dek-v2|{arrayUuid}|{shares.Count}");
+            return CryptoEngine.HkdfDerive(packed, arraySalt, info, 32, useSha512: true);
+        }
+        finally
+        {
+            CryptoEngine.Zeroize(unmasked);
+            CryptoEngine.Zeroize(packed);
+        }
+    }
+
+    private static readonly HashSet<string> IgnoredOsVolumeEntries = new(StringComparer.OrdinalIgnoreCase)
+    {
+        VaultDirName,
+        "QubitVault.exe",
+        "QubitVault",
+        "qz",
+        "qz.exe",
+        "Autorun.inf",
+        "System Volume Information",
+        "$RECYCLE.BIN",
+        "FOUND.000",
+        ".Spotlight-V100",
+        ".Trashes",
+        ".fseventsd",
+        ".TemporaryItems",
+    };
+
+    public static string? LocateStandalonePortableBinary(string? explicitOverride = null)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitOverride) && File.Exists(explicitOverride))
+            return Path.GetFullPath(explicitOverride);
+
+        string exeName = OperatingSystem.IsWindows() ? "QubitVault.exe" : "qz-linux-x64";
+        string altName = OperatingSystem.IsWindows() ? "qz.exe" : "qz";
+
+        string? procPath = Environment.ProcessPath;
+        if (!string.IsNullOrEmpty(procPath) && File.Exists(procPath))
+        {
+            string fn = Path.GetFileName(procPath);
+            if (fn.Equals("QubitVault.exe", StringComparison.OrdinalIgnoreCase) ||
+                fn.Equals("qz.exe", StringComparison.OrdinalIgnoreCase) ||
+                fn.Equals("qz", StringComparison.Ordinal) ||
+                fn.Equals("qz-linux-x64", StringComparison.Ordinal))
+            {
+                return procPath;
+            }
+        }
+
+        string baseDir = AppContext.BaseDirectory;
+        foreach (string cand in new[] { Path.Combine(baseDir, exeName), Path.Combine(baseDir, altName) })
+        {
+            if (File.Exists(cand)) return cand;
+        }
+
+        // Walk upward to locate dist\QubitVault.exe when invoked from test runner or dev build
+        string? cur = baseDir;
+        for (int depth = 0; depth < 7 && !string.IsNullOrEmpty(cur); depth++)
+        {
+            string distCand = Path.Combine(cur, "dist", exeName);
+            if (File.Exists(distCand)) return distCand;
+            cur = Directory.GetParent(cur)?.FullName;
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            string instCand = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Programs", "QubitVault", "QubitVault.exe");
+            if (File.Exists(instCand)) return instCand;
+        }
+        return null;
+    }
+
+    private static string? EmbedStandaloneVaultExecutableOnUsb(string memberRoot, string vaultLabel, string? explicitBinaryPath)
+    {
+        string? srcBin = LocateStandalonePortableBinary(explicitBinaryPath);
+        if (srcBin is null || !File.Exists(srcBin))
+            return null;
+
+        if (OperatingSystem.IsWindows())
+        {
+            string dstExe = Path.Combine(memberRoot, "QubitVault.exe");
+            if (!string.Equals(Path.GetFullPath(srcBin), Path.GetFullPath(dstExe), StringComparison.OrdinalIgnoreCase))
+            {
+                string tmpExe = Path.Combine(memberRoot, $".qv_embed_{Guid.NewGuid():N}.tmp");
+                try
+                {
+                    File.Copy(srcBin, tmpExe, overwrite: true);
+                    File.Move(tmpExe, dstExe, overwrite: true);
+                }
+                catch
+                {
+                    try { if (File.Exists(tmpExe)) File.Delete(tmpExe); } catch { }
+                    throw;
+                }
+            }
+
+            // Write clean Windows Autorun.inf pointing directly to the built-in QubitVault.exe (zero .bat/.ps1 scripts!)
+            string autorunPath = Path.Combine(memberRoot, "Autorun.inf");
+            try
+            {
+                if (File.Exists(autorunPath))
+                    File.SetAttributes(autorunPath, FileAttributes.Normal);
+            }
+            catch { }
+
+            string safeLabel = new string((vaultLabel ?? "QUBIT VAULT").Where(c => c >= 32 && c != '"' && c != '\r' && c != '\n').Take(32).ToArray());
+            string autorun =
+                "[Autorun]\r\n" +
+                "open=QubitVault.exe\r\n" +
+                "action=Unlock QUBIT VAULT (Post-Quantum Encrypted USB)\r\n" +
+                "icon=QubitVault.exe,0\r\n" +
+                $"label={safeLabel} (Locked)\r\n" +
+                "shell\\unlock=Unlock QUBIT VAULT\r\n" +
+                "shell\\unlock\\command=QubitVault.exe\r\n" +
+                "shell=unlock\r\n";
+            CodecsAndVolumes.AtomicWrite(autorunPath, Encoding.ASCII.GetBytes(autorun));
+            try { File.SetAttributes(autorunPath, FileAttributes.Hidden); } catch { }
+            return dstExe;
+        }
+        else
+        {
+            string dstBin = Path.Combine(memberRoot, "QubitVault");
+            if (!string.Equals(Path.GetFullPath(srcBin), Path.GetFullPath(dstBin), StringComparison.Ordinal))
+            {
+                string tmpBin = Path.Combine(memberRoot, $".qv_embed_{Guid.NewGuid():N}.tmp");
+                File.Copy(srcBin, tmpBin, overwrite: true);
+                File.Move(tmpBin, dstBin, overwrite: true);
+            }
+            try
+            {
+                File.SetUnixFileMode(dstBin,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                    UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                    UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+            }
+            catch { /* FAT32 without POSIX mode bits */ }
+            return dstBin;
+        }
+    }
+
+    private static List<string> CollectLooseUnencryptedEntries(string memberRoot)
+    {
+        var list = new List<string>();
+        if (!Directory.Exists(memberRoot)) return list;
+        foreach (string entry in Directory.EnumerateFileSystemEntries(memberRoot))
+        {
+            string name = Path.GetFileName(entry);
+            if (IgnoredOsVolumeEntries.Contains(name)) continue;
+            if (name.StartsWith(".pqc7z_", StringComparison.OrdinalIgnoreCase) ||
+                name.StartsWith(".qv_embed_", StringComparison.OrdinalIgnoreCase))
+                continue;
+            list.Add(entry);
+        }
+        return list;
+    }
+
+    private static void ShredLooseEntryTree3Pass(string entryPath)
+    {
+        if (File.Exists(entryPath))
+        {
+            try { File.SetAttributes(entryPath, FileAttributes.Normal); } catch { }
+            CryptographicErase3Pass(entryPath);
+        }
+        else if (Directory.Exists(entryPath))
+        {
+            foreach (string subFile in Directory.EnumerateFiles(entryPath, "*", SearchOption.AllDirectories).ToList())
+            {
+                try { File.SetAttributes(subFile, FileAttributes.Normal); } catch { }
+                CryptographicErase3Pass(subFile);
+            }
+            try { Directory.Delete(entryPath, recursive: true); } catch { }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Initialize Single-USB or Multi-USB N-of-N Quantum RAID-0 Array
+    // -------------------------------------------------------------------------
+
+    public static JsonObject InitializeUsbPqcVault(
+        IReadOnlyList<string> targetRoots,
+        VaultSetupConfig cfg,
+        string? stateDir = null)
+    {
+        if (targetRoots is null || targetRoots.Count < 1 || targetRoots.Count > MaxRaidDrives)
+            throw new ArgumentException($"USB Vault array requires between 1 and {MaxRaidDrives} target drives.");
+
+        var cmp = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var memberRoots = targetRoots.Select(ValidateSafeVaultTarget).ToList();
+        if (memberRoots.Distinct(cmp).Count() != memberRoots.Count)
+            throw new ArgumentException("Duplicate target USB drive/folder detected — every RAID-0 member must be a distinct path.");
+
+        // Snapshot any pre-existing loose unencrypted files on the target USB drive(s) BEFORE creating .pqc_usb_vault
+        var preExistingByMember = memberRoots.Select(CollectLooseUnencryptedEntries).ToList();
+
+        string cleanLabel = (cfg.VaultLabel ?? "").Trim();
+        if (cleanLabel.Length is < 1 or > 80 || cleanLabel.Any(c => c < 32))
+            throw new ArgumentException("Vault label must be 1..80 printable characters.");
+        if (string.IsNullOrEmpty(cfg.Passphrase) || cfg.Passphrase.Length < 8 || Encoding.UTF8.GetByteCount(cfg.Passphrase) > CryptoEngine.MaxPassphraseBytes)
+            throw new ArgumentException("Vault passphrase must be between 8 characters and 4096 bytes.");
+
+        if (cfg.WipeExistingUnencryptedUsbFiles)
+        {
+            foreach (string mr in memberRoots)
+            {
+                if (!IsRemovableUsbDriveRoot(mr))
+                    throw new ArgumentException($"SAFETY BLOCK: Clean-wiping existing files is restricted strictly to removable USB drives (rejected {mr}).");
+            }
+        }
+
+        var sd = cfg.SelfDestruct ?? new SelfDestructPolicy();
+        if (sd.CountdownAfterFirstFailSec is < 0 or > 604800)
+            throw new ArgumentException("Self-destruct countdown must be 0..604800 seconds.");
+        if (sd.MaxFailedAttempts is < 0 or > 100)
+            throw new ArgumentException("Self-destruct max_failed_attempts must be 0..100.");
+        if (sd.InactivitySelfDestructDays is < 0 or > 3650)
+            throw new ArgumentException("Self-destruct inactivity days must be 0..3650.");
+        if (sd.DuressPasswordEnabled)
+        {
+            if (string.IsNullOrEmpty(cfg.DuressPassphrase) || cfg.DuressPassphrase.Length < 8 || cfg.DuressPassphrase == cfg.Passphrase)
+                throw new ArgumentException("Duress password must be >= 8 chars and distinct from the primary passphrase.");
+        }
+
+        int memberCount = memberRoots.Count;
+        string arrayUuid = "ARR-" + Convert.ToHexString(RandomNumberGenerator.GetBytes(12));
+        byte[] arraySalt = RandomNumberGenerator.GetBytes(32);
+        byte[] pwSalt = RandomNumberGenerator.GetBytes(32);
+        byte[] kPw = CryptoEngine.DeriveArgon2idKey(cfg.Passphrase, pwSalt, cfg.Argon2MemoryKiB, cfg.Argon2TimeCost);
+
+        string duressVerifier = "", duressSaltB64 = "";
+        if (sd.Enabled && sd.DuressPasswordEnabled && !string.IsNullOrEmpty(cfg.DuressPassphrase))
+        {
+            byte[] dSalt = RandomNumberGenerator.GetBytes(32);
+            byte[] dKey = CryptoEngine.DeriveArgon2idKey(cfg.DuressPassphrase, dSalt, cfg.Argon2MemoryKiB, cfg.Argon2TimeCost);
+            duressVerifier = Convert.ToHexStringLower(SHA384.HashData(CryptoEngine.CombineBytes("DURESS|"u8.ToArray(), dKey)));
+            duressSaltB64 = CryptoEngine.B64E(dSalt);
+            CryptoEngine.Zeroize(dKey);
+        }
+
+        JsonObject? hwKemPub = null;
+        string? boundHwId = null;
+        if (cfg.LockToThisHardwareId)
+        {
+            var hwRec = CrossPlatformAuth.GetOrEnrollThisDevicePqcIdentity(stateDir);
+            hwKemPub = hwRec["certificate"]!["kem_public"]!.AsObject().DeepClone().AsObject();
+            boundHwId = hwRec["hardware_id"]!.GetValue<string>();
+        }
+
+        string? totpSecretB32 = null;
+        string? totpUri = null;
+        if (cfg.EnableTotp2Fa)
+        {
+            (totpSecretB32, totpUri) = CrossPlatformAuth.GenerateTotp2FaSetup(cleanLabel, "QUBIT-VAULT-RAID0");
+        }
+
+        byte[] ssoSalt = RandomNumberGenerator.GetBytes(32);
+        byte[] idpBindingSecret = RandomNumberGenerator.GetBytes(32);
+        byte[]? ssoShare = null;
+        if (cfg.EnableSsoOidc)
+        {
+            if (string.IsNullOrWhiteSpace(cfg.SsoAllowedSubject))
+                throw new ArgumentException("Authorized SSO subject/email is required when SSO is enabled.");
+            ssoShare = CrossPlatformAuth.DeriveSsoIdentityKeyShare(cfg.SsoIssuer, cfg.SsoAllowedSubject, ssoSalt, idpBindingSecret);
+        }
+
+        var (vaultSigPub, vaultSigPriv) = CryptoEngine.GenerateSignatureKeypair("MLDSA87-ECDSAP384", arrayUuid);
+        byte[] coreSecret = RandomNumberGenerator.GetBytes(32);
+        var memberShares = Enumerable.Range(0, memberCount).Select(_ => RandomNumberGenerator.GetBytes(32)).ToList();
+        byte[] maskedCore = coreSecret.ToArray();
+        foreach (byte[] s in memberShares)
+            for (int i = 0; i < 32; i++) maskedCore[i] ^= s[i];
+
+        byte[] vaultDek = DeriveFinalRaidDek(arrayUuid, arraySalt, maskedCore, memberShares);
+        CryptoEngine.Zeroize(coreSecret);
+
+        byte[] sharedGuardKey = RandomNumberGenerator.GetBytes(32);
+        var memberBudgets = new JsonObject();
+        long totalPooledBudget = 0;
+
+        try
+        {
+            byte[] sigNonce = RandomNumberGenerator.GetBytes(12);
+            byte[] sigCt = CryptoEngine.AeadEncrypt(
+                "AES-256-GCM", vaultDek, sigNonce, CryptoEngine.CanonicalJsonBytes(vaultSigPriv), "PQC7Z-VAULT-SIGNER"u8.ToArray());
+
+            for (int idx = 0; idx < memberCount; idx++)
+            {
+                string mRoot = memberRoots[idx];
+                string vdir = Path.Combine(mRoot, VaultDirName);
+                Directory.CreateDirectory(Path.Combine(vdir, "blocks"));
+                if (OperatingSystem.IsWindows())
+                {
+                    try { new DirectoryInfo(vdir).Attributes |= FileAttributes.Hidden | FileAttributes.System; } catch { }
+                }
+
+                var (totB, freeB, headB, budgetB) = ComputeMemberPartitionBudget(mRoot, cfg.AutoSizeToPartition ? cfg.PartitionQuotaPct : 95);
+                memberBudgets[idx.ToString()] = budgetB;
+                totalPooledBudget += budgetB;
+
+                SealMemberKeyslot(
+                    vdir, idx, memberShares[idx], maskedCore, kPw,
+                    hwKemPub?.DeepClone().AsObject(), totpSecretB32, ssoShare, vaultSigPriv, ratchetEpoch: 1);
+
+                var header = new JsonObject
+                {
+                    ["v"] = 2,
+                    ["array_uuid"] = arrayUuid,
+                    ["array_salt"] = CryptoEngine.B64E(arraySalt),
+                    ["member_index"] = idx,
+                    ["member_count"] = memberCount,
+                    ["raid_mode"] = memberCount > 1 ? "N_OF_N_QUANTUM_RAID0" : "SINGLE_USB_VAULT",
+                    ["vault_label"] = cleanLabel,
+                    ["created_at_utc"] = DateTime.UtcNow.ToString("O"),
+                    ["pqc_kem_profile"] = "P384-MLKEM1024",
+                    ["pqc_sig_profile"] = "MLDSA87-ECDSAP384",
+                    ["aead_profile"] = "CASCADE-AES256GCM-CHACHA20",
+                    ["pfs_ratchet_enabled"] = true,
+                    ["codec"] = cfg.Codec.ToUpperInvariant(),
+                    ["partition_sizing"] = new JsonObject
+                    {
+                        ["partition_total_bytes"] = totB,
+                        ["partition_free_bytes"] = freeB,
+                        ["reserved_headroom_bytes"] = headB,
+                        ["allocated_vault_budget_bytes"] = budgetB,
+                    },
+                    ["argon2id"] = new JsonObject
+                    {
+                        ["salt"] = CryptoEngine.B64E(pwSalt),
+                        ["memory_kib"] = cfg.Argon2MemoryKiB,
+                        ["time_cost"] = cfg.Argon2TimeCost,
+                    },
+                    ["auth_requirements"] = new JsonObject
+                    {
+                        ["password_required"] = true,
+                        ["totp_2fa_required"] = cfg.EnableTotp2Fa,
+                        ["sso_oidc_required"] = cfg.EnableSsoOidc,
+                        ["hardware_device_lock"] = cfg.LockToThisHardwareId,
+                        ["bound_hardware_id_hint"] = boundHwId,
+                        ["raid_required_drives"] = memberCount,
+                    },
+                    ["sso_config"] = new JsonObject
+                    {
+                        ["issuer"] = cfg.EnableSsoOidc ? cfg.SsoIssuer : "",
+                        ["client_id"] = cfg.EnableSsoOidc ? cfg.SsoClientId : "",
+                        ["authorization_endpoint"] = cfg.EnableSsoOidc ? cfg.SsoAuthEndpoint : "",
+                        ["sso_salt"] = cfg.EnableSsoOidc ? CryptoEngine.B64E(ssoSalt) : "",
+                        ["idp_binding_secret"] = cfg.EnableSsoOidc ? CryptoEngine.B64E(idpBindingSecret) : "",
+                    },
+                    ["hardware_kem_public"] = hwKemPub?.DeepClone(),
+                    ["vault_signer_public"] = vaultSigPub.DeepClone(),
+                    ["sealed_vault_signer"] = new JsonObject
+                    {
+                        ["nonce"] = CryptoEngine.B64E(sigNonce),
+                        ["ct"] = CryptoEngine.B64E(sigCt),
+                    },
+                    ["self_destruct_policy"] = new JsonObject
+                    {
+                        ["enabled"] = sd.Enabled,
+                        ["countdown_after_first_fail_sec"] = sd.CountdownAfterFirstFailSec,
+                        ["max_failed_attempts"] = sd.MaxFailedAttempts,
+                        ["duress_password_enabled"] = sd.DuressPasswordEnabled && !string.IsNullOrEmpty(duressVerifier),
+                        ["duress_salt"] = duressSaltB64,
+                        ["duress_verifier_sha384"] = duressVerifier,
+                        ["inactivity_self_destruct_days"] = sd.InactivitySelfDestructDays,
+                    },
+                };
+                CodecsAndVolumes.AtomicWrite(
+                    Path.Combine(vdir, "vault_header.json"),
+                    Encoding.UTF8.GetBytes(header.ToJsonString(new JsonSerializerOptions { WriteIndented = true })));
+
+                CodecsAndVolumes.AtomicWrite(Path.Combine(vdir, "guard_hmac.bin"), sharedGuardKey);
+                SaveGuardState(vdir, sharedGuardKey, new JsonObject
+                {
+                    ["failed_attempts"] = 0,
+                    ["first_failed_epoch"] = null,
+                    ["last_auth_epoch"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+                    ["last_totp_counter"] = null,
+                });
+
+                int chaffMb = Math.Clamp(cfg.ChaffPreallocMb, 0, 512);
+                for (int c = 0; c < chaffMb; c++)
+                {
+                    string cid = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
+                    CodecsAndVolumes.AtomicWrite(Path.Combine(vdir, "blocks", $"{cid}.blk"), RandomNumberGenerator.GetBytes(1024 * 1024));
+                }
+            }
+
+            var initialIndex = new JsonObject
+            {
+                ["v"] = 2,
+                ["array_uuid"] = arrayUuid,
+                ["member_count"] = memberCount,
+                ["codec"] = cfg.Codec.ToUpperInvariant(),
+                ["member_budgets"] = memberBudgets,
+                ["files"] = new JsonArray(),
+            };
+            WriteEncryptedIndexAcrossMembers(memberRoots, vaultDek, initialIndex);
+
+            // Seal or shred any pre-existing loose unencrypted files so ZERO cleartext data remains on the USB drive(s)
+            int migratedFilesCount = 0;
+            if (cfg.WipeExistingUnencryptedUsbFiles)
+            {
+                for (int m = 0; m < memberCount; m++)
+                    foreach (string loose in preExistingByMember[m])
+                        ShredLooseEntryTree3Pass(loose);
+            }
+            else if (cfg.SealExistingUsbFilesIntoVault)
+            {
+                for (int m = 0; m < memberCount; m++)
+                {
+                    foreach (string loose in preExistingByMember[m])
+                    {
+                        bool hasFiles = File.Exists(loose) ||
+                            (Directory.Exists(loose) && Directory.EnumerateFiles(loose, "*", SearchOption.AllDirectories).Any());
+                        if (hasFiles)
+                            migratedFilesCount = VaultStoreFiles(memberRoots[0], vaultDek, [loose], extraSearchRoots: memberRoots);
+                        ShredLooseEntryTree3Pass(loose);
+                    }
+                }
+            }
+
+            // Build the standalone QubitVault executable directly onto EVERY member USB drive so no host install is required
+            var embeddedBinaries = new JsonArray();
+            if (cfg.BundlePortableAppOnUsb)
+            {
+                for (int idx = 0; idx < memberCount; idx++)
+                {
+                    string? emb = EmbedStandaloneVaultExecutableOnUsb(memberRoots[idx], cleanLabel, cfg.PortableExecutableSourcePath);
+                    if (emb is not null) embeddedBinaries.Add(emb);
+                }
+            }
+
+            return new JsonObject
+            {
+                ["array_uuid"] = arrayUuid,
+                ["raid_mode"] = memberCount > 1 ? "N_OF_N_QUANTUM_RAID0" : "SINGLE_USB_VAULT",
+                ["member_count"] = memberCount,
+                ["vault_root"] = memberRoots[0],
+                ["member_roots"] = new JsonArray(memberRoots.Select(r => (JsonNode)r).ToArray()),
+                ["total_pooled_budget_bytes"] = totalPooledBudget,
+                ["vault_label"] = cleanLabel,
+                ["bound_hardware_id"] = boundHwId,
+                ["totp_secret_base32"] = totpSecretB32,
+                ["totp_uri"] = totpUri,
+                ["migrated_loose_files"] = migratedFilesCount,
+                ["embedded_usb_executables"] = embeddedBinaries,
+            };
+        }
+        finally
+        {
+            CryptoEngine.Zeroize(kPw);
+            CryptoEngine.Zeroize(vaultDek);
+            foreach (byte[] ms in memberShares) CryptoEngine.Zeroize(ms);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Authenticate Single-USB or Multi-USB N-of-N Quantum RAID-0 Array
+    // -------------------------------------------------------------------------
+
+    public static (byte[] Dek, JsonObject Info) AuthenticateUsbVault(
+        string targetRoot,
+        string passphrase,
+        string totpCode = "",
+        string ssoVerifiedSubject = "",
+        long? nowOverrideSeconds = null,
+        string? stateDir = null,
+        IReadOnlyList<string>? extraSearchRoots = null)
+    {
+        string seedRoot = Path.GetFullPath(targetRoot);
+        var (arrayUuid, hdr, memberCount, byIdx, missing) = DiscoverRaidArrayMembers(seedRoot, extraSearchRoots);
+        var sdCfg = hdr["self_destruct_policy"]?.AsObject() ?? new JsonObject();
+        bool sdEnabled = sdCfg["enabled"]?.GetValue<bool>() ?? false;
+        long nowTs = nowOverrideSeconds ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var attachedRoots = byIdx.OrderBy(k => k.Key).Select(k => k.Value.Root).ToList();
+
+        var guardRecords = new List<(string Vdir, byte[] Gkey, JsonObject Gs)>();
+        foreach (string mr in attachedRoots)
+        {
+            string vdir = Path.Combine(mr, VaultDirName);
+            var (gk, gs) = LoadAndVerifyGuardState(vdir, sdEnabled, extraSearchRoots);
+            guardRecords.Add((vdir, gk, gs));
+
+            if (sdEnabled)
+            {
+                int cdSec = sdCfg["countdown_after_first_fail_sec"]?.GetValue<int>() ?? 0;
+                double? ff = gs["first_failed_epoch"]?.GetValue<double>();
+                if (cdSec > 0 && ff.HasValue && (nowTs - ff.Value) >= cdSec)
+                {
+                    ExecuteSilentSelfDestruct(seedRoot, extraSearchRoots);
+                    throw new UnauthorizedAccessException("Authentication failed.");
+                }
+                int inactDays = sdCfg["inactivity_self_destruct_days"]?.GetValue<int>() ?? 0;
+                double? la = gs["last_auth_epoch"]?.GetValue<double>();
+                if (inactDays > 0 && la.HasValue && (nowTs - la.Value) >= (inactDays * 86400L))
+                {
+                    ExecuteSilentSelfDestruct(seedRoot, extraSearchRoots);
+                    throw new UnauthorizedAccessException("Authentication failed.");
+                }
+            }
+        }
+
+        if (string.IsNullOrEmpty(passphrase) || Encoding.UTF8.GetByteCount(passphrase) > CryptoEngine.MaxPassphraseBytes
+            || (totpCode?.Length ?? 0) > 32 || (ssoVerifiedSubject?.Length ?? 0) > 256)
+        {
+            RecordFailedAttemptAcrossMembers(seedRoot, attachedRoots, sdCfg, nowTs, extraSearchRoots);
+            throw new UnauthorizedAccessException("Authentication failed.");
+        }
+
+        // Silent panic / duress check BEFORE N-of-N completeness check so panic wipe works even with 1 drive plugged in
+        if (sdEnabled && (sdCfg["duress_password_enabled"]?.GetValue<bool>() ?? false))
+        {
+            byte[] dSalt = CryptoEngine.B64D(sdCfg["duress_salt"]?.GetValue<string>(), 64);
+            var aCfg = hdr["argon2id"]!.AsObject();
+            byte[] dCand = CryptoEngine.DeriveArgon2idKey(
+                passphrase, dSalt, aCfg["memory_kib"]!.GetValue<int>(), aCfg["time_cost"]!.GetValue<int>());
+            string dHash = Convert.ToHexStringLower(SHA384.HashData(CryptoEngine.CombineBytes("DURESS|"u8.ToArray(), dCand)));
+            CryptoEngine.Zeroize(dCand);
+            string expDuress = sdCfg["duress_verifier_sha384"]?.GetValue<string>() ?? "";
+            if (CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(dHash), Encoding.ASCII.GetBytes(expDuress)))
+            {
+                ExecuteSilentSelfDestruct(seedRoot, extraSearchRoots);
+                throw new UnauthorizedAccessException("Authentication failed.");
+            }
+        }
+
+        if (missing.Count > 0)
+            throw new UnauthorizedAccessException($"Quantum RAID-0 Array incomplete: {byIdx.Count} of {memberCount} required USB drives attached.");
+
+        var orderedRoots = Enumerable.Range(0, memberCount).Select(i => byIdx[i].Root).ToList();
+        var argonCfg = hdr["argon2id"]!.AsObject();
+        byte[] kPw = [];
+
+        try
+        {
+            kPw = CryptoEngine.DeriveArgon2idKey(
+                passphrase,
+                CryptoEngine.B64D(argonCfg["salt"]?.GetValue<string>(), 64),
+                argonCfg["memory_kib"]!.GetValue<int>(),
+                argonCfg["time_cost"]!.GetValue<int>());
+
+            var reqs = hdr["auth_requirements"]!.AsObject();
+            JsonObject? hwPriv = null;
+            if (reqs["hardware_device_lock"]?.GetValue<bool>() == true)
+                (_, hwPriv) = CrossPlatformAuth.LoadThisDeviceUnsealedKemPrivate(stateDir);
+
+            byte[]? ssoShare = null;
+            if (reqs["sso_oidc_required"]?.GetValue<bool>() == true)
+            {
+                if (string.IsNullOrWhiteSpace(ssoVerifiedSubject))
+                    throw new UnauthorizedAccessException("SSO authentication required.");
+                var ssoCfg = hdr["sso_config"]!.AsObject();
+                ssoShare = CrossPlatformAuth.DeriveSsoIdentityKeyShare(
+                    ssoCfg["issuer"]!.GetValue<string>(),
+                    ssoVerifiedSubject,
+                    CryptoEngine.B64D(ssoCfg["sso_salt"]?.GetValue<string>(), 64),
+                    CryptoEngine.B64D(ssoCfg["idp_binding_secret"]?.GetValue<string>(), 64));
+            }
+
+            var recoveredShares = new List<byte[]>(memberCount);
+            byte[]? maskedDekRef = null;
+            string totpSecret = "";
+            int currentEpoch = 1;
+
+            for (int idx = 0; idx < memberCount; idx++)
+            {
+                string vdir = Path.Combine(orderedRoots[idx], VaultDirName);
+                string ksPath = Path.Combine(vdir, "keyslots.bin");
+                string pfsSkPath = Path.Combine(vdir, "pfs_ratchet_sk.bin");
+                if (!File.Exists(ksPath) || !File.Exists(pfsSkPath))
+                    throw new InvalidDataException("Missing member keyslots.");
+
+                var ksEnv = JsonNode.Parse(File.ReadAllText(ksPath))!.AsObject();
+                var slotMeta = ksEnv["slot"]!.AsObject();
+                var sigObj = ksEnv["signature"]!.AsObject();
+                if (!CryptoEngine.VerifyComposite(CryptoEngine.CanonicalJsonBytes(slotMeta), sigObj, hdr["vault_signer_public"]!.AsObject()))
+                    throw new InvalidDataException($"Member {idx} ML-DSA-87 signature invalid.");
+
+                var pfsPriv = JsonNode.Parse(File.ReadAllText(pfsSkPath))!.AsObject();
+                byte[] kPfs = CryptoEngine.HybridKemDecapsulate(slotMeta["pfs_capsule"]!.AsObject(), pfsPriv);
+                byte[] idxBytes = new byte[4];
+                BinaryPrimitives.WriteUInt32BigEndian(idxBytes, (uint)idx);
+
+                var factors = new List<(string Label, byte[] Secret)>
+                {
+                    ("argon2id", kPw.ToArray()),
+                    ("pfs_ratchet", kPfs),
+                    ("member_idx", idxBytes),
+                };
+                if (hwPriv is not null)
+                    factors.Add(("hardware_device_pqc_kem", CryptoEngine.HybridKemDecapsulate(slotMeta["hw_capsule"]!.AsObject(), hwPriv)));
+                if (ssoShare is not null)
+                    factors.Add(("sso_oidc_share", ssoShare.ToArray()));
+
+                byte[] combSalt = CryptoEngine.B64D(slotMeta["comb_salt"]?.GetValue<string>(), 64);
+                byte[] packed = CryptoEngine.PackLengthPrefixedFactors(factors);
+                byte[] kek = CryptoEngine.HkdfDerive(packed, combSalt, "pqc7z-usb-raid0-member-kek-v2"u8.ToArray(), 32, useSha512: true);
+                CryptoEngine.Zeroize(packed);
+                foreach (var (_, sec) in factors) CryptoEngine.Zeroize(sec);
+
+                var aadObj = slotMeta.DeepClone().AsObject();
+                string ctB64 = aadObj["ciphertext"]!.GetValue<string>();
+                aadObj.Remove("ciphertext");
+                byte[] innerPlain;
+                try
+                {
+                    innerPlain = CryptoEngine.AeadDecrypt(
+                        "CASCADE-AES256GCM-CHACHA20",
+                        kek,
+                        CryptoEngine.B64D(slotMeta["nonce"]?.GetValue<string>(), 32),
+                        CryptoEngine.B64D(ctB64, 16384),
+                        CryptoEngine.CanonicalJsonBytes(aadObj));
+                }
+                finally
+                {
+                    CryptoEngine.Zeroize(kek);
+                }
+
+                var innerDoc = JsonNode.Parse(Encoding.UTF8.GetString(innerPlain))!.AsObject();
+                if ((innerDoc["member_index"]?.GetValue<int>() ?? -1) != idx)
+                    throw new InvalidDataException("Member index binding mismatch.");
+                byte[] mShare = CryptoEngine.B64D(innerDoc["member_share_b64"]?.GetValue<string>(), 64);
+                byte[] mMasked = CryptoEngine.B64D(innerDoc["masked_dek_b64"]?.GetValue<string>(), 64);
+                recoveredShares.Add(mShare);
+                if (maskedDekRef is null)
+                {
+                    maskedDekRef = mMasked;
+                    totpSecret = innerDoc["totp_secret_b32"]?.GetValue<string>() ?? "";
+                    currentEpoch = innerDoc["ratchet_epoch"]?.GetValue<int>() ?? 1;
+                }
+                else if (!maskedDekRef.AsSpan().SequenceEqual(mMasked))
+                {
+                    throw new InvalidDataException("RAID-0 member epoch desynchronization detected.");
+                }
+            }
+
+            long? lastTotpCtr = guardRecords
+                .Select(g => g.Gs["last_totp_counter"]?.GetValue<long?>())
+                .Where(v => v.HasValue)
+                .Max();
+            long? usedCtr = lastTotpCtr;
+            if (reqs["totp_2fa_required"]?.GetValue<bool>() == true)
+            {
+                var (okTotp, newCtr) = CrossPlatformAuth.VerifyTotpCode(totpSecret, totpCode ?? "", lastTotpCtr, nowTs);
+                if (!okTotp)
+                    throw new UnauthorizedAccessException("Invalid or replayed 2FA TOTP code.");
+                usedCtr = newCtr;
+            }
+
+            byte[] dek = DeriveFinalRaidDek(
+                arrayUuid,
+                CryptoEngine.B64D(hdr["array_salt"]?.GetValue<string>(), 64),
+                maskedDekRef!,
+                recoveredShares);
+
+            var sealedSig = hdr["sealed_vault_signer"]!.AsObject();
+            byte[] sigPlain = CryptoEngine.AeadDecrypt(
+                "AES-256-GCM",
+                dek,
+                CryptoEngine.B64D(sealedSig["nonce"]?.GetValue<string>(), 32),
+                CryptoEngine.B64D(sealedSig["ct"]?.GetValue<string>(), 32768),
+                "PQC7Z-VAULT-SIGNER"u8.ToArray());
+            var sigPriv = JsonNode.Parse(Encoding.UTF8.GetString(sigPlain))!.AsObject();
+
+            CancelBackgroundCountdowns(orderedRoots);
+            foreach (var (vdir, gk, gs) in guardRecords)
+            {
+                gs["failed_attempts"] = 0;
+                gs["first_failed_epoch"] = null;
+                gs["last_auth_epoch"] = nowTs;
+                gs["last_totp_counter"] = usedCtr;
+                SaveGuardState(vdir, gk, gs);
+            }
+
+            int nextEpoch = currentEpoch + 1;
+            for (int idx = 0; idx < memberCount; idx++)
+            {
+                SealMemberKeyslot(
+                    Path.Combine(orderedRoots[idx], VaultDirName),
+                    idx,
+                    recoveredShares[idx],
+                    maskedDekRef!,
+                    kPw,
+                    hdr["hardware_kem_public"]?.AsObject(),
+                    totpSecret,
+                    ssoShare,
+                    sigPriv,
+                    nextEpoch);
+            }
+
+            var info = new JsonObject
+            {
+                ["array_uuid"] = arrayUuid,
+                ["vault_label"] = hdr["vault_label"]?.GetValue<string>(),
+                ["member_count"] = memberCount,
+                ["pfs_ratchet_epoch"] = nextEpoch,
+            };
+            return (dek, info);
+        }
+        catch (Exception ex)
+        {
+            RecordFailedAttemptAcrossMembers(seedRoot, attachedRoots, sdCfg, nowTs, extraSearchRoots);
+            throw new UnauthorizedAccessException("Authentication failed.", ex);
+        }
+        finally
+        {
+            CryptoEngine.Zeroize(kPw);
+        }
+    }
+
+    private static void RecordFailedAttemptAcrossMembers(
+        string seedRoot,
+        IReadOnlyList<string> memberRoots,
+        JsonObject sdCfg,
+        long nowTs,
+        IReadOnlyList<string>? extraSearchRoots)
+    {
+        bool enabled = sdCfg["enabled"]?.GetValue<bool>() ?? false;
+        int maxFailsSeen = 0;
+        double? earliestFail = null;
+
+        foreach (string mr in memberRoots)
+        {
+            string vdir = Path.Combine(mr, VaultDirName);
+            try
+            {
+                var (gk, gs) = LoadAndVerifyGuardState(vdir, enabled, extraSearchRoots);
+                int fails = (gs["failed_attempts"]?.GetValue<int>() ?? 0) + 1;
+                gs["failed_attempts"] = fails;
+                if (gs["first_failed_epoch"] is null)
+                    gs["first_failed_epoch"] = nowTs;
+                SaveGuardState(vdir, gk, gs);
+                maxFailsSeen = Math.Max(maxFailsSeen, fails);
+                double ff = gs["first_failed_epoch"]!.GetValue<double>();
+                earliestFail = earliestFail.HasValue ? Math.Min(earliestFail.Value, ff) : ff;
+            }
+            catch { return; }
+        }
+
+        if (!enabled) return;
+        int maxAtt = sdCfg["max_failed_attempts"]?.GetValue<int>() ?? 0;
+        if (maxAtt > 0 && maxFailsSeen >= maxAtt)
+        {
+            ExecuteSilentSelfDestruct(seedRoot, extraSearchRoots);
+            return;
+        }
+
+        int cdSec = sdCfg["countdown_after_first_fail_sec"]?.GetValue<int>() ?? 0;
+        if (cdSec > 0 && earliestFail.HasValue)
+        {
+            double rem = cdSec - (nowTs - earliestFail.Value);
+            if (rem <= 0)
+                ExecuteSilentSelfDestruct(seedRoot, extraSearchRoots);
+            else
+                ArmBackgroundCountdown(seedRoot, rem, extraSearchRoots);
+        }
+    }
+
+    private static void ArmBackgroundCountdown(string vaultRoot, double remainingSec, IReadOnlyList<string>? extraSearchRoots)
+    {
+        string vdir = Path.Combine(Path.GetFullPath(vaultRoot), VaultDirName);
+        var cts = new CancellationTokenSource();
+        lock (TimerLock)
+        {
+            if (ActiveCountdowns.Remove(vdir, out var old))
+            {
+                old.Cancel();
+                old.Dispose();
+            }
+            ActiveCountdowns[vdir] = cts;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(Math.Max(0.05, remainingSec)), cts.Token);
+                string gsPath = Path.Combine(vdir, "guard_state.json");
+                if (File.Exists(gsPath))
+                {
+                    var st = JsonNode.Parse(File.ReadAllText(gsPath))?.AsObject();
+                    if (st?["first_failed_epoch"] is not null)
+                        ExecuteSilentSelfDestruct(vaultRoot, extraSearchRoots);
+                }
+            }
+            catch { /* cancelled */ }
+        });
+    }
+
+    private static void CancelBackgroundCountdowns(IReadOnlyList<string> memberRoots)
+    {
+        lock (TimerLock)
+        {
+            foreach (string r in memberRoots)
+            {
+                string k = Path.Combine(Path.GetFullPath(r), VaultDirName);
+                if (ActiveCountdowns.Remove(k, out var cts))
+                {
+                    cts.Cancel();
+                    cts.Dispose();
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Streaming 512 KiB Round-Robin RAID-0 Striped Block Store & Extraction
+    // -------------------------------------------------------------------------
+
+    private static void WriteEncryptedIndexAcrossMembers(IReadOnlyList<string> memberRoots, byte[] dek, JsonObject indexDoc)
+    {
+        indexDoc["updated_at_utc"] = DateTime.UtcNow.ToString("O");
+        byte[] pt = CryptoEngine.CanonicalJsonBytes(indexDoc);
+        foreach (string mr in memberRoots)
+        {
+            byte[] nonce = RandomNumberGenerator.GetBytes(12);
+            byte[] ct = CryptoEngine.AeadEncrypt("CASCADE-AES256GCM-CHACHA20", dek, nonce, pt, "PQC7Z-RAID0-INDEX-V2"u8.ToArray());
+            CodecsAndVolumes.AtomicWrite(Path.Combine(mr, VaultDirName, "index.vault"), CryptoEngine.CombineBytes(nonce, ct));
+        }
+    }
+
+    private static JsonObject ReadEncryptedIndex(string primaryVdir, byte[] dek)
+    {
+        byte[] raw = File.ReadAllBytes(Path.Combine(primaryVdir, "index.vault"));
+        byte[] pt = CryptoEngine.AeadDecrypt("CASCADE-AES256GCM-CHACHA20", dek, raw[..12], raw[12..], "PQC7Z-RAID0-INDEX-V2"u8.ToArray());
+        return JsonNode.Parse(Encoding.UTF8.GetString(pt))!.AsObject();
+    }
+
+    private static (string ArrayUuid, List<string> Roots) ResolveOrderedMemberRoots(string vaultRoot, IReadOnlyList<string>? extraSearchRoots)
+    {
+        var (arrayUuid, _, memberCount, byIdx, missing) = DiscoverRaidArrayMembers(vaultRoot, extraSearchRoots);
+        if (missing.Count > 0)
+            throw new UnauthorizedAccessException($"RAID-0 Array requires all {memberCount} USB drives attached ({byIdx.Count} present).");
+        return (arrayUuid, Enumerable.Range(0, memberCount).Select(i => byIdx[i].Root).ToList());
+    }
+
+    public static IReadOnlyList<VaultFileItem> VaultListFiles(string vaultRoot, byte[] dek, IReadOnlyList<string>? extraSearchRoots = null)
+    {
+        var (_, roots) = ResolveOrderedMemberRoots(vaultRoot, extraSearchRoots);
+        var idxDoc = ReadEncryptedIndex(Path.Combine(roots[0], VaultDirName), dek);
+        var list = new List<VaultFileItem>();
+        foreach (var node in idxDoc["files"]?.AsArray() ?? [])
+        {
+            var f = node!.AsObject();
+            list.Add(new VaultFileItem(
+                f["relpath"]!.GetValue<string>(),
+                f["size"]!.GetValue<long>(),
+                f["stripes"]?.AsArray().Count ?? 1,
+                f["sha384"]!.GetValue<string>(),
+                f["blake3"]!.GetValue<string>(),
+                f["mtime_utc"]!.GetValue<string>()));
+        }
+        return list;
+    }
+
+    public static int VaultStoreFiles(string vaultRoot, byte[] dek, IReadOnlyList<string> inputPaths, IReadOnlyList<string>? extraSearchRoots = null)
+    {
+        var (arrayUuid, roots) = ResolveOrderedMemberRoots(vaultRoot, extraSearchRoots);
+        int nDrives = roots.Count;
+        var idxDoc = ReadEncryptedIndex(Path.Combine(roots[0], VaultDirName), dek);
+        string codec = idxDoc["codec"]?.GetValue<string>() ?? "ZSTD";
+
+        var existingByRel = new Dictionary<string, JsonObject>(StringComparer.Ordinal);
+        foreach (var node in idxDoc["files"]?.AsArray() ?? [])
+        {
+            var fo = node!.AsObject();
+            existingByRel[fo["relpath"]!.GetValue<string>()] = fo;
+        }
+
+        // Gather input files refusing symlinks and duplicate batch basenames
+        var toIngest = new List<(string RelPath, FileInfo Info)>();
+        var seenBatch = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string rawIn in inputPaths)
+        {
+            string full = Path.GetFullPath(rawIn);
+            if (File.Exists(full))
+            {
+                var fi = new FileInfo(full);
+                if (fi.LinkTarget is not null) throw new ArgumentException($"Refusing symlink input: {full}");
+                if (!seenBatch.Add(fi.Name)) throw new ArgumentException($"Duplicate relative path '{fi.Name}' in input batch.");
+                toIngest.Add((fi.Name, fi));
+            }
+            else if (Directory.Exists(full))
+            {
+                var di = new DirectoryInfo(full);
+                if (di.LinkTarget is not null) throw new ArgumentException($"Refusing symlink directory: {full}");
+                string baseParent = di.Parent?.FullName ?? di.FullName;
+                foreach (string cp in Directory.EnumerateFiles(full, "*", SearchOption.AllDirectories).OrderBy(x => x, StringComparer.Ordinal))
+                {
+                    var cfi = new FileInfo(cp);
+                    if (cfi.LinkTarget is not null) continue;
+                    string rel = Path.GetRelativePath(baseParent, cfi.FullName).Replace('\\', '/');
+                    if (!seenBatch.Add(rel)) throw new ArgumentException($"Duplicate relative path '{rel}' in input batch.");
+                    toIngest.Add((rel, cfi));
+                }
+            }
+            else throw new FileNotFoundException($"Input path not found: {rawIn}");
+        }
+        if (toIngest.Count == 0)
+            throw new ArgumentException("No regular files found in inputPaths.");
+
+        var memberBudgets = idxDoc["member_budgets"]?.AsObject();
+        long[] freePerDrive = new long[nDrives];
+        for (int i = 0; i < nDrives; i++)
+        {
+            var di = new DriveInfo(Path.GetPathRoot(roots[i]) ?? roots[i]);
+            long osFree = Math.Max(0L, di.AvailableFreeSpace - MinReserveHeadroomBytes);
+            long cfgB = memberBudgets?[i.ToString()]?.GetValue<long>() ?? 0L;
+            if (cfgB > 0)
+            {
+                string blkDir = Path.Combine(roots[i], VaultDirName, "blocks");
+                long used = Directory.Exists(blkDir) ? Directory.EnumerateFiles(blkDir, "*.blk").Sum(p => new FileInfo(p).Length) : 0L;
+                freePerDrive[i] = Math.Min(osFree, Math.Max(0L, cfgB - used));
+            }
+            else freePerDrive[i] = osFree;
+        }
+
+        int rrCursor = RandomNumberGenerator.GetInt32(nDrives);
+        byte[] chunkBuf = new byte[StripePlainChunkBytes];
+
+        foreach (var (relpath, srcFi) in toIngest)
+        {
+            if (existingByRel.Remove(relpath, out var oldEntry))
+                DeleteOldFileStripes(roots, oldEntry);
+
+            string fileId = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(12));
+            using var h384 = IncrementalHash.CreateHash(HashAlgorithmName.SHA384);
+            var hb3 = new Blake3Digest(256);
+            long totalPlain = 0;
+            var stripesMeta = new JsonArray();
+            int stripeIdx = 0;
+
+            using (var fs = srcFi.OpenRead())
+            {
+                while (true)
+                {
+                    int read = fs.Read(chunkBuf, 0, chunkBuf.Length);
+                    if (read == 0 && stripeIdx > 0) break;
+                    byte[] slice = chunkBuf.AsSpan(0, read).ToArray();
+                    h384.AppendData(slice);
+                    hb3.BlockUpdate(slice, 0, slice.Length);
+                    totalPlain += read;
+
+                    byte[] comp = CodecsAndVolumes.CompressBytes(codec, slice, level: 4);
+                    int chosenMember = -1;
+                    for (int off = 0; off < nDrives; off++)
+                    {
+                        int cand = (rrCursor + off) % nDrives;
+                        if (freePerDrive[cand] >= comp.Length + 4096)
+                        {
+                            chosenMember = cand;
+                            rrCursor = (cand + 1) % nDrives;
+                            break;
+                        }
+                    }
+                    if (chosenMember < 0)
+                        throw new IOException("Insufficient partition budget or free space across USB RAID-0 array.");
+
+                    string blkId = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
+                    byte[] nonce = RandomNumberGenerator.GetBytes(12);
+                    byte[] aad = Encoding.ASCII.GetBytes($"PQC7Z-STRIPE-V2|{arrayUuid}|{fileId}|{stripeIdx}|{chosenMember}|{blkId}");
+                    byte[] ctBlk = CryptoEngine.AeadEncrypt("CASCADE-AES256GCM-CHACHA20", dek, nonce, comp, aad);
+                    byte[] rawBlk = CryptoEngine.CombineBytes(nonce, ctBlk);
+                    CodecsAndVolumes.AtomicWrite(Path.Combine(roots[chosenMember], VaultDirName, "blocks", $"{blkId}.blk"), rawBlk);
+                    freePerDrive[chosenMember] -= rawBlk.Length;
+
+                    stripesMeta.Add(new JsonObject
+                    {
+                        ["s"] = stripeIdx,
+                        ["m"] = chosenMember,
+                        ["b"] = blkId,
+                        ["plen"] = read,
+                    });
+                    stripeIdx++;
+                    if (read == 0) break;
+                }
+            }
+
+            byte[] b3Out = new byte[32];
+            hb3.DoFinal(b3Out, 0);
+            existingByRel[relpath] = new JsonObject
+            {
+                ["relpath"] = relpath,
+                ["file_id"] = fileId,
+                ["size"] = totalPlain,
+                ["mtime_utc"] = srcFi.LastWriteTimeUtc.ToString("O"),
+                ["sha384"] = Convert.ToHexStringLower(h384.GetHashAndReset()),
+                ["blake3"] = Convert.ToHexStringLower(b3Out),
+                ["stripes"] = stripesMeta,
+            };
+        }
+
+        var merged = new JsonArray(existingByRel.OrderBy(k => k.Key, StringComparer.Ordinal).Select(k => k.Value.DeepClone()).ToArray());
+        idxDoc["files"] = merged;
+        WriteEncryptedIndexAcrossMembers(roots, dek, idxDoc);
+        return merged.Count;
+    }
+
+    public static IReadOnlyList<string> VaultExtractFiles(
+        string vaultRoot,
+        byte[] dek,
+        string outputDir,
+        string selectedRelpath = "",
+        IReadOnlyList<string>? extraSearchRoots = null)
+    {
+        var (arrayUuid, roots) = ResolveOrderedMemberRoots(vaultRoot, extraSearchRoots);
+        var idxDoc = ReadEncryptedIndex(Path.Combine(roots[0], VaultDirName), dek);
+        string codec = idxDoc["codec"]?.GetValue<string>() ?? "ZSTD";
+
+        string destRoot = Path.GetFullPath(outputDir);
+        Directory.CreateDirectory(destRoot);
+        var extracted = new List<string>();
+
+        foreach (var node in idxDoc["files"]?.AsArray() ?? [])
+        {
+            var e = node!.AsObject();
+            string rel = e["relpath"]!.GetValue<string>();
+            if (!string.IsNullOrEmpty(selectedRelpath) && rel != selectedRelpath) continue;
+
+            string outP = CodecsAndVolumes.SanitizeAndResolveExtractPath(destRoot, rel);
+            Directory.CreateDirectory(Path.GetDirectoryName(outP)!);
+            string fileId = e["file_id"]!.GetValue<string>();
+            string tmpPath = Path.Combine(Path.GetDirectoryName(outP)!, $".raid0_{Guid.NewGuid():N}.part");
+
+            using var h384 = IncrementalHash.CreateHash(HashAlgorithmName.SHA384);
+            var hb3 = new Blake3Digest(256);
+            long writtenLen = 0;
+
+            try
+            {
+                using (var outFs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, FileOptions.WriteThrough))
+                {
+                    int expectedS = 0;
+                    foreach (var stNode in e["stripes"]?.AsArray() ?? [])
+                    {
+                        var st = stNode!.AsObject();
+                        if (st["s"]!.GetValue<int>() != expectedS)
+                            throw new InvalidDataException("RAID-0 stripe sequence tamper detected.");
+                        int mIdx = st["m"]!.GetValue<int>();
+                        string blkId = st["b"]!.GetValue<string>();
+                        if (mIdx < 0 || mIdx >= roots.Count)
+                            throw new InvalidDataException("Invalid RAID-0 member index.");
+                        string blkPath = Path.Combine(roots[mIdx], VaultDirName, "blocks", $"{blkId}.blk");
+                        if (!File.Exists(blkPath))
+                            throw new FileNotFoundException($"Missing RAID-0 stripe block on Member {mIdx}.");
+                        byte[] rawBlk = File.ReadAllBytes(blkPath);
+                        if (rawBlk.Length < 28)
+                            throw new InvalidDataException("Truncated RAID-0 stripe block.");
+                        byte[] aad = Encoding.ASCII.GetBytes($"PQC7Z-STRIPE-V2|{arrayUuid}|{fileId}|{expectedS}|{mIdx}|{blkId}");
+                        byte[] comp = CryptoEngine.AeadDecrypt("CASCADE-AES256GCM-CHACHA20", dek, rawBlk[..12], rawBlk[12..], aad);
+                        byte[] plainChunk = CodecsAndVolumes.DecompressBytes(codec, comp, StripePlainChunkBytes + 4096);
+                        if (plainChunk.Length != st["plen"]!.GetValue<int>())
+                            throw new InvalidDataException("RAID-0 stripe plaintext length mismatch.");
+                        if (plainChunk.Length > 0)
+                        {
+                            outFs.Write(plainChunk);
+                            h384.AppendData(plainChunk);
+                            hb3.BlockUpdate(plainChunk, 0, plainChunk.Length);
+                            writtenLen += plainChunk.Length;
+                        }
+                        expectedS++;
+                    }
+                    outFs.Flush(flushToDisk: true);
+                }
+
+                byte[] b3Out = new byte[32];
+                hb3.DoFinal(b3Out, 0);
+                if (writtenLen != e["size"]!.GetValue<long>()
+                    || Convert.ToHexStringLower(h384.GetHashAndReset()) != e["sha384"]!.GetValue<string>()
+                    || Convert.ToHexStringLower(b3Out) != e["blake3"]!.GetValue<string>())
+                {
+                    throw new InvalidDataException($"Whole-file SHA-384/BLAKE3 verification failed for {rel}");
+                }
+                File.Move(tmpPath, outP, overwrite: true);
+                extracted.Add(outP);
+            }
+            catch
+            {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { /* ignore */ }
+                throw;
+            }
+        }
+        return extracted;
+    }
+
+    private static void DeleteOldFileStripes(IReadOnlyList<string> roots, JsonObject fileEntry)
+    {
+        foreach (var stNode in fileEntry["stripes"]?.AsArray() ?? [])
+        {
+            var st = stNode!.AsObject();
+            int mIdx = st["m"]!.GetValue<int>();
+            string blkId = st["b"]!.GetValue<string>();
+            if (mIdx >= 0 && mIdx < roots.Count && blkId.Length == 32 && blkId.All(Uri.IsHexDigit))
+            {
+                string p = Path.Combine(roots[mIdx], VaultDirName, "blocks", $"{blkId}.blk");
+                if (File.Exists(p)) File.Delete(p);
+            }
+        }
+    }
+}

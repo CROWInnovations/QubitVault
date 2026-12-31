@@ -1,0 +1,867 @@
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json.Nodes;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Headless;
+using Avalonia.Headless.XUnit;
+using Avalonia.Threading;
+using Pqc7Zip.App;
+using Pqc7Zip.Core;
+using Xunit;
+
+[assembly: AvaloniaTestApplication(typeof(Pqc7Zip.Tests.TestAppBuilder))]
+
+namespace Pqc7Zip.Tests;
+
+public sealed class TestAppBuilder
+{
+    public static AppBuilder BuildAvaloniaApp() =>
+        AppBuilder.Configure<FortressAvaloniaApp>()
+            .UseSkia()
+            .UseHeadless(new AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing = false })
+            .WithInterFont();
+}
+
+public sealed class Pqc7ZipCrossPlatformTests
+{
+    private static string FlipBase64Bit(string b64)
+    {
+        byte[] raw = CryptoEngine.B64D(b64);
+        raw[raw.Length / 2] ^= 0x01;
+        return CryptoEngine.B64E(raw);
+    }
+
+    [Fact]
+    public void Test01_HybridKem_Fips203_RoundTrip_And_ImplicitTamperRejection()
+    {
+        foreach (string profile in CryptoEngine.KemProfiles)
+        {
+            var (pub, priv) = CryptoEngine.GenerateHybridKemKeypair(profile);
+            var (cap, kek1) = CryptoEngine.HybridKemEncapsulate(pub);
+            byte[] kek2 = CryptoEngine.HybridKemDecapsulate(cap, priv);
+            Assert.Equal(32, kek1.Length);
+            Assert.Equal(kek1, kek2);
+
+            var tamperedCap = cap.DeepClone().AsObject();
+            tamperedCap["ct_pq"] = FlipBase64Bit(cap["ct_pq"]!.GetValue<string>());
+            byte[] kekTampered = CryptoEngine.HybridKemDecapsulate(tamperedCap, priv);
+            Assert.NotEqual(kek1, kekTampered);
+
+            var truncPub = pub.DeepClone().AsObject();
+            truncPub["classical_pk"] = CryptoEngine.B64E("short"u8);
+            Assert.Throws<ArgumentException>(() => CryptoEngine.HybridKemEncapsulate(truncPub));
+        }
+    }
+
+    [Fact]
+    public void Test02_CompositeAndSlhDsa_Fips204_205_Signatures()
+    {
+        byte[] msg = "CROW Innovations Post-Quantum Signature Anchor"u8.ToArray();
+        foreach (string profile in CryptoEngine.SigProfiles)
+        {
+            var (pub, priv) = CryptoEngine.GenerateSignatureKeypair(profile);
+            var sig = CryptoEngine.SignComposite(msg, priv);
+            Assert.True(CryptoEngine.VerifyComposite(msg, sig, pub));
+            Assert.False(CryptoEngine.VerifyComposite("tampered"u8, sig, pub));
+
+            var badPq = sig.DeepClone().AsObject();
+            badPq["pq_sig"] = FlipBase64Bit(sig["pq_sig"]!.GetValue<string>());
+            Assert.False(CryptoEngine.VerifyComposite(msg, badPq, pub));
+
+            string cSig = sig["classical_sig"]?.GetValue<string>() ?? "";
+            if (!string.IsNullOrEmpty(cSig))
+            {
+                var badC = sig.DeepClone().AsObject();
+                badC["classical_sig"] = FlipBase64Bit(cSig);
+                Assert.False(CryptoEngine.VerifyComposite(msg, badC, pub));
+            }
+        }
+    }
+
+    [Fact]
+    public void Test03_AllCodecs_AllAeads_SplitVolumes_And_ReedSolomonParityHealing()
+    {
+        string td = Directory.CreateTempSubdirectory("pqc7z_cs_t3_").FullName;
+        try
+        {
+            string srcDir = Path.Combine(td, "payload");
+            Directory.CreateDirectory(srcDir);
+            string secretFile = Path.Combine(srcDir, "Confidential_Quantum_2026.bin");
+            byte[] payload = CryptoEngine.CombineBytes(
+                RandomNumberGenerator.GetBytes(300 * 1024),
+                Encoding.UTF8.GetBytes(string.Concat(Enumerable.Repeat("CROW Innovations PQC-7Zip Cross-Platform Test!\n", 400))));
+            File.WriteAllBytes(secretFile, payload);
+
+            var (kemPub, kemPriv) = CryptoEngine.GenerateHybridKemKeypair("X25519-MLKEM768");
+            var (sigPub, sigPriv) = CryptoEngine.GenerateSignatureKeypair("MLDSA65-ED25519");
+
+            (string Codec, string Aead, long SplitBytes, bool Parity)[] combos =
+            [
+                ("ZSTD",   "CASCADE-AES256GCM-CHACHA20", 110 * 1024, true),
+                ("LZMA2",  "AES-256-GCM",                0,          false),
+                ("BROTLI", "CHACHA20-POLY1305",          0,          false),
+                ("LZ4",    "AES-256-GCM",                0,          false),
+                ("STORE",  "CHACHA20-POLY1305",          0,          false),
+            ];
+
+            foreach (var (codec, aead, splitB, par) in combos)
+            {
+                string arc = Path.Combine(td, $"arc_{codec}.pqc7z");
+                var res = CodecsAndVolumes.CreatePqc7zArchive(
+                    [srcDir], arc, codec, 5,
+                    new ArchiveSecurityOptions
+                    {
+                        AeadProfile = aead,
+                        Passphrase = "CrossPlatform-Strong-Password-2026!",
+                        RecipientKemPub = kemPub,
+                        SignerPriv = sigPriv,
+                    },
+                    splitB, par);
+
+                if (splitB > 0)
+                {
+                    Assert.True(res.Parts.Count > 1);
+                    string rawText = Encoding.Latin1.GetString(File.ReadAllBytes(res.Parts[0]));
+                    Assert.DoesNotContain("Confidential_Quantum_2026.bin", rawText);
+                }
+
+                string extDir = Path.Combine(td, $"out_{codec}");
+                var extRes = CodecsAndVolumes.ExtractPqc7zArchive(
+                    arc, extDir, "CrossPlatform-Strong-Password-2026!",
+                    kemPriv, trustedSignerPub: sigPub, requireSignature: true);
+                Assert.Single(extRes.ExtractedFiles);
+                Assert.Equal(payload, File.ReadAllBytes(Path.Combine(extDir, "payload", "Confidential_Quantum_2026.bin")));
+            }
+
+            // Reed-Solomon multi-byte burst corruption healing
+            string pArc = Path.Combine(td, "heal.pqc7z");
+            CodecsAndVolumes.CreatePqc7zArchive(
+                [secretFile], pArc, "ZSTD", 4,
+                new ArchiveSecurityOptions { Passphrase = "Heal-Password-2026!" },
+                createParity: true);
+            byte[] orig = File.ReadAllBytes(pArc);
+            byte[] damaged = orig.ToArray();
+            for (int i = 40; i < 50; i++) damaged[i] ^= 0xA5;
+            File.WriteAllBytes(pArc, damaged);
+
+            Assert.ThrowsAny<Exception>(() => CodecsAndVolumes.ExtractPqc7zArchive(pArc, Path.Combine(td, "bad"), "Heal-Password-2026!"));
+            byte[] healed = CodecsAndVolumes.RepairWithParityFile(File.ReadAllBytes(pArc), pArc + ".par");
+            Assert.Equal(orig, healed);
+        }
+        finally
+        {
+            Directory.Delete(td, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Test04_Adversarial_Bombs_Argon2Dos_PathTraversal_And_DuplicateCollision()
+    {
+        // 1. Decompression bomb cap across all 5 codecs
+        byte[] zeros = new byte[128 * 1024];
+        foreach (string codec in CodecsAndVolumes.Codecs)
+        {
+            byte[] comp = CodecsAndVolumes.CompressBytes(codec, zeros, 4);
+            Assert.Throws<InvalidDataException>(() => CodecsAndVolumes.DecompressBytes(codec, comp, maxOutputBytes: 16 * 1024));
+        }
+
+        // 2. Argon2id bounds
+        byte[] salt = RandomNumberGenerator.GetBytes(32);
+        Assert.Throws<ArgumentException>(() => CryptoEngine.DeriveArgon2idKey("validpass", salt, memoryKiB: 1024));
+        Assert.Throws<ArgumentException>(() => CryptoEngine.DeriveArgon2idKey("validpass", salt, memoryKiB: 999_999_999));
+        Assert.Throws<ArgumentException>(() => CryptoEngine.DeriveArgon2idKey("", salt));
+
+        // 3. Path traversal, ADS, reserved names, and duplicate basename collision
+        string td = Directory.CreateTempSubdirectory("pqc7z_cs_t4_").FullName;
+        try
+        {
+            string[] badPaths =
+            [
+                "../escape.txt", "sub/../../escape.txt", "/etc/passwd", "\\\\unc\\share\\a",
+                "C:\\Windows\\win.ini", "C:rel.txt", "file.txt:Zone.Identifier", "CON", "NUL.txt",
+                "sub/COM1.log", "trailing.", "trailing ", "null\0.txt", "",
+            ];
+            foreach (string bad in badPaths)
+                Assert.Throws<ArgumentException>(() => CodecsAndVolumes.SanitizeAndResolveExtractPath(td, bad));
+
+            string d1 = Path.Combine(td, "a"); string d2 = Path.Combine(td, "b");
+            Directory.CreateDirectory(d1); Directory.CreateDirectory(d2);
+            File.WriteAllText(Path.Combine(d1, "dup.txt"), "1");
+            File.WriteAllText(Path.Combine(d2, "dup.txt"), "2");
+            Assert.Throws<ArgumentException>(() =>
+                CodecsAndVolumes.PackInputsToBlob([Path.Combine(d1, "dup.txt"), Path.Combine(d2, "dup.txt")]));
+        }
+        finally
+        {
+            Directory.Delete(td, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Test05_MultiUsb_3Drive_QuantumRaid0_PortShuffle_MissingDrive_And_SelfDestruct()
+    {
+        string td = Directory.CreateTempSubdirectory("pqc7z_cs_raid0_").FullName;
+        try
+        {
+            string stDir = Path.Combine(td, "state");
+            string hub = Path.Combine(td, "usb_ports");
+            string u1 = Path.Combine(hub, "usb_E");
+            string u2 = Path.Combine(hub, "usb_F");
+            string u3 = Path.Combine(hub, "usb_G");
+            Directory.CreateDirectory(u1); Directory.CreateDirectory(u2); Directory.CreateDirectory(u3);
+
+            // Duplicate root and non-removable wipe blocks
+            Assert.Throws<ArgumentException>(() =>
+                UsbVaultEngine.InitializeUsbPqcVault([u1, u2, u1], new VaultSetupConfig { Passphrase = "Valid-RAID0-Password!" }, stDir));
+            Assert.Throws<ArgumentException>(() =>
+                UsbVaultEngine.InitializeUsbPqcVault([u1], new VaultSetupConfig { Passphrase = "Valid-RAID0-Password!", WipeExistingUnencryptedUsbFiles = true }, stDir));
+
+            string stubPortableExe = Path.Combine(td, "QubitVault.exe");
+            File.WriteAllBytes(stubPortableExe, "MZ-PORTABLE-STUB"u8.ToArray());
+
+            var initRes = UsbVaultEngine.InitializeUsbPqcVault([u1, u2, u3], new VaultSetupConfig
+            {
+                VaultLabel = "CSHARP-3USB-RAID0",
+                Passphrase = "Primary-CS-RAID0-Password!",
+                DuressPassphrase = "Panic-Destroy-All-3!",
+                EnableTotp2Fa = true,
+                EnableSsoOidc = true,
+                SsoAllowedSubject = "operator@crowinnovations.com",
+                LockToThisHardwareId = true,
+                ChaffPreallocMb = 1,
+                BundlePortableAppOnUsb = true,
+                PortableExecutableSourcePath = stubPortableExe,
+                SelfDestruct = new SelfDestructPolicy { Enabled = true, MaxFailedAttempts = 4, DuressPasswordEnabled = true },
+            }, stDir);
+
+            Assert.Equal(3, initRes["member_count"]!.GetValue<int>());
+            string totpSecret = initRes["totp_secret_base32"]!.GetValue<string>();
+
+            // Verify standalone executable (and Windows Autorun.inf) is built directly into every USB drive with ZERO .bat/.sh/.ps1 scripts
+            foreach (string u in new[] { u1, u2, u3 })
+            {
+                string expectedBin = OperatingSystem.IsWindows() ? "QubitVault.exe" : "QubitVault";
+                Assert.True(File.Exists(Path.Combine(u, expectedBin)));
+                if (OperatingSystem.IsWindows())
+                    Assert.True(File.Exists(Path.Combine(u, "Autorun.inf")));
+                Assert.False(File.Exists(Path.Combine(u, "Unlock-Vault.bat")));
+                Assert.False(File.Exists(Path.Combine(u, "unlock-vault.sh")));
+            }
+
+            long t0 = 1_800_000_000L;
+            var (dek1, info1) = UsbVaultEngine.AuthenticateUsbVault(
+                u3, "Primary-CS-RAID0-Password!",
+                CrossPlatformAuth.ComputeTotpAt(totpSecret, t0),
+                "operator@crowinnovations.com", t0, stDir);
+            Assert.Equal(2, info1["pfs_ratchet_epoch"]!.GetValue<int>());
+
+            string srcF = Path.Combine(td, "big_evidence.bin");
+            byte[] bigPayload = RandomNumberGenerator.GetBytes(1650 * 1024);
+            File.WriteAllBytes(srcF, bigPayload);
+            Assert.Equal(1, UsbVaultEngine.VaultStoreFiles(u2, dek1, [srcF]));
+
+            // Shuffle USB port names
+            string sZ = Path.Combine(hub, "port_Z");
+            string sD = Path.Combine(hub, "port_D");
+            string sM = Path.Combine(hub, "port_M");
+            Directory.Move(u1, sZ); Directory.Move(u2, sD); Directory.Move(u3, sM);
+
+            long t1 = t0 + 60;
+            var (dek2, info2) = UsbVaultEngine.AuthenticateUsbVault(
+                sD, "Primary-CS-RAID0-Password!",
+                CrossPlatformAuth.ComputeTotpAt(totpSecret, t1),
+                "operator@crowinnovations.com", t1, stDir);
+            Assert.Equal(3, info2["pfs_ratchet_epoch"]!.GetValue<int>());
+
+            string extDir = Path.Combine(td, "restored");
+            UsbVaultEngine.VaultExtractFiles(sZ, dek2, extDir);
+            Assert.Equal(bigPayload, File.ReadAllBytes(Path.Combine(extDir, "big_evidence.bin")));
+
+            // Detach 1 of 3 drives -> must refuse unlock!
+            string offline = Path.Combine(td, "offline_usb");
+            Directory.Move(sD, offline);
+            var meta2 = UsbVaultEngine.InspectVaultLoginMetadata(sM);
+            Assert.False(meta2.AllMembersPresent);
+            Assert.Equal(2, meta2.AttachedCount);
+
+            long t2 = t1 + 60;
+            Assert.Throws<UnauthorizedAccessException>(() =>
+                UsbVaultEngine.AuthenticateUsbVault(
+                    sM, "Primary-CS-RAID0-Password!",
+                    CrossPlatformAuth.ComputeTotpAt(totpSecret, t2),
+                    "operator@crowinnovations.com", t2, stDir));
+
+            // Re-attach 3rd drive & trigger synchronized 3-drive silent panic self-destruct
+            string sK = Path.Combine(hub, "port_K");
+            Directory.Move(offline, sK);
+            long t3 = t2 + 60;
+            Assert.Throws<UnauthorizedAccessException>(() =>
+                UsbVaultEngine.AuthenticateUsbVault(
+                    sZ, "Panic-Destroy-All-3!",
+                    CrossPlatformAuth.ComputeTotpAt(totpSecret, t3),
+                    "operator@crowinnovations.com", t3, stDir));
+
+            foreach (string u in new[] { sZ, sK, sM })
+                Assert.False(File.Exists(Path.Combine(u, ".pqc_usb_vault", "pfs_ratchet_sk.bin")));
+        }
+        finally
+        {
+            Directory.Delete(td, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Test06_PureCSharp_QzCliSubprocess_EndToEnd_And_OptionInjectionBlock()
+    {
+        string binName = OperatingSystem.IsWindows() ? "QubitVault.exe" : "QubitVault";
+        string qzExe = Path.GetFullPath(Path.Combine(
+            AppContext.BaseDirectory,
+            "..", "..", "..", "..", "Pqc7Zip.App", "bin", "Debug", "net9.0",
+            binName));
+        if (!File.Exists(qzExe))
+            qzExe = Path.Combine(AppContext.BaseDirectory, binName);
+        Assert.True(File.Exists(qzExe), $"Compiled QubitVault binary not found at {qzExe}");
+
+        string td = Directory.CreateTempSubdirectory("qz_subproc_").FullName;
+        try
+        {
+            string fIn = Path.Combine(td, "subproc.txt");
+            byte[] content = "Pure C# QUBIT VAULT (qz) Subprocess CLI End-to-End Verified!"u8.ToArray();
+            File.WriteAllBytes(fIn, content);
+
+            var (kemPub, kemPriv) = CryptoEngine.GenerateHybridKemKeypair("P384-MLKEM1024");
+            var (sigPub, sigPriv) = CryptoEngine.GenerateSignatureKeypair("MLDSA87-ECDSAP384");
+            string kemPubPath = Path.Combine(td, "kem.pub.json");
+            string kemPrivPath = Path.Combine(td, "kem.priv.json");
+            string sigPubPath = Path.Combine(td, "sig.pub.json");
+            string sigPrivPath = Path.Combine(td, "sig.priv.json");
+            File.WriteAllBytes(kemPubPath, CryptoEngine.CanonicalJsonBytes(kemPub));
+            File.WriteAllBytes(kemPrivPath, CryptoEngine.CanonicalJsonBytes(kemPriv));
+            File.WriteAllBytes(sigPubPath, CryptoEngine.CanonicalJsonBytes(sigPub));
+            File.WriteAllBytes(sigPrivPath, CryptoEngine.CanonicalJsonBytes(sigPriv));
+
+            (int Code, string StdOut, string StdErr) RunQz(params string[] cliArgs)
+            {
+                var psi = new ProcessStartInfo(qzExe)
+                {
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                };
+                foreach (string a in cliArgs) psi.ArgumentList.Add(a);
+                psi.Environment["QZ_SUBPROC_PW"] = "Subprocess-Passphrase-2026!";
+                using var proc = Process.Start(psi)!;
+                string so = proc.StandardOutput.ReadToEnd();
+                string se = proc.StandardError.ReadToEnd();
+                proc.WaitForExit(20000);
+                return (proc.ExitCode, so, se);
+            }
+
+            string qzArc = Path.Combine(td, "sealed.qz");
+            var rAdd = RunQz("a", "-tqz", "-mx=5", "--passphrase-env", "QZ_SUBPROC_PW", "--recipient-pub", kemPubPath, "--signer-priv", sigPrivPath, qzArc, fIn);
+            Assert.True(rAdd.Code == 0, $"qz a failed: {rAdd.StdErr}");
+
+            string outDir = Path.Combine(td, "extracted");
+            var rExt = RunQz("x", "--passphrase-env", "QZ_SUBPROC_PW", "--recipient-priv", kemPrivPath, "--trusted-signer-pub", sigPubPath, $"-o{outDir}", qzArc);
+            Assert.True(rExt.Code == 0, $"qz x failed: {rExt.StdErr}");
+            Assert.Equal(content, File.ReadAllBytes(Path.Combine(outDir, "subproc.txt")));
+
+            // Leading-dash option injection must fail cleanly with non-zero exit code
+            var rEvil = RunQz("compress", "-i", fIn, "-o", "-evil.qz", "--passphrase-env", "QZ_SUBPROC_PW");
+            Assert.NotEqual(0, rEvil.Code);
+        }
+        finally
+        {
+            Directory.Delete(td, recursive: true);
+        }
+    }
+
+    [AvaloniaFact]
+    public void Test07_AvaloniaHeadless_RenderAllPages_And_ExportAuditScreenshots()
+    {
+        string? envOut = Environment.GetEnvironmentVariable("QV_SCREENSHOT_OUT_DIR");
+        string outDir = !string.IsNullOrWhiteSpace(envOut)
+            ? Path.GetFullPath(envOut)
+            : Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "screenshots", "avalonia"));
+        Directory.CreateDirectory(outDir);
+        foreach (string oldPng in Directory.EnumerateFiles(outDir, "*.png"))
+            File.Delete(oldPng);
+
+        string tempSettings = Path.Combine(Path.GetTempPath(), $"pqc7z_ui_test_{Guid.NewGuid():N}.json");
+        var cfg = ThemeManager.Save(new FortressUiSettings(), tempSettings);
+
+        string tdRoot = Directory.CreateTempSubdirectory("qv_ui_audit_").FullName;
+        string projectsDir = Path.Combine(tdRoot, "Documents", "Projects");
+        Directory.CreateDirectory(Path.Combine(projectsDir, "Design assets"));
+        Directory.CreateDirectory(Path.Combine(projectsDir, "Project notes"));
+        Directory.CreateDirectory(Path.Combine(projectsDir, "Reports"));
+        File.WriteAllBytes(Path.Combine(projectsDir, "Design assets", "asset.bin"), new byte[262144]);
+        File.WriteAllBytes(Path.Combine(projectsDir, "Project notes", "notes.txt"), new byte[32768]);
+        File.WriteAllBytes(Path.Combine(projectsDir, "Reports", "q4.bin"), new byte[131072]);
+        File.WriteAllBytes(Path.Combine(projectsDir, "Architecture.pdf"), new byte[98304]);
+        File.WriteAllBytes(Path.Combine(projectsDir, "Client backup.qz"), new byte[204800]);
+        File.WriteAllBytes(Path.Combine(projectsDir, "Deployment.7z"), new byte[163840]);
+        File.WriteAllBytes(Path.Combine(projectsDir, "Inventory.xlsx"), new byte[49152]);
+        File.WriteAllBytes(Path.Combine(projectsDir, "Network map.png"), new byte[65536]);
+        File.WriteAllBytes(Path.Combine(projectsDir, "Release notes.txt"), new byte[8192]);
+        File.WriteAllBytes(Path.Combine(projectsDir, "Source code.zip"), new byte[147456]);
+
+        var win = new MainWindow(cfg, tempSettings);
+        win.Show();
+        Dispatcher.UIThread.RunJobs();
+
+        void Capture(Window w, string filename)
+        {
+            Dispatcher.UIThread.RunJobs();
+            using var frame = w.CaptureRenderedFrame();
+            Assert.NotNull(frame);
+            frame!.Save(Path.Combine(outDir, filename));
+        }
+
+        try
+        {
+            // 1. Default Light Mode ("Add" / "Create archive" matching Qubit Vault post-quantum encryption UI.png)
+            win.NavigateToDirectoryForAudit(projectsDir, selectIndices: [0, 2, 3], archiveNameOverride: "Projects.qz");
+            Capture(win, "1_qubit_vault_default_light.png");
+
+            // 2. Dark Mode ("Add" / "Create archive" via Light/Dark toggle)
+            win.ApplyThemeForAudit(lightMode: false);
+            Capture(win, "2_qubit_vault_dark_mode.png");
+
+            // 3. Sub-pages in Light Mode: USB vault, Extract, Keys, Tools, Settings
+            win.ApplyThemeForAudit(lightMode: true);
+            string usbSim1 = Path.Combine(tdRoot, "USB_Drive_1");
+            string usbSim2 = Path.Combine(tdRoot, "USB_Drive_2");
+            Directory.CreateDirectory(usbSim1);
+            Directory.CreateDirectory(usbSim2);
+            win.SelectPageForAudit("USB vault", $"{usbSim1}; {usbSim2}");
+            Capture(win, "3_qubit_vault_usb_vault_subpage.png");
+
+            win.NavigateToDirectoryForAudit(projectsDir, selectIndices: [4]); // Select Client backup.qz
+            win.SelectPageForAudit("Extract");
+            Capture(win, "4_qubit_vault_extract_subpage.png");
+
+            win.SelectPageForAudit("Keys");
+            Capture(win, "5_qubit_vault_keys_subpage.png");
+
+            win.SelectPageForAudit("Settings");
+            Capture(win, "6_qubit_vault_settings_subpage.png");
+            win.Close();
+
+            // 4. Dedicated "About" Popup Dialog (Light Mode default)
+            var aboutWin = new AboutWindow(new FortressUiSettings());
+            aboutWin.Show();
+            Capture(aboutWin, "7_qubit_vault_about_popup.png");
+            aboutWin.Close();
+
+            // 5. 3D USB Vault Login Gate with 3-of-3 RAID-0 array
+            string u1 = Path.Combine(tdRoot, "USB_E"), u2 = Path.Combine(tdRoot, "USB_F"), u3 = Path.Combine(tdRoot, "USB_G");
+            Directory.CreateDirectory(u1); Directory.CreateDirectory(u2); Directory.CreateDirectory(u3);
+            UsbVaultEngine.InitializeUsbPqcVault([u1, u2, u3], new VaultSetupConfig
+            {
+                VaultLabel = "CROW-QUANTUM-RAID0",
+                Passphrase = "Gate-Preview-Password-2026!",
+                EnableTotp2Fa = true,
+                LockToThisHardwareId = true,
+                BundlePortableAppOnUsb = false,
+            });
+
+            var darkCfg = new FortressUiSettings { ThemeId = "qubit_vault_dark" };
+            var gateWin = new VaultLoginWindow(u1, darkCfg);
+            gateWin.Show();
+            Capture(gateWin, "8_qubit_vault_3d_usb_login_gate.png");
+            gateWin.Close();
+        }
+        finally
+        {
+            if (File.Exists(tempSettings)) File.Delete(tempSettings);
+            try { Directory.Delete(tdRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Test08_Classic7Zip_Formats_UpdateModes_IntegrityTest_Checksums_Benchmark_And_UsbScan()
+    {
+        // 1. Live USB hardware bus scan completes cleanly and never includes OS system drive
+        var scan = UsbVaultEngine.ScanUsbStorage();
+        Assert.NotNull(scan.MountedDrives);
+        string sysDrive = (Environment.GetEnvironmentVariable("SystemDrive") ?? "C:").TrimEnd('\\') + "\\";
+        Assert.DoesNotContain(scan.MountedDrives, d => string.Equals(d.RootPath, sysDrive, StringComparison.OrdinalIgnoreCase));
+
+        string td = Directory.CreateTempSubdirectory("pqc7z_7zopts_").FullName;
+        try
+        {
+            string sub = Path.Combine(td, "docs");
+            Directory.CreateDirectory(sub);
+            string f1 = Path.Combine(sub, "alpha.txt");
+            string f2 = Path.Combine(sub, "beta.txt");
+            File.WriteAllText(f1, "Alpha v1 payload");
+            File.WriteAllText(f2, "Beta v1 payload");
+
+            // 2. Default PQC archive with post-creation Test verification + UpdateNewer + Flat/Skip extraction modes
+            string pqcArc = Path.Combine(td, "default.pqc7z");
+            var r1 = CodecsAndVolumes.CreateArchiveWith7ZipOptions(
+                [sub], pqcArc, "ZSTD", 5,
+                new ArchiveSecurityOptions { Passphrase = "7Zip-PQC-Default-Password!" },
+                new Classic7ZipOptions { ArchiveFormat = "pqc7z", VerifyAfterCreation = true });
+            Assert.Equal(2, r1.FileCount);
+
+            var (vCnt, _, vMsg) = CodecsAndVolumes.TestArchiveIntegrity(pqcArc, "7Zip-PQC-Default-Password!");
+            Assert.Equal(2, vCnt);
+            Assert.Contains("Everything is Ok", vMsg);
+
+            // UpdateNewer merges modified file while preserving unchanged file
+            File.WriteAllText(f2, "Beta v2 updated payload!");
+            File.SetLastWriteTimeUtc(f2, DateTime.UtcNow.AddSeconds(10));
+            var rUpd = CodecsAndVolumes.CreateArchiveWith7ZipOptions(
+                [sub], pqcArc, "ZSTD", 5,
+                new ArchiveSecurityOptions { Passphrase = "7Zip-PQC-Default-Password!" },
+                new Classic7ZipOptions { ArchiveFormat = "pqc7z", UpdateMode = ArchiveUpdateMode.UpdateNewer, VerifyAfterCreation = true });
+            Assert.Equal(2, rUpd.FileCount);
+
+            // Flat extraction + AutoRename collision mode
+            string flatOut = Path.Combine(td, "flat_out");
+            CodecsAndVolumes.ExtractArchiveWith7ZipOptions(
+                pqcArc, flatOut, "7Zip-PQC-Default-Password!",
+                pathMode: ExtractPathMode.FlatNoPathnames,
+                overwriteMode: ExtractOverwriteMode.OverwriteExisting);
+            Assert.True(File.Exists(Path.Combine(flatOut, "alpha.txt")));
+            Assert.Equal("Beta v2 updated payload!", File.ReadAllText(Path.Combine(flatOut, "beta.txt")));
+
+            CodecsAndVolumes.ExtractArchiveWith7ZipOptions(
+                pqcArc, flatOut, "7Zip-PQC-Default-Password!",
+                pathMode: ExtractPathMode.FlatNoPathnames,
+                overwriteMode: ExtractOverwriteMode.AutoRename);
+            Assert.True(File.Exists(Path.Combine(flatOut, "alpha_1.txt")));
+
+            // 3. Classic .zip and .tar.zst cross-platform formats
+            string zipArc = Path.Combine(td, "classic.zip");
+            CodecsAndVolumes.CreateArchiveWith7ZipOptions(
+                [sub], zipArc, "DEFLATE", 5,
+                new ArchiveSecurityOptions(),
+                new Classic7ZipOptions { ArchiveFormat = "zip" });
+            var (zCnt, _, _) = CodecsAndVolumes.TestArchiveIntegrity(zipArc);
+            Assert.Equal(2, zCnt);
+
+            string tarZst = Path.Combine(td, "classic.tar.zst");
+            CodecsAndVolumes.CreateArchiveWith7ZipOptions(
+                [sub], tarZst, "ZSTD", 4,
+                new ArchiveSecurityOptions(),
+                new Classic7ZipOptions { ArchiveFormat = "tar.zst" });
+            Assert.True(File.Exists(tarZst));
+            var (tzCnt, _, _) = CodecsAndVolumes.TestArchiveIntegrity(tarZst);
+            Assert.Equal(2, tzCnt);
+
+            // 4. Checksum calculator (CRC32 + SHA-384 + BLAKE3) & Real CPU Benchmark
+            var chk = CodecsAndVolumes.ComputeFileChecksums(f1);
+            Assert.Equal(8, chk.Crc32Hex.Length);
+            Assert.Equal(96, chk.Sha384Hex.Length);
+            Assert.Equal(64, chk.Blake3Hex.Length);
+
+            var bench = CodecsAndVolumes.RunRealSystemBenchmark();
+            Assert.True(bench.ZstdCompressMBps > 0);
+            Assert.True(bench.MlKem1024OpsPerSec > 0);
+        }
+        finally
+        {
+            Directory.Delete(td, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Test09_QubitVault_QzFormat_7ZipStyleCli_AllVerbs_And_AdversarialChecks()
+    {
+        string td = Directory.CreateTempSubdirectory("qz_cli_suite_").FullName;
+        try
+        {
+            string srcDir = Path.Combine(td, "evidence");
+            Directory.CreateDirectory(srcDir);
+            string fA = Path.Combine(srcDir, "one.txt");
+            string fB = Path.Combine(srcDir, "two.txt");
+            string fC = Path.Combine(srcDir, "three.txt");
+            File.WriteAllText(fA, "Payload One QZip");
+            File.WriteAllText(fB, "Payload Two QZip");
+            File.WriteAllText(fC, "Payload Three QZip");
+
+            string qzArc = Path.Combine(td, "vault_bundle.qz");
+            Environment.SetEnvironmentVariable("QZ_TEST_SECRET", "QubitVault-7Zip-CLI-Secret-2026!");
+
+            // 1. qz i & qz h
+            Assert.Equal(0, Program.RunCli(["i"]));
+            Assert.Equal(0, Program.RunCli(["h", "-scrcBLAKE3", fA]));
+
+            // 2. qz a (Add files to Post-Quantum .qz archive with -mx=5 -m0=ZSTD -par)
+            Assert.Equal(0, Program.RunCli(["a", "-tqz", "-mx=5", "-m0=ZSTD", "-par", "--passphrase-env", "QZ_TEST_SECRET", qzArc, srcDir]));
+            Assert.True(File.Exists(qzArc));
+            Assert.True(File.Exists(qzArc + ".par"));
+
+            // 3. qz l (List) & qz t (Test integrity)
+            Assert.Equal(0, Program.RunCli(["l", "--passphrase-env", "QZ_TEST_SECRET", qzArc]));
+            Assert.Equal(0, Program.RunCli(["t", "--passphrase-env", "QZ_TEST_SECRET", qzArc]));
+
+            // 4. qz rn (Rename entry inside encrypted .qz archive) & negative traversal block
+            Assert.ThrowsAny<Exception>(() =>
+                Program.RunCli(["rn", "--passphrase-env", "QZ_TEST_SECRET", qzArc, "evidence/two.txt", "../../escape.txt"]));
+            Assert.Equal(0, Program.RunCli(["rn", "--passphrase-env", "QZ_TEST_SECRET", qzArc, "evidence/two.txt", "evidence/two_renamed.txt"]));
+
+            // 5. qz d (Delete entry inside encrypted .qz archive)
+            Assert.Equal(0, Program.RunCli(["d", "--passphrase-env", "QZ_TEST_SECRET", qzArc, "evidence/three.txt"]));
+            var listed = CodecsAndVolumes.ListArchiveEntriesUniversal(qzArc, "QubitVault-7Zip-CLI-Secret-2026!");
+            Assert.Equal(2, listed.Count);
+            Assert.Contains(listed, x => x.RelPath == "evidence/two_renamed.txt");
+            Assert.DoesNotContain(listed, x => x.RelPath == "evidence/three.txt");
+
+            // 6. qz x (Extract with full paths) & qz e (Extract flat without directory names)
+            string extFull = Path.Combine(td, "out_full");
+            Assert.Equal(0, Program.RunCli(["x", "--passphrase-env", "QZ_TEST_SECRET", $"-o{extFull}", qzArc]));
+            Assert.Equal("Payload Two QZip", File.ReadAllText(Path.Combine(extFull, "evidence", "two_renamed.txt")));
+
+            string extFlat = Path.Combine(td, "out_flat");
+            Assert.Equal(0, Program.RunCli(["e", "--passphrase-env", "QZ_TEST_SECRET", $"-o{extFlat}", qzArc]));
+            Assert.Equal("Payload One QZip", File.ReadAllText(Path.Combine(extFlat, "one.txt")));
+
+            // 7. -mx=0 Store mode records STORE codec
+            string storeQz = Path.Combine(td, "store_mode.qz");
+            Assert.Equal(0, Program.RunCli(["a", "-mx=0", "--passphrase-env", "QZ_TEST_SECRET", storeQz, fA]));
+            var stExt = CodecsAndVolumes.ExtractPqc7zArchive(storeQz, td, "QubitVault-7Zip-CLI-Secret-2026!", listOnly: true);
+            Assert.Equal("STORE", stExt.Manifest["codec"]?.GetValue<string>());
+
+            // 8. Leading-dash option injection rejected
+            Assert.Throws<ArgumentException>(() =>
+                Program.RunCli(["a", "--evil-unrecognized-switch", qzArc, fA]));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("QZ_TEST_SECRET", null);
+            Directory.Delete(td, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Test10_FullCodeAndSecurityAudit_StreamingCrc32_SignerEnforcement_HwSlotPreservation_And_InstallerSafety()
+    {
+        string td = Directory.CreateTempSubdirectory("qz_audit10_").FullName;
+        try
+        {
+            // 1. IEEE 802.3 CRC-32 standard vector ("123456789" -> CBF43926) + multi-chunk (>64 KiB) streaming hash equivalence
+            string vecFile = Path.Combine(td, "crc_vec.txt");
+            File.WriteAllBytes(vecFile, "123456789"u8.ToArray());
+            var vecRep = CodecsAndVolumes.ComputeFileChecksums(vecFile);
+            Assert.Equal("CBF43926", vecRep.Crc32Hex);
+
+            byte[] bigBuf = RandomNumberGenerator.GetBytes(195 * 1024);
+            string bigFile = Path.Combine(td, "multi_chunk.bin");
+            File.WriteAllBytes(bigFile, bigBuf);
+            var bigRep = CodecsAndVolumes.ComputeFileChecksums(bigFile);
+            var dualExp = CryptoEngine.ComputeDualDigest(bigBuf);
+            Assert.Equal(dualExp.Sha384, bigRep.Sha384Hex);
+            Assert.Equal(dualExp.Blake3, bigRep.Blake3Hex);
+
+            // 2. Trusted Signer Public Key Enforcement on qz t / qz x / qz l (rejects wrong key & unsigned archives)
+            var (sigPubA, sigPrivA) = CryptoEngine.GenerateSignatureKeypair("MLDSA65-ED25519");
+            var (sigPubWrong, _) = CryptoEngine.GenerateSignatureKeypair("MLDSA65-ED25519");
+            string privAPath = Path.Combine(td, "sigA.priv.json");
+            string pubAPath = Path.Combine(td, "sigA.pub.json");
+            string pubWrongPath = Path.Combine(td, "sigWrong.pub.json");
+            File.WriteAllBytes(privAPath, CryptoEngine.CanonicalJsonBytes(sigPrivA));
+            File.WriteAllBytes(pubAPath, CryptoEngine.CanonicalJsonBytes(sigPubA));
+            File.WriteAllBytes(pubWrongPath, CryptoEngine.CanonicalJsonBytes(sigPubWrong));
+
+            Environment.SetEnvironmentVariable("QZ_AUDIT10_PW", "Audit10-Strong-Passphrase!");
+            string signedQz = Path.Combine(td, "signed.qz");
+            Assert.Equal(0, Program.RunCli(["a", "--passphrase-env", "QZ_AUDIT10_PW", "--signer-priv", privAPath, signedQz, vecFile]));
+            Assert.Equal(0, Program.RunCli(["t", "--passphrase-env", "QZ_AUDIT10_PW", "--trusted-signer-pub", pubAPath, signedQz]));
+
+            // Wrong signer public key MUST fail verification in qz t, qz l, and qz x!
+            Assert.ThrowsAny<Exception>(() =>
+                Program.RunCli(["t", "--passphrase-env", "QZ_AUDIT10_PW", "--trusted-signer-pub", pubWrongPath, signedQz]));
+            Assert.ThrowsAny<Exception>(() =>
+                Program.RunCli(["l", "--passphrase-env", "QZ_AUDIT10_PW", "--trusted-signer-pub", pubWrongPath, signedQz]));
+            Assert.ThrowsAny<Exception>(() =>
+                Program.RunCli(["x", "--passphrase-env", "QZ_AUDIT10_PW", "--trusted-signer-pub", pubWrongPath, $"-o{Path.Combine(td, "bad_out")}", signedQz]));
+
+            // Unsigned archive MUST fail when --trusted-signer-pub is required!
+            string unsignedQz = Path.Combine(td, "unsigned.qz");
+            Assert.Equal(0, Program.RunCli(["a", "--passphrase-env", "QZ_AUDIT10_PW", unsignedQz, vecFile]));
+            Assert.ThrowsAny<Exception>(() =>
+                Program.RunCli(["t", "--passphrase-env", "QZ_AUDIT10_PW", "--trusted-signer-pub", pubAPath, unsignedQz]));
+
+            // 3. Hardware-ID Lock Slot Preservation across qz u (update), qz rn (rename), and qz d (delete)
+            string fKeep = Path.Combine(td, "keep.txt");
+            string fTemp = Path.Combine(td, "temp.txt");
+            File.WriteAllText(fKeep, "Keep v1");
+            File.WriteAllText(fTemp, "Temp v1");
+
+            string hwQz = Path.Combine(td, "hw_locked.qz");
+            Assert.Equal(0, Program.RunCli(["a", "--passphrase-env", "QZ_AUDIT10_PW", "--hardware-lock", hwQz, fKeep, fTemp]));
+
+            File.WriteAllText(fKeep, "Keep v2");
+            File.SetLastWriteTimeUtc(fKeep, DateTime.UtcNow.AddSeconds(10));
+            Assert.Equal(0, Program.RunCli(["u", "--passphrase-env", "QZ_AUDIT10_PW", hwQz, fKeep]));
+            Assert.Equal(0, Program.RunCli(["rn", "--passphrase-env", "QZ_AUDIT10_PW", hwQz, "keep.txt", "keep_v2.txt"]));
+            Assert.Equal(0, Program.RunCli(["d", "--passphrase-env", "QZ_AUDIT10_PW", hwQz, "temp.txt"]));
+
+            var (_, hwPriv) = CrossPlatformAuth.LoadThisDeviceUnsealedKemPrivate();
+            var hwAudit = CodecsAndVolumes.ExtractPqc7zArchive(hwQz, td, "Audit10-Strong-Passphrase!", hardwareKemPriv: hwPriv, listOnly: true);
+            var slots = hwAudit.SecurityAudit["slots_used"]!.AsArray().Select(x => x!.GetValue<string>()).ToList();
+            Assert.Contains("hardware_device_pqc_kem", slots);
+            Assert.Contains("argon2id", slots);
+
+            // Without hardware key, password alone MUST fail to unlock hw_locked.qz!
+            Assert.Throws<UnauthorizedAccessException>(() =>
+                CodecsAndVolumes.ExtractPqc7zArchive(hwQz, td, "Audit10-Strong-Passphrase!", hardwareKemPriv: null, listOnly: true));
+
+            // 4. Safe Extraction Destination Validator blocks OS system trees & .pqc_usb_vault while allowing user folders
+            if (OperatingSystem.IsWindows())
+            {
+                Assert.Throws<ArgumentException>(() => UsbVaultEngine.ValidateSafeExtractionDestination(@"C:\"));
+                Assert.Throws<ArgumentException>(() => UsbVaultEngine.ValidateSafeExtractionDestination(@"C:\Windows\System32"));
+            }
+            Assert.Throws<ArgumentException>(() => UsbVaultEngine.ValidateSafeExtractionDestination(Path.Combine(td, ".pqc_usb_vault")));
+            string okDest = UsbVaultEngine.ValidateSafeExtractionDestination(Path.Combine(td, "user_restore_folder"));
+            Assert.EndsWith("user_restore_folder", okDest);
+
+            // 5. Windows Installer Non-Destructive Install & Uninstall Round-Trip (preserves unrelated user files!)
+            if (OperatingSystem.IsWindows())
+            {
+                string setupExe = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "dist", "QubitVault-Setup.exe"));
+                if (File.Exists(setupExe))
+                {
+                    string instTarget = Path.Combine(td, "sandbox_install");
+                    Directory.CreateDirectory(instTarget);
+                    string userFile = Path.Combine(instTarget, "unrelated_user_notes.txt");
+                    File.WriteAllText(userFile, "Do not delete unrelated files!");
+
+                    using (var pIn = Process.Start(new ProcessStartInfo(setupExe, $"--silent --no-registry --no-shortcuts --no-watcher --install-dir \"{instTarget}\"") { UseShellExecute = false, CreateNoWindow = true })!)
+                    {
+                        pIn.WaitForExit(30000);
+                        Assert.Equal(0, pIn.ExitCode);
+                    }
+                    Assert.True(File.Exists(Path.Combine(instTarget, "QubitVault.exe")));
+                    Assert.True(File.Exists(Path.Combine(instTarget, "qz.exe")));
+                    Assert.False(File.Exists(Path.Combine(instTarget, "Uninstall-QubitVault.cmd")));
+
+                    using (var pUn = Process.Start(new ProcessStartInfo(setupExe, $"--silent --uninstall --no-registry --no-shortcuts --install-dir \"{instTarget}\"") { UseShellExecute = false, CreateNoWindow = true })!)
+                    {
+                        pUn.WaitForExit(30000);
+                        Assert.Equal(0, pUn.ExitCode);
+                    }
+                    Assert.False(File.Exists(Path.Combine(instTarget, "qz.exe")));
+                    Assert.False(File.Exists(Path.Combine(instTarget, "QubitVault.exe")));
+                    Assert.True(File.Exists(userFile));
+                }
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("QZ_AUDIT10_PW", null);
+            Directory.Delete(td, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Test11_SelfContainedUsbExe_AutoLoginOnlyMode_MultiUsbRecognition_And_ZeroCleartextAccessBeforeLogin()
+    {
+        string td = Directory.CreateTempSubdirectory("qv_usb_builtin_").FullName;
+        try
+        {
+            string usbHub = Path.Combine(td, "ports");
+            string usb1 = Path.Combine(usbHub, "USB_Drive_1");
+            string usb2 = Path.Combine(usbHub, "USB_Drive_2");
+            Directory.CreateDirectory(usb1);
+            Directory.CreateDirectory(usb2);
+
+            // Place pre-existing unencrypted files/folders onto the USB drives BEFORE encrypting with QUBIT VAULT
+            string secretText1 = "CONFIDENTIAL_USB1_PAYLOAD_MUST_NEVER_REMAIN_CLEARTEXT";
+            string secretText2 = "CONFIDENTIAL_USB2_FOLDER_PAYLOAD_MUST_BE_SEALED";
+            File.WriteAllText(Path.Combine(usb1, "Financials_2026.csv"), secretText1);
+            string subFolder = Path.Combine(usb2, "ClientEvidence");
+            Directory.CreateDirectory(subFolder);
+            File.WriteAllText(Path.Combine(subFolder, "CaseNotes.txt"), secretText2);
+
+            string binStub = Path.Combine(td, "QubitVault.exe");
+            File.WriteAllBytes(binStub, "MZ-SELF-CONTAINED-QUBIT-VAULT-EXE"u8.ToArray());
+
+            // Encrypt both USB drives as a 2-of-2 Multi-USB Quantum RAID-0 Vault with built-in EXE & existing-file sealing
+            var init = UsbVaultEngine.InitializeUsbPqcVault([usb1, usb2], new VaultSetupConfig
+            {
+                VaultLabel = "PORTABLE-2USB-VAULT",
+                Passphrase = "USB-Master-Login-Password-2026!",
+                BundlePortableAppOnUsb = true,
+                PortableExecutableSourcePath = binStub,
+                SealExistingUsbFilesIntoVault = true,
+            });
+            Assert.Equal(2, init["member_count"]!.GetValue<int>());
+            Assert.Equal(2, init["migrated_loose_files"]!.GetValue<int>());
+
+            foreach (string u in new[] { usb1, usb2 })
+            {
+                // 1. Built-in executable is present directly on every USB drive (no host install needed, zero .bat/.ps1/.sh files)
+                string expectedBin = OperatingSystem.IsWindows() ? "QubitVault.exe" : "QubitVault";
+                Assert.True(File.Exists(Path.Combine(u, expectedBin)));
+                Assert.Empty(Directory.GetFiles(u, "*.bat", SearchOption.AllDirectories));
+                Assert.Empty(Directory.GetFiles(u, "*.ps1", SearchOption.AllDirectories));
+                Assert.Empty(Directory.GetFiles(u, "*.sh", SearchOption.AllDirectories));
+
+                // 2. ZERO cleartext user files or filenames remain anywhere on the USB surface!
+                Assert.False(File.Exists(Path.Combine(u, "Financials_2026.csv")));
+                Assert.False(Directory.Exists(Path.Combine(u, "ClientEvidence")));
+                foreach (string rawFile in Directory.EnumerateFiles(u, "*", SearchOption.AllDirectories))
+                {
+                    string fn = Path.GetFileName(rawFile);
+                    if (fn is "QubitVault.exe" or "QubitVault" or "Autorun.inf") continue;
+                    string asciiDump = Encoding.UTF8.GetString(File.ReadAllBytes(rawFile));
+                    Assert.DoesNotContain("Financials_2026.csv", asciiDump);
+                    Assert.DoesNotContain("CaseNotes.txt", asciiDump);
+                    Assert.DoesNotContain(secretText1, asciiDump);
+                    Assert.DoesNotContain(secretText2, asciiDump);
+                }
+
+                // 3. Launching built-in QubitVault.exe from the USB drive with 0 args boots STRICTLY into vault-login (Login Page ONLY)!
+                var (mode, target) = Program.DetectStartupModeForDirectory(u, []);
+                Assert.Equal("vault-login", mode);
+                Assert.Equal(u, target);
+            }
+
+            // 4. Desktop/normal folder without .pqc_usb_vault boots into normal suite dashboard
+            var (deskMode, deskTarget) = Program.DetectStartupModeForDirectory(td, []);
+            Assert.Equal("suite", deskMode);
+            Assert.Null(deskTarget);
+
+            // 5. Multi-USB mutual recognition & strict zero-access until valid password login
+            string unplugged = Path.Combine(td, "unplugged_usb2");
+            Directory.Move(usb2, unplugged);
+            var metaIncomplete = UsbVaultEngine.InspectVaultLoginMetadata(usb1);
+            Assert.False(metaIncomplete.AllMembersPresent);
+            Assert.Equal(1, metaIncomplete.AttachedCount);
+            Assert.Throws<UnauthorizedAccessException>(() =>
+                UsbVaultEngine.AuthenticateUsbVault(usb1, "USB-Master-Login-Password-2026!"));
+
+            // Re-plug Drive 2 into a different USB port -> drives recognize each other automatically!
+            string usb2PortB = Path.Combine(usbHub, "Port_B_Drive2");
+            Directory.Move(unplugged, usb2PortB);
+            var metaReady = UsbVaultEngine.InspectVaultLoginMetadata(usb1);
+            Assert.True(metaReady.AllMembersPresent);
+            Assert.Equal(2, metaReady.AttachedCount);
+
+            // Wrong password strictly denied
+            Assert.Throws<UnauthorizedAccessException>(() =>
+                UsbVaultEngine.AuthenticateUsbVault(usb1, "Wrong-Password!"));
+
+            // Valid login unlocks & restores the pre-existing USB files intact
+            var (dek, _) = UsbVaultEngine.AuthenticateUsbVault(usb2PortB, "USB-Master-Login-Password-2026!");
+            string restoreDir = Path.Combine(td, "unlocked_restore");
+            var restored = UsbVaultEngine.VaultExtractFiles(usb1, dek, restoreDir);
+            Assert.Equal(2, restored.Count);
+            Assert.Equal(secretText1, File.ReadAllText(Path.Combine(restoreDir, "Financials_2026.csv")));
+            Assert.Equal(secretText2, File.ReadAllText(Path.Combine(restoreDir, "ClientEvidence", "CaseNotes.txt")));
+        }
+        finally
+        {
+            Directory.Delete(td, recursive: true);
+        }
+    }
+}

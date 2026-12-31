@@ -1,0 +1,389 @@
+using System.Text.Json.Nodes;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Layout;
+using Avalonia.Media;
+using Pqc7Zip.Core;
+
+namespace Pqc7Zip.App;
+
+public enum QuickShellAction
+{
+    QuickSealQz,
+    QuickCreateZip,
+    ExtractHere,
+    ExtractToSubfolder,
+    TestArchive,
+}
+
+/// <summary>
+/// Compact 7-Zip-style right-click Explorer / Linux file-manager popup dialog for QUBIT VAULT (QZip).
+/// Lets users immediately seal a Post-Quantum .qz archive ("Add to .qz Archive (PQC-Enabled)"),
+/// create a .zip, extract in-place / to subfolder, or test archive integrity directly from right-click.
+/// </summary>
+public sealed class QuickShellWindow : Window
+{
+    private readonly FortressUiSettings _settings;
+    private readonly FortressThemePreset _preset;
+    private readonly QuickShellAction _action;
+    private readonly string _targetPath;
+
+    public QuickShellWindow(QuickShellAction action, string targetPath, FortressUiSettings? initialSettings = null)
+    {
+        _action = action;
+        _targetPath = Path.GetFullPath(targetPath);
+        _settings = initialSettings ?? ThemeManager.Load();
+        _preset = ThemeManager.GetPreset(_settings.ThemeId);
+
+        Icon = BrandAssets.GetWindowIcon();
+        Title = action switch
+        {
+            QuickShellAction.QuickSealQz        => "QUBIT VAULT · Quick Seal to .qz (PQC-Enabled)",
+            QuickShellAction.QuickCreateZip     => "QUBIT VAULT · Add to .zip Archive",
+            QuickShellAction.ExtractHere        => "QUBIT VAULT · Extract Here (QZip)",
+            QuickShellAction.ExtractToSubfolder => "QUBIT VAULT · Extract to Subfolder (QZip)",
+            _                                   => "QUBIT VAULT · Test Archive Integrity (Qz)",
+        };
+
+        Width = 490;
+        SizeToContent = SizeToContent.Height;
+        CanResize = false;
+        WindowStartupLocation = WindowStartupLocation.CenterScreen;
+        Background = ThemeManager.Brush(_preset.WindowBg, _settings.MasterBrightness);
+        FontSize = _settings.FontBodyPx;
+        ThemeManager.ApplyInteractiveHoverStyles(this, _preset, _settings);
+
+        Content = BuildContent();
+    }
+
+    private Control BuildContent()
+    {
+        var root = new StackPanel { Spacing = 10, Margin = new Thickness(16) };
+
+        // Top compact QUBIT VAULT brand header
+        var headRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, VerticalAlignment = VerticalAlignment.Center };
+        if (BrandAssets.GetCrowEmblemBitmap() is { } bmp)
+        {
+            headRow.Children.Add(new Image { Source = bmp, Width = 34, Height = 34 });
+        }
+        headRow.Children.Add(new StackPanel
+        {
+            Spacing = 1,
+            Children =
+            {
+                Txt("QUBIT VAULT · QZip (qz)", 14, FontWeight.Bold, _preset.TxtPrimary),
+                Txt("CROW Innovations · Post-Quantum 7-Zip Right-Click Action", 11, FontWeight.Normal, _preset.TxtMuted),
+            },
+        });
+        root.Children.Add(headRow);
+
+        if (_action == QuickShellAction.QuickSealQz)
+            root.Children.Add(BuildQuickSealQzCard());
+        else if (_action == QuickShellAction.QuickCreateZip)
+            root.Children.Add(BuildQuickZipCard());
+        else
+            root.Children.Add(BuildExtractOrTestCard());
+
+        return root;
+    }
+
+    private static string DefaultOutputArchiveForTarget(string targetPath, string ext)
+    {
+        string trimmed = targetPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (File.Exists(trimmed))
+        {
+            string dir = Path.GetDirectoryName(trimmed) ?? ".";
+            string stem = Path.GetFileNameWithoutExtension(trimmed);
+            if (!string.IsNullOrEmpty(stem))
+                return Path.Combine(dir, stem + ext);
+        }
+        return trimmed + ext;
+    }
+
+    private Control BuildQuickSealQzCard()
+    {
+        string defaultOut = DefaultOutputArchiveForTarget(_targetPath, ".qz");
+        var outBox = MakeInput(defaultOut);
+        var pass1 = MakeInput("", "Enter Post-Quantum archive passphrase...", password: true);
+        var pass2 = MakeInput("", "Confirm passphrase...", password: true);
+        var hwChk = new CheckBox
+        {
+            IsChecked = false,
+            Content = Txt("Bind to this PC's Hardware-ID PQC Key (PQC-Enabled)", 12, FontWeight.Normal, _preset.TxtPrimary),
+        };
+        var parChk = new CheckBox
+        {
+            IsChecked = true,
+            Content = Txt("Create Reed-Solomon Recovery Parity (.qz.par)", 12, FontWeight.Normal, _preset.TxtPrimary),
+        };
+        var status = MakeStatus();
+
+        var cancelBtn = MakeBtn("Cancel", primary: false);
+        cancelBtn.Click += (_, _) => Close();
+        var sealBtn = MakeBtn("Seal .qz Archive", primary: true);
+        sealBtn.Click += (_, _) =>
+        {
+            try
+            {
+                string pw = pass1.Text ?? "";
+                if (!string.IsNullOrEmpty(pw) && pw != (pass2.Text ?? ""))
+                    throw new ArgumentException("Passphrases do not match.");
+                if (string.IsNullOrEmpty(pw) && hwChk.IsChecked != true)
+                    throw new ArgumentException("Enter a passphrase or check Hardware-ID PQC Key Lock.");
+
+                JsonObject? hwPub = hwChk.IsChecked == true
+                    ? CrossPlatformAuth.GetOrEnrollThisDevicePqcIdentity()["certificate"]!["kem_public"]!.AsObject()
+                    : null;
+
+                var res = CodecsAndVolumes.CreateArchiveWith7ZipOptions(
+                    [_targetPath],
+                    (outBox.Text ?? defaultOut).Trim(),
+                    "ZSTD",
+                    5,
+                    new ArchiveSecurityOptions
+                    {
+                        AeadProfile = "CASCADE-AES256GCM-CHACHA20",
+                        Passphrase = string.IsNullOrEmpty(pw) ? null : pw,
+                        HardwareKemPub = hwPub,
+                    },
+                    new Classic7ZipOptions { ArchiveFormat = "qz", VerifyAfterCreation = true },
+                    createParity: parChk.IsChecked == true);
+
+                SetStatus(status, $"Sealed {res.FileCount} file(s) -> {Path.GetFileName(res.Parts[0])} ({res.TotalEncryptedBytes:N0} B · BLAKE3 {res.ContainerDigests.Blake3[..12]}..)", false);
+                sealBtn.IsEnabled = false;
+                cancelBtn.Content = "Done";
+            }
+            catch (Exception ex)
+            {
+                SetStatus(status, ex.Message, true);
+            }
+        };
+
+        return Card(new StackPanel
+        {
+            Spacing = 8,
+            Children =
+            {
+                Field("Source Target", Txt(_targetPath, 11.5, FontWeight.Normal, _preset.TxtSecondary, mono: true)),
+                Field("Output QZip Archive (.qz · PQC-Enabled)", outBox),
+                Field("Passphrase (Argon2id + Cascade AES-256-GCM + ChaCha20)", pass1),
+                Field("Confirm Passphrase", pass2),
+                hwChk,
+                parChk,
+                status,
+                BtnRow(cancelBtn, sealBtn),
+            },
+        });
+    }
+
+    private Control BuildQuickZipCard()
+    {
+        string outZip = DefaultOutputArchiveForTarget(_targetPath, ".zip");
+        var status = MakeStatus();
+        var closeBtn = MakeBtn("Close", primary: true);
+        closeBtn.Click += (_, _) => Close();
+
+        try
+        {
+            var res = CodecsAndVolumes.CreateArchiveWith7ZipOptions(
+                [_targetPath], outZip, "DEFLATE", 5,
+                new ArchiveSecurityOptions(),
+                new Classic7ZipOptions { ArchiveFormat = "zip" });
+            SetStatus(status, $"Created {outZip} ({res.FileCount} item(s) · {res.TotalEncryptedBytes:N0} B).", false);
+        }
+        catch (Exception ex)
+        {
+            SetStatus(status, ex.Message, true);
+        }
+
+        return Card(new StackPanel { Spacing = 8, Children = { status, BtnRow(closeBtn) } });
+    }
+
+    private Control BuildExtractOrTestCard()
+    {
+        bool isQzip = CodecsAndVolumes.IsQZipContainerPath(_targetPath);
+        string parentDir = Path.GetDirectoryName(_targetPath) ?? ".";
+        string stem = Path.GetFileNameWithoutExtension(_targetPath);
+        if (stem.EndsWith(".tar", StringComparison.OrdinalIgnoreCase))
+            stem = Path.GetFileNameWithoutExtension(stem);
+
+        string destDir = _action == QuickShellAction.ExtractToSubfolder
+            ? Path.Combine(parentDir, stem)
+            : parentDir;
+
+        var passBox = MakeInput("", "Passphrase (leave blank if unencrypted or Hardware-Locked)", password: true);
+        var overwriteCombo = new ComboBox
+        {
+            ItemsSource = new ComboOption[]
+            {
+                new("OverwriteExisting", "Overwrite existing files"),
+                new("SkipExisting",      "Skip existing files"),
+                new("AutoRename",        "Auto-rename extracting files"),
+            },
+            SelectedIndex = 0,
+            Height = 32,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Background = ThemeManager.Brush(_preset.InputBg),
+            Foreground = ThemeManager.Brush(_preset.TxtPrimary),
+            BorderBrush = ThemeManager.Brush(_preset.BorderSubtle),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(5),
+        };
+        var status = MakeStatus();
+        var closeBtn = MakeBtn("Cancel", primary: false);
+        closeBtn.Click += (_, _) => Close();
+
+        string primaryLabel = _action == QuickShellAction.TestArchive ? "Test Archive" : "Extract Now";
+        var goBtn = MakeBtn(primaryLabel, primary: true);
+
+        void RunOperation()
+        {
+            try
+            {
+                string? pw = string.IsNullOrEmpty(passBox.Text) ? null : passBox.Text;
+                if (_action == QuickShellAction.TestArchive)
+                {
+                    var (_, _, summary) = CodecsAndVolumes.TestArchiveIntegrity(_targetPath, pw);
+                    SetStatus(status, summary, false);
+                }
+                else if (!isQzip)
+                {
+                    var files = CodecsAndVolumes.ExtractLegacyArchiveCrossPlatform(_targetPath, destDir);
+                    SetStatus(status, $"Extracted {files.Count} file(s) -> {destDir}", false);
+                }
+                else
+                {
+                    JsonObject? hwPriv = null;
+                    try { (_, hwPriv) = CrossPlatformAuth.LoadThisDeviceUnsealedKemPrivate(); } catch { /* optional */ }
+                    var oMode = Enum.Parse<ExtractOverwriteMode>(((ComboOption?)overwriteCombo.SelectedItem)?.Value ?? "OverwriteExisting");
+                    var res = CodecsAndVolumes.ExtractArchiveWith7ZipOptions(
+                        _targetPath, destDir, pw, hardwareKemPriv: hwPriv, overwriteMode: oMode);
+                    SetStatus(status, $"Verified & extracted {res.ExtractedFiles.Count} file(s) -> {destDir}", false);
+                }
+                goBtn.IsEnabled = false;
+                closeBtn.Content = "Done";
+            }
+            catch (Exception ex)
+            {
+                SetStatus(status, ex.Message, true);
+            }
+        }
+
+        goBtn.Click += (_, _) => RunOperation();
+
+        // Auto-execute immediately for non-PQC archives (.zip/.tar/.tar.zst/.7z) so right-click Extract Here is 1-click!
+        if (!isQzip)
+            Opened += (_, _) => RunOperation();
+
+        var stack = new StackPanel
+        {
+            Spacing = 8,
+            Children =
+            {
+                Field("Archive", Txt(_targetPath, 11.5, FontWeight.Normal, _preset.TxtSecondary, mono: true)),
+            },
+        };
+        if (_action != QuickShellAction.TestArchive)
+        {
+            stack.Children.Add(Field("Destination Folder", Txt(destDir, 11.5, FontWeight.Normal, _preset.TxtSecondary, mono: true)));
+            if (isQzip)
+                stack.Children.Add(Field("Overwrite Mode (7-Zip Standard)", overwriteCombo));
+        }
+        if (isQzip)
+            stack.Children.Add(Field("QZip Passphrase", passBox));
+        stack.Children.Add(status);
+        stack.Children.Add(BtnRow(closeBtn, goBtn));
+        return Card(stack);
+    }
+
+    private Control Card(Control child) =>
+        new Border
+        {
+            BorderBrush = ThemeManager.Brush(_preset.BorderSubtle),
+            BorderThickness = new Thickness(0, 1, 0, 0),
+            Padding = new Thickness(0, 8, 0, 0),
+            Child = child,
+        };
+
+    private TextBlock Txt(string text, double size, FontWeight weight, string hex, bool mono = false, bool wrap = false) =>
+        new()
+        {
+            Text = text,
+            FontSize = size,
+            FontWeight = weight,
+            Foreground = ThemeManager.Brush(hex),
+            TextWrapping = wrap ? TextWrapping.Wrap : TextWrapping.NoWrap,
+            TextTrimming = wrap ? TextTrimming.None : TextTrimming.CharacterEllipsis,
+            FontFamily = mono ? new FontFamily("Consolas, JetBrains Mono, monospace") : FontFamily.Default,
+        };
+
+    private StackPanel Field(string label, Control input) =>
+        new() { Spacing = 3, Children = { Txt(label, 11.5, FontWeight.SemiBold, _preset.TxtSecondary), input } };
+
+    private TextBox MakeInput(string text, string watermark = "", bool password = false) =>
+        new()
+        {
+            Text = text,
+            Watermark = watermark,
+            Height = 32,
+            PasswordChar = password ? '●' : '\0',
+            Background = ThemeManager.Brush(_preset.InputBg),
+            Foreground = ThemeManager.Brush(_preset.TxtPrimary),
+            BorderBrush = ThemeManager.Brush(_preset.BorderSubtle),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(5),
+            Padding = new Thickness(9, 5),
+        };
+
+    private Button MakeBtn(string label, bool primary)
+    {
+        var b = new Button
+        {
+            Content = label,
+            Height = 32,
+            Padding = new Thickness(14, 0),
+            VerticalContentAlignment = VerticalAlignment.Center,
+            CornerRadius = new CornerRadius(5),
+            FontSize = 12.5,
+            FontWeight = FontWeight.SemiBold,
+            Background = primary ? ThemeManager.Brush(_preset.BtnBg, _settings.ButtonBrightness) : ThemeManager.Brush(_preset.MenuBg),
+            Foreground = primary ? ThemeManager.Brush(_preset.BtnFg) : ThemeManager.Brush(_preset.TxtPrimary),
+            BorderBrush = primary ? ThemeManager.Brush(_preset.BtnBg, _settings.ButtonBrightness) : ThemeManager.Brush(_preset.BorderStrong),
+            BorderThickness = new Thickness(1),
+        };
+        b.Classes.Add("pqc-lift");
+        b.Classes.Add(primary ? "pqc-primary" : "pqc-secondary");
+        return b;
+    }
+
+    private Border MakeStatus() =>
+        new()
+        {
+            Background = ThemeManager.Brush(_preset.InputBg),
+            BorderBrush = ThemeManager.Brush(_preset.BorderStrong),
+            BorderThickness = new Thickness(3, 1, 1, 1),
+            CornerRadius = new CornerRadius(4),
+            Padding = new Thickness(9, 6),
+            IsVisible = false,
+            Child = Txt("", 12, FontWeight.Normal, _preset.TxtPrimary, wrap: true),
+        };
+
+    private static void SetStatus(Border b, string msg, bool err)
+    {
+        b.BorderBrush = ThemeManager.Brush(err ? "#DC2626" : "#10B981");
+        if (b.Child is TextBlock tb) tb.Text = msg;
+        b.IsVisible = true;
+    }
+
+    private static StackPanel BtnRow(params Button[] btns)
+    {
+        var sp = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 8,
+            HorizontalAlignment = HorizontalAlignment.Right,
+        };
+        foreach (var b in btns) sp.Children.Add(b);
+        return sp;
+    }
+}

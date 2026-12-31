@@ -1,0 +1,134 @@
+<div align="center">
+  <img src="docs/images/qubit_vault_hero_banner.png" alt="QUBIT VAULT — 7-Zip with Post-Quantum Encryption" width="100%" />
+
+  <p>
+    <a href="https://crowinnovations.com"><img src="https://img.shields.io/badge/Engineered_by-CROW_Innovations-683AD7?style=flat-square" alt="CROW Innovations" /></a>
+    <img src="https://img.shields.io/badge/Version-2.1.0-5324B4?style=flat-square" alt="Version 2.1.0" />
+    <img src="https://img.shields.io/badge/NIST_PQC-FIPS_203_%7C_204_%7C_205-0F766E?style=flat-square" alt="NIST FIPS 203 204 205" />
+    <img src="https://img.shields.io/badge/Platform-Windows_x64_%7C_Linux_x64-1D4ED8?style=flat-square" alt="Windows and Linux" />
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-334155?style=flat-square" alt="Apache-2.0 License" /></a>
+  </p>
+
+  <h3>Future-Proof 7-Zip (<code>.qz</code>) with Full NIST Post-Quantum Cryptography &amp; Self-Contained 1–32 Drive Multi-USB Quantum RAID-0 Vaults</h3>
+</div>
+
+**QUBIT VAULT (`QZip` · `qz`)** is a native cross-platform C# archiver and portable multi-USB encryption suite built by **[CROW Innovations](https://crowinnovations.com)** to protect archives and removable drives against both modern classical attacks and *Harvest-Now, Decrypt-Later (HNDL)* quantum decryption.
+
+> **Apache-2.0 Attribution & Shoutout:** Special credit and thanks go to **Igor Pavlov**, original creator of **[7-Zip](https://www.7-zip.org/)**. QUBIT VAULT is an independent cross-platform Post-Quantum Cryptography archiver and Multi-USB Quantum RAID-0 suite engineered by **CROW Innovations**.
+
+---
+
+## Native Desktop Interface (Light Default + 1-Click Dark Mode)
+
+QUBIT VAULT pairs a live sortable file/archive browser on the left with a clean contextual task pane on the right—plus Windows Explorer and Linux (Nautilus, KDE Dolphin, Nemo) right-click context menus.
+
+![Qubit Vault 2.1.0 Default Light Mode](docs/images/ui_main_light.png)
+
+<details>
+<summary><b>View Dark Mode &amp; About Popup Screenshots</b></summary>
+<br />
+
+![Qubit Vault 2.1.0 Dark Mode](docs/images/ui_main_dark.png)
+
+![About Qubit Vault 2.1.0](docs/images/ui_about_popup.png)
+</details>
+
+---
+
+## Scale From 1 Portable USB Drive up to 32-Drive Quantum RAID-0
+
+Turn **1 single flash drive** into a self-contained Post-Quantum vault—or combine **2 to 32 USB drives** into a unified **`N-of-N` Quantum RAID-0 array** limited only by your available USB ports and hubs:
+
+![Scale From 1 Portable USB Vault up to 32-Drive Quantum RAID-0](docs/images/usb_scaling_1_to_32_drives.png)
+
+- **Built Directly Into the USB Drive(s)**: Initializing a vault embeds `QubitVault.exe` directly onto every member USB drive—no software installation is needed when plugging into another PC.
+- **Port-Order Independent**: Plug a 3-drive (or 12-drive) array into **any** USB ports in **any** order; QUBIT VAULT automatically discovers all sibling drives by cryptographic array UUID.
+- **Strict Login-Only Gate**: Launching from an encrypted USB (or inserting the USBs on an installed PC) opens **only the 3D Login Gate**. Zero filenames and zero file contents are accessible until every required USB drive is attached and unlocked:
+
+| Multi-USB Setup (`USB vault` Tab) | Self-Contained 3D Quantum RAID-0 Login Gate |
+| --- | --- |
+| ![Multi-USB Quantum RAID-0 Setup](docs/images/ui_usb_raid0_setup.png) | ![3D Quantum Lattice 3-of-3 USB Login Gate](docs/images/ui_3d_usb_login_gate.png) |
+
+---
+
+## How Encrypted Quantum RAID-0 Spreads Data Across Multiple USBs
+
+Before a single byte touches any USB drive, QUBIT VAULT compresses the payload, seals both **data and filenames** with NIST Post-Quantum Cryptography, 3-pass shreds pre-existing loose cleartext files off the USB drives, and slices the ciphertext into interleaved stripes (`S0, S1, S2, …`) distributed round-robin across every member drive:
+
+![How Qubit Vault Encrypts and Spreads Stripes Across Multiple USB Drives](docs/images/quantum_raid0_striping_diagram.png)
+
+- **All `N` Drives Attached + Valid Auth**: Stripes reassemble in memory, verify dual **`SHA-384` + `256-bit BLAKE3`** digests per stripe, and unlock your unified vault.
+- **Any 1 Drive Missing**: Even if an attacker seizes `2 of 3` (or `31 of 32`) USB drives, neither the master key nor the interleaved ciphertext stream can be reconstructed—exposing **zero filenames and zero plaintext bytes**.
+
+---
+
+## Active Self-Destruct, Multi-Factor Hardware Locks & Self-Healing Parity
+
+Every defense layer is operator-controlled so you can dial in the exact security posture you need:
+
+![Multi-Layer Post-Quantum Security and Active Self-Destruct Failsafes](docs/images/defense_layers_and_self_destruct.png)
+
+| Capability | How It Protects Your Data |
+| --- | --- |
+| **NIST Post-Quantum Core** | **FIPS 203** Hybrid `ECDH-P384 + ML-KEM-1024` (`HKDF-SHA-512`) & `X25519 + ML-KEM-768`; **FIPS 204** `ML-DSA-87 + ECDSA-P384` & `ML-DSA-65 + Ed25519`; **FIPS 205** stateless `SLH-DSA-SHA2-128s`. |
+| **Dual-Key Cascade AEAD & KDF** | `Argon2id` (`64–256 MiB` RAM) + independent-key Cascade **`AES-256-GCM` + `ChaCha20-Poly1305`** with encrypted archive & vault filenames. |
+| **4-Layer Unlock Controls** | Combine **Passphrase** + **Hardware-ID PQC Lock** (binds decryption to a specific PC's `ML-KEM-1024` identity) + **6-Digit TOTP Authenticator 2FA** + **SSO Identity**. |
+| **Silent 3-Pass Self-Destruct** | Optional failsafes execute an immediate 3-pass cryptographic shred of vault headers and stripes on **max failed login attempts**, **first-fail countdown expiry**, **dead-man inactivity days**, or a **Panic / Duress Password**. |
+| **Self-Healing `.par` & Chaff** | **`GF(2^8)` Reed-Solomon (`.par`)** recovery files heal corrupted bytes automatically, while optional **anti-forensic chaff blocks** disguise real vault utilization. |
+
+---
+
+## Releases & Quick Start
+
+Download ready-to-run single-file binaries from **[GitHub Releases](../../releases)**:
+
+1. **`QubitVault.exe`** *(Windows x64 Standalone)* — Zero-install Desktop GUI, full `7z`-compatible CLI, and self-embedding USB Vault engine.
+2. **`QubitVault-Setup.exe`** *(Windows x64 Installer)* — Installs `QubitVault.exe` + `qz` CLI on `PATH`, registers the Windows Explorer **`QUBIT VAULT (QZip)`** right-click menu & `.qz` file association, and enables automatic USB Vault login prompts (`--watch-usb`).
+3. **`qz-linux-x64`** *(Linux x64 Standalone & Self-Installer)* — Run `./qz-linux-x64` for the Desktop GUI, `./qz-linux-x64 a|x|l|t|...` for the CLI, or `./qz-linux-x64 install` to register Nautilus / Dolphin / Nemo right-click menus and `~/.local/bin/qz`.
+
+---
+
+## `qz` CLI Quick Reference (`7z`-Compatible)
+
+```powershell
+# Create a Post-Quantum encrypted .qz archive with ZSTD level 5 & Reed-Solomon .par parity:
+$env:QZ_PW = "Replace-With-Strong-Passphrase"
+qz a -tqz -mx=5 -m0=ZSTD -par --passphrase-env QZ_PW backup.qz ./Documents ./Report.pdf
+
+# List ('l'), Test integrity ('t'), Extract full paths ('x'), or Extract flat ('e'):
+qz l --passphrase-env QZ_PW backup.qz
+qz t --passphrase-env QZ_PW backup.qz
+qz x --passphrase-env QZ_PW backup.qz -o./Restored
+qz e --passphrase-env QZ_PW backup.qz -o./FlatOut -aou
+
+# Update ('u'), Rename ('rn'), Delete ('d'), BLAKE3/SHA-384 Checksums ('h'), or Benchmark ('b'):
+qz u  --passphrase-env QZ_PW backup.qz ./Documents
+qz rn --passphrase-env QZ_PW backup.qz Documents/old.txt Documents/new.txt
+qz d  --passphrase-env QZ_PW backup.qz Documents/obsolete.txt
+qz h -scrc* ./Report.pdf
+qz b
+
+# Scan removable USB drives & initialize a 3-of-3 Multi-USB Quantum RAID-0 Vault from CLI:
+qz usb-scan
+qz usb-init --drives E:\ F:\ G:\ --label "FIELD-RAID0" --passphrase-env QZ_PW --hardware-lock
+Remove-Item Env:\QZ_PW
+```
+
+---
+
+## Build & Verify From Source (.NET 9)
+
+```bash
+# Run the full cross-platform cryptographic, CLI, USB RAID-0 & headless UI test suite:
+dotnet test dotnet/Pqc7Zip.Tests/Pqc7Zip.Tests.csproj
+
+# Package clean single-file Windows & Linux deliverables into dist/:
+dotnet run --project dotnet/Pqc7Zip.Packager/Pqc7Zip.Packager.csproj -c Release
+```
+
+---
+
+## License
+
+Licensed under the **[Apache License, Version 2.0](LICENSE)** · Copyright © 2026 **[CROW Innovations](https://crowinnovations.com)**.  
+Original **7-Zip** created by **Igor Pavlov** ([7-zip.org](https://www.7-zip.org/)).
