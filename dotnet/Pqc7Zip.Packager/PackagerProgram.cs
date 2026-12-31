@@ -76,7 +76,7 @@ internal static class PackagerProgram
             string stubExe = Path.Combine(tempOut, "_setup_stub.exe");
 
             RunProcess(cscExe, [
-                "/nologo", "/optimize+", "/debug-", "/target:winexe",
+                "/nologo", "/optimize+", "/debug-", "/platform:x64", "/target:winexe",
                 $"/win32icon:{icoPath}",
                 $"/resource:{bannerPath},qubit_vault_banner.png",
                 $"/out:{stubExe}",

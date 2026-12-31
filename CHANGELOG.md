@@ -2,6 +2,10 @@
 
 All notable changes to **QUBIT VAULT (`QZip` · `qz`)** are documented in this file.
 
+## [2.2.2] - 2026-12-31
+### Fixed
+- **Native x64 Installer Architecture (`/platform:x64`)**: Compiled `QubitVault-Setup.exe` as a native 64-bit (`0x8664`) Windows executable instead of WOW64 32-bit-preferred so **Everyone / All Users (`SYSTEM`)** always targets `C:\Program Files\QubitVault` and native 64-bit `HKLM` (never `C:\Program Files (x86)` or `WOW6432Node`) and cleanly stops running 64-bit `QubitVault.exe` background instances during upgrades.
+
 ## [2.2.1] - 2026-12-31
 ### Fixed & Improved
 - **Local User vs Everyone Installer Prompt**: Clarified the `QubitVault-Setup.exe` scope prompt (`1. Install QUBIT VAULT for Local User or Everyone:` -> `Local User Only` vs `Everyone / All Users`), disabled WinForms mnemonic `&` consumption (`UseMnemonic = false`) so `&` renders cleanly in option labels, and hardened directory quoting (`NormalizeInstallDir` + `QuoteArg`) against trailing-backslash path escaping during UAC `--system` elevation.

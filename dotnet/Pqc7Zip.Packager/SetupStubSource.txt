@@ -300,7 +300,7 @@ internal static class QubitVaultSetupProgram
             using (var uk = hive.CreateSubKey(UninstallRegKey))
             {
                 uk.SetValue("DisplayName", "QUBIT VAULT (QZip Post-Quantum 7-Zip & Multi-USB Vault)");
-                uk.SetValue("DisplayVersion", "2.2.1");
+                uk.SetValue("DisplayVersion", "2.2.2");
                 uk.SetValue("Publisher", "CROW Innovations (https://crowinnovations.com)");
                 uk.SetValue("InstallLocation", fullDir);
                 uk.SetValue("InstallScope", systemScope ? "System" : "User");
@@ -423,7 +423,7 @@ internal sealed class SetupWizardForm : Form
 
     public SetupWizardForm(string defaultDir, bool initialSystemScope, bool startInUninstall)
     {
-        Text = "QUBIT VAULT v2.2.1 Setup — QZip Post-Quantum 7-Zip (CROW Innovations)";
+        Text = "QUBIT VAULT v2.2.2 Setup — QZip Post-Quantum 7-Zip (CROW Innovations)";
         ClientSize = new Size(660, 530);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;

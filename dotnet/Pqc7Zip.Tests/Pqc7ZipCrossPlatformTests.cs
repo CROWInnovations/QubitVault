@@ -957,6 +957,17 @@ public sealed class Pqc7ZipCrossPlatformTests
         string setupExe = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "dist", "QubitVault-Setup.exe"));
         if (!File.Exists(setupExe)) return;
 
+        // Verify QubitVault-Setup.exe is compiled as a true 64-bit AMD64 PE (0x8664) so SpecialFolder.ProgramFiles
+        // resolves to C:\Program Files (never WOW64 C:\Program Files (x86)) and HKLM writes to native 64-bit registry!
+        byte[] peHead = new byte[512];
+        using (var fsPe = new FileStream(setupExe, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        {
+            _ = fsPe.Read(peHead, 0, peHead.Length);
+        }
+        int peOffset = BitConverter.ToInt32(peHead, 0x3C);
+        ushort machine = BitConverter.ToUInt16(peHead, peOffset + 4);
+        Assert.Equal((ushort)0x8664, machine);
+
         // Verify QuoteArg & NormalizeInstallDir directly on the compiled QubitVault-Setup.exe assembly
         var asm = System.Reflection.Assembly.LoadFile(setupExe);
         var progType = asm.GetType("QubitVaultSetupProgram", throwOnError: true)!;
