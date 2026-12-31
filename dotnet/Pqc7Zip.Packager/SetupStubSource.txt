@@ -41,6 +41,54 @@ internal static class QubitVaultSetupProgram
         return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "QubitVault");
     }
 
+    internal static string NormalizeInstallDir(string dir)
+    {
+        if (string.IsNullOrWhiteSpace(dir))
+            return DefaultUserInstallDir();
+        string expanded = Environment.ExpandEnvironmentVariables(dir.Trim());
+        string full = Path.GetFullPath(expanded);
+        string root = Path.GetPathRoot(full) ?? "";
+        if (full.Length > root.Length)
+            full = full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        return full;
+    }
+
+    internal static string QuoteArg(string arg)
+    {
+        if (string.IsNullOrEmpty(arg))
+            return "\"\"";
+        var sb = new StringBuilder();
+        sb.Append('"');
+        int backslashes = 0;
+        for (int i = 0; i < arg.Length; i++)
+        {
+            char c = arg[i];
+            if (c == '\\')
+            {
+                backslashes++;
+            }
+            else if (c == '"')
+            {
+                sb.Append('\\', backslashes * 2 + 1);
+                sb.Append('"');
+                backslashes = 0;
+            }
+            else
+            {
+                if (backslashes > 0)
+                {
+                    sb.Append('\\', backslashes);
+                    backslashes = 0;
+                }
+                sb.Append(c);
+            }
+        }
+        if (backslashes > 0)
+            sb.Append('\\', backslashes * 2);
+        sb.Append('"');
+        return sb.ToString();
+    }
+
     [STAThread]
     private static int Main(string[] args)
     {
@@ -82,18 +130,20 @@ internal static class QubitVaultSetupProgram
                 createShortcuts = false;
             else if (a.Equals("--install-dir", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
             {
-                installDir = Path.GetFullPath(args[++i]);
+                installDir = NormalizeInstallDir(args[++i]);
                 explicitDir = true;
             }
         }
 
         if (!explicitDir)
             installDir = systemScope ? DefaultSystemInstallDir() : DefaultUserInstallDir();
+        else
+            installDir = NormalizeInstallDir(installDir);
 
         if (uninstall && silent)
         {
             if (systemScope && !IsAdministrator())
-                return RunElevatedSelf("--uninstall --silent --system --install-dir \"" + installDir + "\"");
+                return RunElevatedSelf("--uninstall --silent --system --install-dir " + QuoteArg(installDir));
             PerformUninstall(installDir, systemScope, registerShell, createShortcuts);
             return 0;
         }
@@ -102,7 +152,7 @@ internal static class QubitVaultSetupProgram
         {
             if (systemScope && !IsAdministrator())
             {
-                var fwd = new List<string> { "--silent", "--system", "--install-dir", "\"" + installDir + "\"" };
+                var fwd = new List<string> { "--silent", "--system", "--install-dir", QuoteArg(installDir) };
                 if (!registerShell) fwd.Add("--no-registry");
                 if (!addToPath) fwd.Add("--no-path");
                 if (!createShortcuts) fwd.Add("--no-shortcuts");
@@ -161,7 +211,7 @@ internal static class QubitVaultSetupProgram
 
     internal static void PerformInstall(string installDir, bool systemScope, bool registerShell, bool addToPath, bool createShortcuts, bool startWatcher = true)
     {
-        string fullDir = Path.GetFullPath(installDir);
+        string fullDir = NormalizeInstallDir(installDir);
         Directory.CreateDirectory(fullDir);
         StopRunningInstancesInDirectory(fullDir);
 
@@ -229,7 +279,7 @@ internal static class QubitVaultSetupProgram
         {
             string pathFlag = addToPath ? "" : " --no-path";
             string scopeFlag = systemScope ? " --system" : " --user";
-            var psi = new ProcessStartInfo(mainExe, "context-menu --install --install-dir \"" + fullDir + "\"" + pathFlag + scopeFlag)
+            var psi = new ProcessStartInfo(mainExe, "context-menu --install --install-dir " + QuoteArg(fullDir) + pathFlag + scopeFlag)
             {
                 WorkingDirectory = fullDir,
                 UseShellExecute = false,
@@ -250,7 +300,7 @@ internal static class QubitVaultSetupProgram
             using (var uk = hive.CreateSubKey(UninstallRegKey))
             {
                 uk.SetValue("DisplayName", "QUBIT VAULT (QZip Post-Quantum 7-Zip & Multi-USB Vault)");
-                uk.SetValue("DisplayVersion", "2.2.0");
+                uk.SetValue("DisplayVersion", "2.2.1");
                 uk.SetValue("Publisher", "CROW Innovations (https://crowinnovations.com)");
                 uk.SetValue("InstallLocation", fullDir);
                 uk.SetValue("InstallScope", systemScope ? "System" : "User");
@@ -290,14 +340,14 @@ internal static class QubitVaultSetupProgram
 
     internal static void PerformUninstall(string installDir, bool systemScope, bool removeRegistry = true, bool removeShortcuts = true)
     {
-        string fullDir = Path.GetFullPath(installDir);
+        string fullDir = NormalizeInstallDir(installDir);
         StopRunningInstancesInDirectory(fullDir);
 
         string mainExe = Path.Combine(fullDir, "QubitVault.exe");
         if (removeRegistry && File.Exists(mainExe))
         {
             string scopeFlag = systemScope ? " --system" : " --user";
-            var psi = new ProcessStartInfo(mainExe, "context-menu --uninstall --remove-path --install-dir \"" + fullDir + "\"" + scopeFlag)
+            var psi = new ProcessStartInfo(mainExe, "context-menu --uninstall --remove-path --install-dir " + QuoteArg(fullDir) + scopeFlag)
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,
@@ -373,8 +423,8 @@ internal sealed class SetupWizardForm : Form
 
     public SetupWizardForm(string defaultDir, bool initialSystemScope, bool startInUninstall)
     {
-        Text = "QUBIT VAULT v2.2.0 Setup — QZip Post-Quantum 7-Zip (CROW Innovations)";
-        ClientSize = new Size(650, 530);
+        Text = "QUBIT VAULT v2.2.1 Setup — QZip Post-Quantum 7-Zip (CROW Innovations)";
+        ClientSize = new Size(660, 530);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
@@ -387,7 +437,7 @@ internal sealed class SetupWizardForm : Form
         var bannerBox = new PictureBox
         {
             Location = new Point(0, 0),
-            Size = new Size(650, 178),
+            Size = new Size(660, 178),
             SizeMode = PictureBoxSizeMode.Zoom,
             BackColor = Color.White,
         };
@@ -399,28 +449,31 @@ internal sealed class SetupWizardForm : Form
 
         var scopeLbl = new Label
         {
-            Text = "1. Installation Scope (Choose USER or SYSTEM):",
+            Text = "1. Install QUBIT VAULT for Local User or Everyone:",
             Location = new Point(22, 190),
-            Size = new Size(560, 20),
+            Size = new Size(600, 20),
             Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+            UseMnemonic = false,
         };
         Controls.Add(scopeLbl);
 
         _rbUser = new RadioButton
         {
-            Text = "Current User Only (USER — No Admin Required · %LOCALAPPDATA%\\Programs\\QubitVault)",
+            Text = "Local User Only (Current User — No Admin Required · %LOCALAPPDATA%\\Programs\\QubitVault)",
             Checked = !initialSystemScope,
             Location = new Point(26, 214),
-            Size = new Size(600, 22),
+            Size = new Size(616, 22),
+            UseMnemonic = false,
         };
         Controls.Add(_rbUser);
 
         _rbSystem = new RadioButton
         {
-            Text = "System-Wide / All Users (SYSTEM — UAC Admin · C:\\Program Files\\QubitVault)",
+            Text = "Everyone / All Users (System-Wide — UAC Admin · C:\\Program Files\\QubitVault)",
             Checked = initialSystemScope,
             Location = new Point(26, 238),
-            Size = new Size(600, 22),
+            Size = new Size(616, 22),
+            UseMnemonic = false,
         };
         Controls.Add(_rbSystem);
 
@@ -430,6 +483,7 @@ internal sealed class SetupWizardForm : Form
             Location = new Point(22, 268),
             Size = new Size(500, 20),
             Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+            UseMnemonic = false,
         };
         Controls.Add(dirLbl);
 
@@ -437,7 +491,7 @@ internal sealed class SetupWizardForm : Form
         {
             Text = defaultDir,
             Location = new Point(22, 291),
-            Size = new Size(515, 27),
+            Size = new Size(525, 27),
             BackColor = Color.White,
             ForeColor = Color.FromArgb(32, 40, 61),
             BorderStyle = BorderStyle.FixedSingle,
@@ -446,13 +500,13 @@ internal sealed class SetupWizardForm : Form
 
         EventHandler onScopeChanged = (s, e) =>
         {
-            string cur = _dirBox.Text.Trim();
-            string uDef = QubitVaultSetupProgram.DefaultUserInstallDir();
-            string sDef = QubitVaultSetupProgram.DefaultSystemInstallDir();
-            if (_rbSystem.Checked && string.Equals(cur, uDef, StringComparison.OrdinalIgnoreCase))
-                _dirBox.Text = sDef;
+            string cur = QubitVaultSetupProgram.NormalizeInstallDir(_dirBox.Text);
+            string uDef = QubitVaultSetupProgram.NormalizeInstallDir(QubitVaultSetupProgram.DefaultUserInstallDir());
+            string sDef = QubitVaultSetupProgram.NormalizeInstallDir(QubitVaultSetupProgram.DefaultSystemInstallDir());
+            if (_rbSystem.Checked && (string.Equals(cur, uDef, StringComparison.OrdinalIgnoreCase) || _dirBox.Text.Trim().StartsWith("%LOCALAPPDATA%", StringComparison.OrdinalIgnoreCase)))
+                _dirBox.Text = QubitVaultSetupProgram.DefaultSystemInstallDir();
             else if (_rbUser.Checked && string.Equals(cur, sDef, StringComparison.OrdinalIgnoreCase))
-                _dirBox.Text = uDef;
+                _dirBox.Text = QubitVaultSetupProgram.DefaultUserInstallDir();
         };
         _rbUser.CheckedChanged += onScopeChanged;
         _rbSystem.CheckedChanged += onScopeChanged;
@@ -460,11 +514,12 @@ internal sealed class SetupWizardForm : Form
         var browseBtn = new Button
         {
             Text = "Browse...",
-            Location = new Point(545, 289),
+            Location = new Point(555, 289),
             Size = new Size(83, 28),
             FlatStyle = FlatStyle.Flat,
             BackColor = Color.White,
             ForeColor = Color.FromArgb(32, 40, 61),
+            UseMnemonic = false,
         };
         browseBtn.Click += (s, e) =>
         {
@@ -480,8 +535,9 @@ internal sealed class SetupWizardForm : Form
         {
             Text = "3. Explorer Right-Click Menu, USB Auto-Login & 'qz' CLI:",
             Location = new Point(22, 329),
-            Size = new Size(580, 20),
+            Size = new Size(600, 20),
             Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+            UseMnemonic = false,
         };
         Controls.Add(optLbl);
 
@@ -490,7 +546,8 @@ internal sealed class SetupWizardForm : Form
             Text = "Add 'QUBIT VAULT (QZip)' right-click menu, .qz association & USB insertion auto-login",
             Checked = true,
             Location = new Point(26, 353),
-            Size = new Size(600, 22),
+            Size = new Size(616, 22),
+            UseMnemonic = false,
         };
         Controls.Add(_chkContext);
 
@@ -499,7 +556,8 @@ internal sealed class SetupWizardForm : Form
             Text = "Add 'qz' CLI to PATH (run 'qz a', 'qz x', 'qz l', 'qz h' in PowerShell / CMD like 7-Zip)",
             Checked = true,
             Location = new Point(26, 377),
-            Size = new Size(600, 22),
+            Size = new Size(616, 22),
+            UseMnemonic = false,
         };
         Controls.Add(_chkPath);
 
@@ -508,16 +566,18 @@ internal sealed class SetupWizardForm : Form
             Text = "Create Start Menu & Desktop shortcuts for QUBIT VAULT",
             Checked = true,
             Location = new Point(26, 401),
-            Size = new Size(600, 22),
+            Size = new Size(616, 22),
+            UseMnemonic = false,
         };
         Controls.Add(_chkShortcuts);
 
         _statusLbl = new Label
         {
-            Text = "Ready — Select Current User (USER) or All Users (SYSTEM) and click Install.",
+            Text = "Ready — Choose Local User Only or Everyone (All Users) and click Install.",
             Location = new Point(22, 434),
-            Size = new Size(606, 34),
+            Size = new Size(616, 34),
             ForeColor = Color.FromArgb(88, 102, 127),
+            UseMnemonic = false,
         };
         Controls.Add(_statusLbl);
 
@@ -529,6 +589,7 @@ internal sealed class SetupWizardForm : Form
             FlatStyle = FlatStyle.Flat,
             BackColor = Color.White,
             ForeColor = Color.FromArgb(220, 38, 38),
+            UseMnemonic = false,
         };
         _uninstallBtn.Click += OnUninstallClick;
         Controls.Add(_uninstallBtn);
@@ -536,11 +597,12 @@ internal sealed class SetupWizardForm : Form
         var closeBtn = new Button
         {
             Text = "Close",
-            Location = new Point(382, 478),
+            Location = new Point(392, 478),
             Size = new Size(88, 36),
             FlatStyle = FlatStyle.Flat,
             BackColor = Color.White,
             ForeColor = Color.FromArgb(32, 40, 61),
+            UseMnemonic = false,
         };
         closeBtn.Click += (s, e) => Close();
         Controls.Add(closeBtn);
@@ -548,12 +610,13 @@ internal sealed class SetupWizardForm : Form
         _installBtn = new Button
         {
             Text = "Install QUBIT VAULT",
-            Location = new Point(478, 478),
+            Location = new Point(488, 478),
             Size = new Size(150, 36),
             FlatStyle = FlatStyle.Flat,
             BackColor = Color.FromArgb(104, 58, 215),
             ForeColor = Color.White,
             Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+            UseMnemonic = false,
         };
         _installBtn.Click += OnInstallClick;
         Controls.Add(_installBtn);
@@ -567,17 +630,17 @@ internal sealed class SetupWizardForm : Form
         try
         {
             bool sys = _rbSystem.Checked;
-            string targetDir = _dirBox.Text.Trim();
+            string targetDir = QubitVaultSetupProgram.NormalizeInstallDir(_dirBox.Text);
             _installBtn.Enabled = false;
             _statusLbl.ForeColor = Color.FromArgb(83, 38, 186);
             _statusLbl.Text = sys
-                ? "Installing QUBIT VAULT System-Wide (All Users)..."
-                : "Installing QUBIT VAULT for Current User...";
+                ? "Installing QUBIT VAULT for Everyone (All Users)..."
+                : "Installing QUBIT VAULT for Local User...";
             Application.DoEvents();
 
             if (sys && !QubitVaultSetupProgram.IsAdministrator())
             {
-                var args = new List<string> { "--silent", "--system", "--install-dir", "\"" + targetDir + "\"" };
+                var args = new List<string> { "--silent", "--system", "--install-dir", QubitVaultSetupProgram.QuoteArg(targetDir) };
                 if (!_chkContext.Checked) args.Add("--no-registry");
                 else args.Add("--start-watcher");
                 if (!_chkPath.Checked) args.Add("--no-path");
@@ -599,7 +662,7 @@ internal sealed class SetupWizardForm : Form
             }
 
             _statusLbl.ForeColor = Color.FromArgb(21, 128, 61);
-            _statusLbl.Text = "Installation complete (" + (sys ? "SYSTEM / All Users" : "USER / Current User") + ")! Right-click any file -> QUBIT VAULT (QZip).";
+            _statusLbl.Text = "Installation complete (" + (sys ? "Everyone / All Users" : "Local User Only") + ")! Right-click any file -> QUBIT VAULT (QZip).";
         }
         catch (Exception ex)
         {
@@ -614,10 +677,10 @@ internal sealed class SetupWizardForm : Form
         try
         {
             bool sys = _rbSystem.Checked;
-            string targetDir = _dirBox.Text.Trim();
+            string targetDir = QubitVaultSetupProgram.NormalizeInstallDir(_dirBox.Text);
             if (sys && !QubitVaultSetupProgram.IsAdministrator())
             {
-                int code = QubitVaultSetupProgram.RunElevatedSelf("--uninstall --silent --system --install-dir \"" + targetDir + "\"");
+                int code = QubitVaultSetupProgram.RunElevatedSelf("--uninstall --silent --system --install-dir " + QubitVaultSetupProgram.QuoteArg(targetDir));
                 if (code != 0)
                     throw new InvalidOperationException("System-wide uninstall failed or UAC was cancelled.");
             }

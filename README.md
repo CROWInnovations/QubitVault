@@ -3,7 +3,7 @@
 
   <p>
     <a href="https://crowinnovations.com"><img src="https://img.shields.io/badge/Engineered_by-CROW_Innovations-683AD7?style=flat-square" alt="CROW Innovations" /></a>
-    <img src="https://img.shields.io/badge/Version-2.2.0-5324B4?style=flat-square" alt="Version 2.2.0" />
+    <img src="https://img.shields.io/badge/Version-2.2.1-5324B4?style=flat-square" alt="Version 2.2.1" />
     <img src="https://img.shields.io/badge/NIST_PQC-FIPS_203_%7C_204_%7C_205-0F766E?style=flat-square" alt="NIST FIPS 203 204 205" />
     <img src="https://img.shields.io/badge/Platform-Windows_x64_%7C_Linux_x64-1D4ED8?style=flat-square" alt="Windows and Linux" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-334155?style=flat-square" alt="Apache-2.0 License" /></a>
@@ -22,21 +22,23 @@
 
 QUBIT VAULT opens cleanly with **no pre-loaded default directory**—pick any directory or file(s) via the top action buttons (or drag-and-drop) to inspect them in the structured bottom target table (`Drive`, `Directory Location`, `Selected Folder / File Name(s)`, `Files / Type`, `Total Size`, `Modified`), while right-clicking any file in Explorer or Linux opens an instant standalone **PQC Hash Popup Window**:
 
-![Qubit Vault 2.2.0 Create Archive with Selected Targets](docs/images/ui_main_light.png)
+![Qubit Vault 2.2.1 Create Archive with Selected Targets](docs/images/ui_main_light.png)
 
-| Right-Click Standalone PQC Hash Popup (`BLAKE3` / `SHA-384` / `CRC-32`) | USER vs SYSTEM Installer & Shell Integration Scope |
+| Right-Click Standalone PQC Hash Popup (`BLAKE3` / `SHA-384` / `CRC-32`) | Local User vs Everyone Installer Prompt (`QubitVault-Setup.exe`) |
 | --- | --- |
-| ![Standalone Right-Click PQC Hash Popup](docs/images/ui_pqc_hash_popup.png) | ![USER vs SYSTEM Integration Scope](docs/images/ui_settings_scope.png) |
+| ![Standalone Right-Click PQC Hash Popup](docs/images/ui_pqc_hash_popup.png) | ![Local User vs Everyone Installer Prompt](docs/images/ui_installer_prompt.png) |
 
 <details>
-<summary><b>View Clean Startup, Dark Mode &amp; About Popup Screenshots</b></summary>
+<summary><b>View Clean Startup, Dark Mode, Settings Scope &amp; About Popup Screenshots</b></summary>
 <br />
 
-![Qubit Vault 2.2.0 Clean Startup](docs/images/ui_clean_startup.png)
+![Qubit Vault 2.2.1 Clean Startup](docs/images/ui_clean_startup.png)
 
-![Qubit Vault 2.2.0 Dark Mode](docs/images/ui_main_dark.png)
+![Qubit Vault 2.2.1 Dark Mode](docs/images/ui_main_dark.png)
 
-![About Qubit Vault 2.2.0](docs/images/ui_about_popup.png)
+![USER vs SYSTEM Integration Scope](docs/images/ui_settings_scope.png)
+
+![About Qubit Vault 2.2.1](docs/images/ui_about_popup.png)
 </details>
 
 ---
@@ -96,7 +98,7 @@ Every defense layer is operator-controlled so you can dial in the exact security
 Download ready-to-run single-file binaries from **[GitHub Releases](../../releases)**:
 
 1. **`QubitVault.exe`** *(Windows x64 Standalone)* — Zero-install Desktop GUI, full `7z`-compatible CLI, and self-embedding USB Vault engine.
-2. **`QubitVault-Setup.exe`** *(Windows x64 USER / SYSTEM Installer)* — Choose **Current User (`USER` · No Admin)** or **System-Wide (`SYSTEM` · All Users via UAC Admin)** installation, registering `QubitVault.exe` + `qz` CLI on `PATH`, the Windows Explorer **`QUBIT VAULT (QZip)`** right-click menu & instant PQC Hash popup, `.qz` file association, and automatic USB Vault login prompts (`--watch-usb`).
+2. **`QubitVault-Setup.exe`** *(Windows x64 Local User / Everyone Installer)* — Prompts to install for **Local User Only (`USER` · No Admin · `%LOCALAPPDATA%\Programs\QubitVault`)** or **Everyone / All Users (`SYSTEM` · `C:\Program Files\QubitVault` via UAC Admin)**, registering `QubitVault.exe` + `qz` CLI on `PATH`, the Windows Explorer **`QUBIT VAULT (QZip)`** right-click menu & instant PQC Hash popup, `.qz` file association, and automatic USB Vault login prompts (`--watch-usb`).
 3. **`qz-linux-x64`** *(Linux x64 Standalone & Self-Installer)* — Run `./qz-linux-x64` for the Desktop GUI, `./qz-linux-x64 a|x|l|t|...` for the CLI, or `./qz-linux-x64 install` to register Nautilus / Dolphin / Nemo right-click menus and `~/.local/bin/qz`.
 
 ---

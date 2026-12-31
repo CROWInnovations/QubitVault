@@ -2,6 +2,10 @@
 
 All notable changes to **QUBIT VAULT (`QZip` · `qz`)** are documented in this file.
 
+## [2.2.1] - 2026-12-31
+### Fixed & Improved
+- **Local User vs Everyone Installer Prompt**: Clarified the `QubitVault-Setup.exe` scope prompt (`1. Install QUBIT VAULT for Local User or Everyone:` -> `Local User Only` vs `Everyone / All Users`), disabled WinForms mnemonic `&` consumption (`UseMnemonic = false`) so `&` renders cleanly in option labels, and hardened directory quoting (`NormalizeInstallDir` + `QuoteArg`) against trailing-backslash path escaping during UAC `--system` elevation.
+
 ## [2.2.0] - 2026-12-31
 ### Added
 - **3D Animated USB & Quantum RAID-0 Topology Page**: Real-time 3D USB visualizer dynamically rendering the exact connected / RAID-0 USB count (`1` -> 1 centered 3D USB; `2..32` -> spaced 3D USB drives linked to a rotating 3D Quantum RAID-0 Core with streaming stripe pulses and collision-free `Drive`, `Device Name`, `Capacity`, and `Unique ID` plates), plus live open-vault security telemetry (`System Lock` hardware-ID authorization status, `Self-Destruct` bad-password & unauthorized-system wipe rules, 2FA/SSO status, and striped vault files).

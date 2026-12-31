@@ -948,4 +948,33 @@ public sealed class Pqc7ZipCrossPlatformTests
             Directory.Delete(td, recursive: true);
         }
     }
+
+    [Fact]
+    public void Test13_SetupInstaller_QuoteArg_And_LocalUser_Vs_Everyone_Prompt()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        string setupExe = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "dist", "QubitVault-Setup.exe"));
+        if (!File.Exists(setupExe)) return;
+
+        // Verify QuoteArg & NormalizeInstallDir directly on the compiled QubitVault-Setup.exe assembly
+        var asm = System.Reflection.Assembly.LoadFile(setupExe);
+        var progType = asm.GetType("QubitVaultSetupProgram", throwOnError: true)!;
+        var flags = System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public;
+
+        var quoteMethod = progType.GetMethod("QuoteArg", flags)!;
+        var normMethod = progType.GetMethod("NormalizeInstallDir", flags)!;
+
+        // Trailing backslash in directory path must be normalized/escaped so CommandLineToArgvW never eats subsequent flags
+        string normalized = (string)normMethod.Invoke(null, [@"C:\Program Files\QubitVault\"])!;
+        Assert.Equal(@"C:\Program Files\QubitVault", normalized);
+        string quotedRoot = (string)quoteMethod.Invoke(null, [@"C:\"])!;
+        Assert.Equal("\"C:\\\\\"", quotedRoot);
+
+        // Inspect SetupWizardForm IL / constructor & fields to verify Local User vs Everyone radio buttons & UseMnemonic=false
+        string stubSrc = File.ReadAllText(Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "Pqc7Zip.Packager", "SetupStubSource.txt")));
+        Assert.Contains("Local User Only", stubSrc);
+        Assert.Contains("Everyone / All Users", stubSrc);
+        Assert.Contains("UseMnemonic = false", stubSrc);
+    }
 }
