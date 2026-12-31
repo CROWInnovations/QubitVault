@@ -213,7 +213,7 @@ public static class StepDialogs
                 ? "Existing loose files on the drive(s) will be encrypted into the vault and 3-pass shredded from cleartext."
                 : "Existing loose files on the drive(s) will be left untouched outside the vault.";
         string sdConsequence = previewCfg.SelfDestruct.Enabled
-            ? $"Self-destruct ARMED (max {previewCfg.SelfDestruct.MaxFailedAttempts} failed tries, {previewCfg.SelfDestruct.CountdownAfterFirstFailSec}s timer)."
+            ? $"Self-destruct ARMED (max {previewCfg.SelfDestruct.MaxFailedAttempts} failed tries, {previewCfg.SelfDestruct.CountdownAfterFirstFailSec}s timer, unauthorized-system wipe: {(previewCfg.SelfDestruct.WipeOnUnauthorizedSystem ? "ON" : "OFF")})."
             : "Self-destruct policy: Off.";
         string appNote = previewCfg.BundlePortableAppOnUsb
             ? "Standalone QubitVault.exe will be embedded on every member drive for login-only unlock on any PC."
@@ -314,6 +314,93 @@ public static class StepDialogs
         dlg.Content = root;
         dlg.Opened += (_, _) => pass1.Focus();
         dlg.Closed += (_, _) => tcs.TrySetResult(approval);
+        _ = dlg.ShowDialog(owner);
+        return tcs.Task;
+    }
+
+    public sealed record UsbUnlockCredentials(string Passphrase, string TotpCode, string SsoSubject);
+
+    public static Task<UsbUnlockCredentials?> PromptUsbVaultUnlockAsync(
+        Window owner,
+        FortressThemePreset preset,
+        FortressUiSettings cfg,
+        UsbVaultSecurityPosture posture)
+    {
+        var tcs = new TaskCompletionSource<UsbUnlockCredentials?>();
+        var dlg = CreateShell(owner, preset, cfg, $"Unlock {posture.VaultLabel}", width: 460);
+
+        var root = new StackPanel { Spacing = 11, Margin = new Thickness(24, 22) };
+        root.Children.Add(Txt($"Unlock {posture.VaultLabel}", 20, FontWeight.Bold, preset.TxtPrimary));
+        string modeDesc = posture.MemberCount > 1
+            ? $"{posture.AttachedCount} of {posture.MemberCount} Quantum RAID-0 USB drives attached."
+            : "Single-drive Post-Quantum USB vault (1 of 1 attached).";
+        root.Children.Add(Txt(modeDesc, 13, FontWeight.Medium, preset.TxtSecondary, wrap: true));
+
+        root.Children.Add(FieldLbl("Vault passphrase", preset));
+        var passBox = MakeBox("", "Enter USB vault passphrase", preset, password: true);
+        root.Children.Add(passBox);
+
+        TextBox? totpBox = null;
+        if (posture.Totp2FaRequired)
+        {
+            root.Children.Add(FieldLbl("6-digit Authenticator code (TOTP 2FA)", preset));
+            totpBox = MakeBox("", "000000", preset);
+            root.Children.Add(totpBox);
+        }
+
+        TextBox? ssoBox = null;
+        if (posture.SsoOidcRequired)
+        {
+            root.Children.Add(FieldLbl("Authorized SSO identity", preset));
+            ssoBox = MakeBox("", "operator@domain.local", preset);
+            root.Children.Add(ssoBox);
+        }
+
+        var showChk = new CheckBox
+        {
+            IsChecked = false,
+            Content = Txt("Show passphrase", 13, FontWeight.Normal, preset.TxtPrimary),
+        };
+        showChk.IsCheckedChanged += (_, _) => passBox.PasswordChar = showChk.IsChecked == true ? '\0' : '●';
+        root.Children.Add(showChk);
+
+        var errTxt = Txt("", 12.5, FontWeight.SemiBold, "#DC2626", wrap: true);
+        errTxt.IsVisible = false;
+        root.Children.Add(errTxt);
+
+        UsbUnlockCredentials? creds = null;
+        var cancelBtn = MakeSecondaryBtn("Cancel", preset);
+        var unlockBtn = MakePrimaryBtn("Unlock USB Vault", preset, cfg);
+
+        void Submit()
+        {
+            if (string.IsNullOrEmpty(passBox.Text))
+            {
+                errTxt.Text = "Enter the vault passphrase.";
+                errTxt.IsVisible = true;
+                return;
+            }
+            creds = new UsbUnlockCredentials(passBox.Text, (totpBox?.Text ?? "").Trim(), (ssoBox?.Text ?? "").Trim());
+            dlg.Close();
+        }
+
+        cancelBtn.Click += (_, _) => dlg.Close();
+        unlockBtn.Click += (_, _) => Submit();
+        dlg.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Escape) dlg.Close();
+            else if (e.Key == Key.Enter) Submit();
+        };
+
+        var btnRow = new SpacedGrid { ColumnDefinitions = new ColumnDefinitions("*,*"), ColumnSpacing = 10, Margin = new Thickness(0, 6, 0, 0) };
+        btnRow.Children.Add(cancelBtn);
+        Grid.SetColumn(unlockBtn, 1);
+        btnRow.Children.Add(unlockBtn);
+        root.Children.Add(btnRow);
+
+        dlg.Content = root;
+        dlg.Opened += (_, _) => passBox.Focus();
+        dlg.Closed += (_, _) => tcs.TrySetResult(creds);
         _ = dlg.ShowDialog(owner);
         return tcs.Task;
     }

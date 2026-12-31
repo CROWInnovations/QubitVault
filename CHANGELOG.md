@@ -2,6 +2,13 @@
 
 All notable changes to **QUBIT VAULT (`QZip` · `qz`)** are documented in this file.
 
+## [2.2.0] - 2026-12-31
+### Added
+- **3D Animated USB & Quantum RAID-0 Topology Page**: Real-time 3D USB visualizer dynamically rendering the exact connected / RAID-0 USB count (`1` -> 1 centered 3D USB; `2..32` -> spaced 3D USB drives linked to a rotating 3D Quantum RAID-0 Core with streaming stripe pulses and collision-free `Drive`, `Device Name`, `Capacity`, and `Unique ID` plates), plus live open-vault security telemetry (`System Lock` hardware-ID authorization status, `Self-Destruct` bad-password & unauthorized-system wipe rules, 2FA/SSO status, and striped vault files).
+- **USER vs SYSTEM Dual-Scope Installer & Shell Integration**: `QubitVault-Setup.exe` and `Settings` / `context-menu` now let operators choose **Current User (`USER` · `%LOCALAPPDATA%` / `HKCU`)** or **System-Wide (`SYSTEM` · `Program Files` / `HKLM` via UAC elevation)** across Windows and Linux (`~/.local` vs `/usr/local` & `/usr/share`).
+- **Standalone Right-Click PQC Hash Popup Window**: Right-clicking a file or folder and selecting `Compute PQC Hash` (`--hash-file`) now opens a fast, compact standalone popup displaying `BLAKE3-256`, `SHA-384`, `SHA-512`, `SHA-256`, and `CRC-32` with instant hash verification instead of launching the full dashboard.
+- **Full-Width Page Surface & Bottom Selected-Targets Table**: Removed pre-loaded startup directories and cramped narrow sidebars; pages now span the full window width while selected directories/files appear in a structured bottom table (`Drive`, `Directory Location`, `Selected Folder / File Name(s)`, `Files / Type`, `Total Size`, `Modified`).
+
 ## [2.1.0] - 2026-12-31
 ### Added
 - **Split Explorer + Contextual Task Pane Desktop UI**: Native cross-platform Avalonia desktop interface opening in Daylight Violet Light Mode by default with a 1-click Header Moon/Sun Dark Mode toggle, panoramic QUBIT VAULT brand header, 78 px colored-icon command toolbar (`Add`, `Extract`, `Test`, `Browse`, `Checksum`, `USB vault`, `Keys`, `Tools`), live sortable file/archive browser, progressive-disclosure task pane, and centered Igor Pavlov Apache-2.0 attribution bar.

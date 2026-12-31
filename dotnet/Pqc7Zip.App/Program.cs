@@ -41,6 +41,7 @@ public sealed class FortressAvaloniaApp : Application
                     "--extract-here"   => new QuickShellWindow(QuickShellAction.ExtractHere, ShellTargetPath),
                     "--extract-subdir" => new QuickShellWindow(QuickShellAction.ExtractToSubfolder, ShellTargetPath),
                     "--test-archive"   => new QuickShellWindow(QuickShellAction.TestArchive, ShellTargetPath),
+                    "--hash-file"      => new QuickShellWindow(QuickShellAction.ComputePqcHash, ShellTargetPath),
                     "--usb-target" when Directory.Exists(Path.Combine(ShellTargetPath, ".pqc_usb_vault"))
                                        => new VaultLoginWindow(ShellTargetPath),
                     _                  => CreatePreconfiguredMainWindow(ShellActionFlag, ShellTargetPath),
@@ -64,8 +65,8 @@ public sealed class FortressAvaloniaApp : Application
 
 public static class Program
 {
-    public const string VersionString = "2.1.0";
-    public const string BannerLine = "QUBIT VAULT v2.1.0 · QZip (qz) Post-Quantum 7-Zip & Multi-USB Vault (CROW Innovations · https://crowinnovations.com)";
+    public const string VersionString = "2.2.0";
+    public const string BannerLine = "QUBIT VAULT v2.2.0 · QZip (qz) Post-Quantum 7-Zip & Multi-USB Vault (CROW Innovations · https://crowinnovations.com)";
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool AttachConsole(int dwProcessId);
@@ -282,10 +283,15 @@ public static class Program
         // -----------------------------------------------------------------
         if (cmd is "install" or "--install")
         {
+            bool sysScope = HasFlag(args, "--system") || string.Equals(GetOpt(args, "--scope", "user"), "system", StringComparison.OrdinalIgnoreCase);
             string? selfPath = Environment.ProcessPath;
             string installDir = OperatingSystem.IsWindows()
-                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "QubitVault")
-                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "share", "qubit-vault");
+                ? (sysScope
+                    ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "QubitVault")
+                    : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "QubitVault"))
+                : (sysScope
+                    ? "/opt/qubit-vault"
+                    : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "share", "qubit-vault"));
             Directory.CreateDirectory(installDir);
             string dstBin = Path.Combine(installDir, OperatingSystem.IsWindows() ? "QubitVault.exe" : "qz");
             if (!string.IsNullOrEmpty(selfPath) && File.Exists(selfPath) && !string.Equals(Path.GetFullPath(selfPath), Path.GetFullPath(dstBin), StringComparison.OrdinalIgnoreCase))
@@ -303,17 +309,24 @@ public static class Program
                     catch { }
                 }
             }
-            var st = ShellIntegration.InstallContextMenuAndAssociations(installDir, addCliToUserPath: true, iconPngBytes: BrandAssets.GetCrowEmblemPngBytes());
+            var st = ShellIntegration.InstallContextMenuAndAssociations(installDir, addCliToUserPath: true, iconPngBytes: BrandAssets.GetCrowEmblemPngBytes(), systemWide: sysScope);
             Console.WriteLine(JsonSerializer.Serialize(st, new JsonSerializerOptions { WriteIndented = true }));
             return 0;
         }
 
         if (cmd is "uninstall" or "--uninstall")
         {
-            var st = ShellIntegration.UninstallContextMenuAndAssociations(removeCliFromUserPath: true);
+            bool sysScope = HasFlag(args, "--system") || string.Equals(GetOpt(args, "--scope", "user"), "system", StringComparison.OrdinalIgnoreCase) || ShellIntegration.IsCurrentProcessElevated();
+            var st = ShellIntegration.UninstallContextMenuAndAssociations(removeCliFromUserPath: true, systemWide: sysScope);
             if (OperatingSystem.IsWindows())
             {
                 try { Registry.CurrentUser.DeleteSubKeyTree(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\QubitVault", false); } catch { }
+                if (sysScope)
+                {
+                    try { Registry.LocalMachine.DeleteSubKeyTree(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\QubitVault", false); } catch { }
+                    try { File.Delete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms), "QUBIT VAULT (QZip).lnk")); } catch { }
+                    try { File.Delete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory), "QUBIT VAULT (QZip).lnk")); } catch { }
+                }
                 try { File.Delete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "QUBIT VAULT (QZip).lnk")); } catch { }
                 try { File.Delete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "QUBIT VAULT (QZip).lnk")); } catch { }
             }
@@ -330,11 +343,12 @@ public static class Program
 
             string? dirOverride = GetOpt(args, "--install-dir", "");
             if (string.IsNullOrWhiteSpace(dirOverride)) dirOverride = null;
+            bool sysScope = HasFlag(args, "--system") || string.Equals(GetOpt(args, "--scope", "user"), "system", StringComparison.OrdinalIgnoreCase);
 
             ShellIntegrationStatus st = install
-                ? ShellIntegration.InstallContextMenuAndAssociations(dirOverride, addCliToUserPath: !HasFlag(args, "--no-path"), iconPngBytes: BrandAssets.GetCrowEmblemPngBytes())
+                ? ShellIntegration.InstallContextMenuAndAssociations(dirOverride, addCliToUserPath: !HasFlag(args, "--no-path"), iconPngBytes: BrandAssets.GetCrowEmblemPngBytes(), systemWide: sysScope)
                 : (uninstall
-                    ? ShellIntegration.UninstallContextMenuAndAssociations(dirOverride, removeCliFromUserPath: HasFlag(args, "--remove-path"))
+                    ? ShellIntegration.UninstallContextMenuAndAssociations(dirOverride, removeCliFromUserPath: HasFlag(args, "--remove-path"), systemWide: sysScope)
                     : ShellIntegration.GetStatus(dirOverride));
 
             Console.WriteLine(JsonSerializer.Serialize(st, new JsonSerializerOptions { WriteIndented = true }));

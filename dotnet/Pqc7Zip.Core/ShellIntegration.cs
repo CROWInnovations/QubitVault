@@ -1,5 +1,5 @@
-using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 using Microsoft.Win32;
 
@@ -12,12 +12,13 @@ public sealed record ShellIntegrationStatus(
     string ActivePlatform,
     string GuiExecutablePath,
     string CliExecutablePath,
-    string Summary);
+    string Summary,
+    string InstalledScope = "None");
 
 /// <summary>
 /// Cross-Platform Shell, Right-Click Context Menu, .qz File Association, and CLI PATH Integration
-/// for QUBIT VAULT (QZip) across Windows (Explorer HKCU cascading menu, no UAC needed) and Linux
-/// (Nautilus, KDE Dolphin ServiceMenus, Cinnamon Nemo, XDG Desktop & MIME).
+/// for QUBIT VAULT (QZip) across Windows (USER HKCU or SYSTEM HKLM cascading menu) and Linux
+/// (USER ~/.local or SYSTEM /usr/local & /usr/share across Nautilus, KDE Dolphin, Cinnamon Nemo).
 /// </summary>
 public static class ShellIntegration
 {
@@ -28,14 +29,27 @@ public static class ShellIntegration
     [DllImport("shell32.dll")]
     private static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
 
+    public static bool IsCurrentProcessElevated()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            try
+            {
+                using var id = WindowsIdentity.GetCurrent();
+                return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
+            }
+            catch { return false; }
+        }
+        return string.Equals(Environment.UserName, "root", StringComparison.Ordinal);
+    }
+
     public static bool IsSupportedArchiveExtension(string path)
     {
         if (string.IsNullOrWhiteSpace(path)) return false;
         string low = path.ToLowerInvariant();
         return low.EndsWith(".qz") || low.EndsWith(".pqc7z") || low.EndsWith(".7z") ||
                low.EndsWith(".zip") || low.EndsWith(".tar.zst") || low.EndsWith(".tar") ||
-               low.EndsWith(".rar") || low.EndsWith(".gz") ||
-               System.Text.RegularExpressions.Regex.IsMatch(low, @"\.(qz|pqc7z)\.part\d{3}$");
+               low.EndsWith(".gz") || low.EndsWith(".bz2") || low.EndsWith(".xz");
     }
 
     public static (string GuiExe, string CliExe, string IconPath) ResolveAppBinaries(string? installDirOverride = null)
@@ -46,27 +60,22 @@ public static class ShellIntegration
 
         if (OperatingSystem.IsWindows())
         {
-            string mainExe = Path.Combine(baseDir, "QubitVault.exe");
-            if (!File.Exists(mainExe))
-            {
-                string qzCand = Path.Combine(baseDir, "qz.exe");
-                if (File.Exists(qzCand)) mainExe = qzCand;
-                else if (!string.IsNullOrEmpty(Environment.ProcessPath) && File.Exists(Environment.ProcessPath))
-                    mainExe = Environment.ProcessPath;
-            }
-            string cliExe = File.Exists(Path.Combine(baseDir, "qz.exe")) ? Path.Combine(baseDir, "qz.exe") : mainExe;
+            string qvCand = Path.Combine(baseDir, "QubitVault.exe");
+            string qzCand = Path.Combine(baseDir, "qz.exe");
+            string selfExe = Environment.ProcessPath ?? qvCand;
+            string guiExe = File.Exists(qvCand) ? qvCand : (File.Exists(qzCand) ? qzCand : selfExe);
+            string cliExe = File.Exists(qzCand) ? qzCand : guiExe;
             string icoFile = Path.Combine(baseDir, "qubit_vault.ico");
-            string iconSpec = File.Exists(icoFile) ? $"\"{icoFile}\",0" : $"\"{mainExe}\",0";
-            return (mainExe, cliExe, iconSpec);
+            string iconSpec = File.Exists(icoFile) ? icoFile : $"{guiExe},0";
+            return (guiExe, cliExe, iconSpec);
         }
         else
         {
-            string cliCand = Path.Combine(baseDir, "qz");
-            if (!File.Exists(cliCand))
-            {
-                string? procPath = Environment.ProcessPath;
-                cliCand = !string.IsNullOrEmpty(procPath) && File.Exists(procPath) ? procPath : Path.Combine(baseDir, "qz");
-            }
+            string qzLin = Path.Combine(baseDir, "qz");
+            string qzX64 = Path.Combine(baseDir, "qz-linux-x64");
+            string qvLin = Path.Combine(baseDir, "QubitVault");
+            string selfBin = Environment.ProcessPath ?? qzLin;
+            string cliCand = File.Exists(qzLin) ? qzLin : (File.Exists(qzX64) ? qzX64 : (File.Exists(qvLin) ? qvLin : selfBin));
             string iconPng = Path.Combine(baseDir, "qubit_vault.png");
             return (cliCand, cliCand, iconPng);
         }
@@ -77,76 +86,95 @@ public static class ShellIntegration
         var (guiExe, cliExe, _) = ResolveAppBinaries(installDirOverride);
         if (OperatingSystem.IsWindows())
         {
-            bool menu = false, assoc = false, onPath = false;
+            bool userMenu = false, sysMenu = false, assoc = false, onPath = false;
             try
             {
-                using var k = Registry.CurrentUser.OpenSubKey($@"Software\Classes\*\shell\{WinMenuKeyName}");
-                menu = k is not null;
-                using var a = Registry.CurrentUser.OpenSubKey(@"Software\Classes\.qz");
-                assoc = string.Equals(a?.GetValue("") as string, WinProgId, StringComparison.OrdinalIgnoreCase);
-                string userPath = Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.User) ?? "";
+                using var ku = Registry.CurrentUser.OpenSubKey($@"Software\Classes\*\shell\{WinMenuKeyName}");
+                userMenu = ku is not null;
+                using var km = Registry.LocalMachine.OpenSubKey($@"Software\Classes\*\shell\{WinMenuKeyName}");
+                sysMenu = km is not null;
+
+                using var au = Registry.CurrentUser.OpenSubKey(@"Software\Classes\.qz");
+                using var am = Registry.LocalMachine.OpenSubKey(@"Software\Classes\.qz");
+                assoc = string.Equals(au?.GetValue("") as string, WinProgId, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(am?.GetValue("") as string, WinProgId, StringComparison.OrdinalIgnoreCase);
+
+                string combinedPath = (Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.User) ?? "") + ";" +
+                                      (Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.Machine) ?? "");
                 string dir = Path.GetDirectoryName(cliExe) ?? "";
                 onPath = !string.IsNullOrEmpty(dir) &&
-                         userPath.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                                 .Contains(dir, StringComparer.OrdinalIgnoreCase);
+                         combinedPath.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                                     .Contains(dir, StringComparer.OrdinalIgnoreCase);
             }
             catch { /* non-fatal */ }
 
+            bool menu = userMenu || sysMenu;
+            string scope = sysMenu && userMenu ? "User+System" : (sysMenu ? "System" : (userMenu ? "User" : "None"));
             return new ShellIntegrationStatus(
                 menu, assoc, onPath, "Windows", guiExe, cliExe,
-                menu ? "Windows Explorer QUBIT VAULT (QZip) right-click menu & .qz association active." : "Windows Explorer right-click menu not installed.");
+                menu ? $"Windows Explorer QUBIT VAULT (QZip) right-click menu active ({scope} scope)." : "Windows Explorer right-click menu not installed.",
+                scope);
         }
 
         string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        string kdeMenu = Path.Combine(home, ".local", "share", "kio", "servicemenus", "qubit-vault-qzip.desktop");
-        string nautDir = Path.Combine(home, ".local", "share", "nautilus", "scripts", "QUBIT VAULT (QZip)");
-        string desktopEntry = Path.Combine(home, ".local", "share", "applications", "qubit-vault.desktop");
-        string localBinQz = Path.Combine(home, ".local", "bin", "qz");
-        bool lMenu = File.Exists(kdeMenu) || Directory.Exists(nautDir);
-        bool lAssoc = File.Exists(desktopEntry);
-        bool lPath = File.Exists(localBinQz);
+        bool uKde = File.Exists(Path.Combine(home, ".local", "share", "kio", "servicemenus", "qubit-vault-qzip.desktop"));
+        bool uNaut = Directory.Exists(Path.Combine(home, ".local", "share", "nautilus", "scripts", "QUBIT VAULT (QZip)"));
+        bool sKde = File.Exists("/usr/share/kio/servicemenus/qubit-vault-qzip.desktop");
+        bool uDesk = File.Exists(Path.Combine(home, ".local", "share", "applications", "qubit-vault.desktop"));
+        bool sDesk = File.Exists("/usr/share/applications/qubit-vault.desktop");
+        bool lPath = File.Exists(Path.Combine(home, ".local", "bin", "qz")) || File.Exists("/usr/local/bin/qz");
+        bool lMenu = uKde || uNaut || sKde;
+        string lScope = sKde || sDesk ? "System" : (lMenu ? "User" : "None");
+
         return new ShellIntegrationStatus(
-            lMenu, lAssoc, lPath, OperatingSystem.IsMacOS() ? "macOS" : "Linux", guiExe, cliExe,
-            lMenu ? "Linux file-manager QUBIT VAULT (QZip) context menus & .qz desktop association active." : "File-manager right-click menu not installed.");
+            lMenu, uDesk || sDesk, lPath, OperatingSystem.IsMacOS() ? "macOS" : "Linux", guiExe, cliExe,
+            lMenu ? $"Linux file-manager QUBIT VAULT (QZip) context menus active ({lScope} scope)." : "File-manager right-click menu not installed.",
+            lScope);
     }
 
     public static ShellIntegrationStatus InstallContextMenuAndAssociations(
         string? installDirOverride = null,
         bool addCliToUserPath = true,
-        byte[]? iconPngBytes = null)
+        byte[]? iconPngBytes = null,
+        bool systemWide = false)
     {
         if (OperatingSystem.IsWindows())
-            return InstallWindowsExplorerIntegration(installDirOverride, addCliToUserPath);
-        return InstallLinuxFileManagerIntegration(installDirOverride, addCliToUserPath, iconPngBytes);
+            return InstallWindowsExplorerIntegration(installDirOverride, addCliToUserPath, systemWide);
+        return InstallLinuxFileManagerIntegration(installDirOverride, addCliToUserPath, iconPngBytes, systemWide);
     }
 
     public static ShellIntegrationStatus UninstallContextMenuAndAssociations(
         string? installDirOverride = null,
-        bool removeCliFromUserPath = false)
+        bool removeCliFromUserPath = false,
+        bool systemWide = false)
     {
         if (OperatingSystem.IsWindows())
-            return UninstallWindowsExplorerIntegration(installDirOverride, removeCliFromUserPath);
-        return UninstallLinuxFileManagerIntegration(removeCliFromUserPath);
+            return UninstallWindowsExplorerIntegration(installDirOverride, removeCliFromUserPath, systemWide);
+        return UninstallLinuxFileManagerIntegration(removeCliFromUserPath, systemWide);
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    private static ShellIntegrationStatus InstallWindowsExplorerIntegration(string? installDirOverride, bool addCliToUserPath)
+    private static ShellIntegrationStatus InstallWindowsExplorerIntegration(string? installDirOverride, bool addCliToPath, bool systemWide)
     {
         var (guiExe, cliExe, iconSpec) = ResolveAppBinaries(installDirOverride);
         if (!File.Exists(guiExe) && !File.Exists(cliExe))
             throw new FileNotFoundException($"Cannot register shell menu for missing binary: {cliExe}");
 
-        // Remove stale v1 PQC7Zip_GUI entries if present
-        TryDeleteTreeHkcu($@"Software\Classes\*\shell\{LegacyWinMenuKeyName}");
-        TryDeleteTreeHkcu($@"Software\Classes\Directory\shell\{LegacyWinMenuKeyName}");
+        if (systemWide && !IsCurrentProcessElevated())
+            throw new UnauthorizedAccessException("System-wide (HKLM) shell integration requires Administrator privileges.");
 
-        // 1. Register .qz and .pqc7z file associations -> double-click opens in QUBIT VAULT
-        using (var extQz = Registry.CurrentUser.CreateSubKey(@"Software\Classes\.qz"))
+        RegistryKey hive = systemWide ? Registry.LocalMachine : Registry.CurrentUser;
+        EnvironmentVariableTarget pathTarget = systemWide ? EnvironmentVariableTarget.Machine : EnvironmentVariableTarget.User;
+
+        TryDeleteTree(hive, $@"Software\Classes\*\shell\{LegacyWinMenuKeyName}");
+        TryDeleteTree(hive, $@"Software\Classes\Directory\shell\{LegacyWinMenuKeyName}");
+
+        using (var extQz = hive.CreateSubKey(@"Software\Classes\.qz"))
             extQz.SetValue("", WinProgId, RegistryValueKind.String);
-        using (var extPqc = Registry.CurrentUser.CreateSubKey(@"Software\Classes\.pqc7z"))
+        using (var extPqc = hive.CreateSubKey(@"Software\Classes\.pqc7z"))
             extPqc.SetValue("", WinProgId, RegistryValueKind.String);
 
-        using (var prog = Registry.CurrentUser.CreateSubKey($@"Software\Classes\{WinProgId}"))
+        using (var prog = hive.CreateSubKey($@"Software\Classes\{WinProgId}"))
         {
             prog.SetValue("", "QUBIT VAULT Post-Quantum Archive (.qz)", RegistryValueKind.String);
             prog.SetValue("FriendlyTypeName", "QUBIT VAULT Post-Quantum Archive (.qz)", RegistryValueKind.String);
@@ -156,33 +184,31 @@ public static class ShellIntegration
                 cmd.SetValue("", $"\"{guiExe}\" gui --open-archive \"%1\"", RegistryValueKind.String);
         }
 
-        // 2. Register 7-Zip-style cascading right-click menu on ALL files (*)
         (string Id, string Label, string ArgFlag)[] fileVerbs =
         [
-            ("01_AddDialog",   "Add to archive... (QZip PQC)",              "--add-dialog"),
-            ("02_QuickQz",     "Add to .qz Archive (PQC-Enabled)",          "--quick-qz"),
-            ("03_QuickZip",    "Add to .zip Archive",                       "--quick-zip"),
-            ("04_OpenArchive", "Open / Browse in QUBIT VAULT",              "--open-archive"),
-            ("05_ExtractDlg",  "Extract files...",                          "--extract-dialog"),
-            ("06_ExtractHere", "Extract Here",                              "--extract-here"),
-            ("07_ExtractSub",  "Extract to Subfolder",                      "--extract-subdir"),
-            ("08_TestArchive", "Test Archive Integrity (Qz)",               "--test-archive"),
-            ("09_Checksum",    "CRC / SHA-384 / BLAKE3 Checksum",           "--hash-file"),
+            ("01_AddDialog",   "Add to archive... (QZip PQC)",                    "--add-dialog"),
+            ("02_QuickQz",     "Add to .qz Archive (PQC-Enabled)",                "--quick-qz"),
+            ("03_QuickZip",    "Add to .zip Archive",                             "--quick-zip"),
+            ("04_OpenArchive", "Open / Browse in QUBIT VAULT",                    "--open-archive"),
+            ("05_ExtractDlg",  "Extract files...",                                "--extract-dialog"),
+            ("06_ExtractHere", "Extract Here",                                    "--extract-here"),
+            ("07_ExtractSub",  "Extract to Subfolder",                            "--extract-subdir"),
+            ("08_TestArchive", "Test Archive Integrity (Qz)",                     "--test-archive"),
+            ("09_Checksum",    "Compute PQC Hash (BLAKE3 / SHA-384 / CRC)",       "--hash-file"),
         ];
-        WriteCascadingVerbTree($@"Software\Classes\*\shell\{WinMenuKeyName}", guiExe, iconSpec, "%1", fileVerbs);
+        WriteCascadingVerbTree(hive, $@"Software\Classes\*\shell\{WinMenuKeyName}", guiExe, iconSpec, "%1", fileVerbs);
 
-        // 3. Register 7-Zip-style cascading right-click menu on ALL folders (Directory)
         (string Id, string Label, string ArgFlag)[] dirVerbs =
         [
-            ("01_AddDialog", "Add to archive... (QZip PQC)",       "--add-dialog"),
-            ("02_QuickQz",   "Add to .qz Archive (PQC-Enabled)",   "--quick-qz"),
-            ("03_QuickZip",  "Add to .zip Archive",                "--quick-zip"),
-            ("04_UsbVault",  "Open / Setup QUBIT VAULT USB Drive", "--usb-target"),
+            ("01_AddDialog", "Add to archive... (QZip PQC)",              "--add-dialog"),
+            ("02_QuickQz",   "Add to .qz Archive (PQC-Enabled)",          "--quick-qz"),
+            ("03_QuickZip",  "Add to .zip Archive",                       "--quick-zip"),
+            ("04_UsbVault",  "Open / Setup QUBIT VAULT USB Drive",        "--usb-target"),
+            ("05_Checksum",  "Compute PQC Hash (BLAKE3 / SHA-384 / CRC)", "--hash-file"),
         ];
-        WriteCascadingVerbTree($@"Software\Classes\Directory\shell\{WinMenuKeyName}", guiExe, iconSpec, "%1", dirVerbs);
+        WriteCascadingVerbTree(hive, $@"Software\Classes\Directory\shell\{WinMenuKeyName}", guiExe, iconSpec, "%1", dirVerbs);
 
-        // 4. Register folder background right-click ("Open QUBIT VAULT Here")
-        using (var bg = Registry.CurrentUser.CreateSubKey($@"Software\Classes\Directory\Background\shell\{WinMenuKeyName}"))
+        using (var bg = hive.CreateSubKey($@"Software\Classes\Directory\Background\shell\{WinMenuKeyName}"))
         {
             bg.SetValue("MUIVerb", "Open QUBIT VAULT (QZip)", RegistryValueKind.String);
             bg.SetValue("Icon", iconSpec, RegistryValueKind.String);
@@ -190,26 +216,24 @@ public static class ShellIntegration
             cmd.SetValue("", $"\"{guiExe}\" gui --mode suite", RegistryValueKind.String);
         }
 
-        // 5. Register native C# background USB insertion auto-login watcher in HKCU\...\Run (zero .ps1/.bat scripts!)
         try
         {
-            using var runKey = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");
+            using var runKey = hive.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");
             runKey.SetValue("QubitVaultUsbWatcher", $"\"{guiExe}\" --watch-usb", RegistryValueKind.String);
         }
         catch { /* non-fatal */ }
 
-        // 6. Optionally add CLI directory to User PATH so `qz` / `QubitVault` works in any terminal just like `7z`
-        if (addCliToUserPath)
+        if (addCliToPath)
         {
             string? cliDir = Path.GetDirectoryName(cliExe);
             if (!string.IsNullOrEmpty(cliDir))
             {
-                string curPath = Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.User) ?? "";
+                string curPath = Environment.GetEnvironmentVariable("PATH", pathTarget) ?? "";
                 var parts = curPath.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
                 if (!parts.Contains(cliDir, StringComparer.OrdinalIgnoreCase))
                 {
                     parts.Add(cliDir);
-                    Environment.SetEnvironmentVariable("PATH", string.Join(";", parts), EnvironmentVariableTarget.User);
+                    Environment.SetEnvironmentVariable("PATH", string.Join(";", parts), pathTarget);
                 }
             }
         }
@@ -220,14 +244,15 @@ public static class ShellIntegration
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     private static void WriteCascadingVerbTree(
+        RegistryKey hive,
         string rootSubKey,
         string guiExe,
         string iconSpec,
         string token,
         IReadOnlyList<(string Id, string Label, string ArgFlag)> verbs)
     {
-        TryDeleteTreeHkcu(rootSubKey);
-        using var root = Registry.CurrentUser.CreateSubKey(rootSubKey);
+        TryDeleteTree(hive, rootSubKey);
+        using var root = hive.CreateSubKey(rootSubKey);
         root.SetValue("MUIVerb", "QUBIT VAULT (QZip)", RegistryValueKind.String);
         root.SetValue("Icon", iconSpec, RegistryValueKind.String);
         root.SetValue("SubCommands", "", RegistryValueKind.String);
@@ -243,9 +268,13 @@ public static class ShellIntegration
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    private static ShellIntegrationStatus UninstallWindowsExplorerIntegration(string? installDirOverride, bool removeCliFromUserPath)
+    private static ShellIntegrationStatus UninstallWindowsExplorerIntegration(string? installDirOverride, bool removeCliFromPath, bool systemWide)
     {
         var (_, cliExe, _) = ResolveAppBinaries(installDirOverride);
+        var hives = systemWide && IsCurrentProcessElevated()
+            ? new[] { Registry.LocalMachine, Registry.CurrentUser }
+            : new[] { Registry.CurrentUser };
+
         string[] keys =
         [
             $@"Software\Classes\*\shell\{WinMenuKeyName}",
@@ -256,34 +285,49 @@ public static class ShellIntegration
             $@"Software\Classes\{WinProgId}",
             @"Software\Classes\.qz",
         ];
-        foreach (string k in keys)
-            TryDeleteTreeHkcu(k);
 
-        try
+        foreach (var hive in hives)
         {
-            using var runKey = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", writable: true);
-            runKey?.DeleteValue("QubitVaultUsbWatcher", throwOnMissingValue: false);
-        }
-        catch { /* ignore */ }
+            foreach (string k in keys)
+                TryDeleteTree(hive, k);
 
-        try
-        {
-            using var pqcKey = Registry.CurrentUser.OpenSubKey(@"Software\Classes\.pqc7z");
-            if (string.Equals(pqcKey?.GetValue("") as string, WinProgId, StringComparison.OrdinalIgnoreCase))
-                TryDeleteTreeHkcu(@"Software\Classes\.pqc7z");
-        }
-        catch { /* ignore */ }
+            try
+            {
+                using var runKey = hive.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", writable: true);
+                runKey?.DeleteValue("QubitVaultUsbWatcher", throwOnMissingValue: false);
+                runKey?.DeleteValue("QubitVaultUsbAutoLogin", throwOnMissingValue: false);
+            }
+            catch { /* ignore */ }
 
-        if (removeCliFromUserPath)
+            try
+            {
+                using var pqcKey = hive.OpenSubKey(@"Software\Classes\.pqc7z");
+                if (string.Equals(pqcKey?.GetValue("") as string, WinProgId, StringComparison.OrdinalIgnoreCase))
+                    TryDeleteTree(hive, @"Software\Classes\.pqc7z");
+            }
+            catch { /* ignore */ }
+        }
+
+        if (removeCliFromPath)
         {
             string? cliDir = Path.GetDirectoryName(cliExe);
             if (!string.IsNullOrEmpty(cliDir))
             {
-                string curPath = Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.User) ?? "";
-                var parts = curPath.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                                   .Where(p => !string.Equals(p, cliDir, StringComparison.OrdinalIgnoreCase))
-                                   .ToList();
-                Environment.SetEnvironmentVariable("PATH", string.Join(";", parts), EnvironmentVariableTarget.User);
+                var targets = systemWide && IsCurrentProcessElevated()
+                    ? new[] { EnvironmentVariableTarget.Machine, EnvironmentVariableTarget.User }
+                    : new[] { EnvironmentVariableTarget.User };
+                foreach (var target in targets)
+                {
+                    try
+                    {
+                        string curPath = Environment.GetEnvironmentVariable("PATH", target) ?? "";
+                        var parts = curPath.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                                           .Where(p => !string.Equals(p, cliDir, StringComparison.OrdinalIgnoreCase))
+                                           .ToList();
+                        Environment.SetEnvironmentVariable("PATH", string.Join(";", parts), target);
+                    }
+                    catch { /* ignore */ }
+                }
             }
         }
 
@@ -292,25 +336,26 @@ public static class ShellIntegration
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    private static void TryDeleteTreeHkcu(string subKey)
+    private static void TryDeleteTree(RegistryKey hive, string subKey)
     {
-        try { Registry.CurrentUser.DeleteSubKeyTree(subKey, throwOnMissingSubKey: false); } catch { /* ignore */ }
+        try { hive.DeleteSubKeyTree(subKey, throwOnMissingSubKey: false); } catch { /* ignore */ }
     }
 
     private static ShellIntegrationStatus InstallLinuxFileManagerIntegration(
         string? installDirOverride,
-        bool addCliToUserPath,
-        byte[]? iconPngBytes)
+        bool addCliToPath,
+        byte[]? iconPngBytes,
+        bool systemWide)
     {
         var (_, cliExe, _) = ResolveAppBinaries(installDirOverride);
         string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        string shareRoot = systemWide ? "/usr/share" : Path.Combine(home, ".local", "share");
+        string binDir = systemWide ? "/usr/local/bin" : Path.Combine(home, ".local", "bin");
 
-        // 1. Optional ~/.local/bin/qz symlink so `qz` runs everywhere in bash/zsh
-        if (addCliToUserPath)
+        if (addCliToPath)
         {
-            string localBin = Path.Combine(home, ".local", "bin");
-            Directory.CreateDirectory(localBin);
-            string linkPath = Path.Combine(localBin, "qz");
+            Directory.CreateDirectory(binDir);
+            string linkPath = Path.Combine(binDir, "qz");
             try
             {
                 if (File.Exists(linkPath)) File.Delete(linkPath);
@@ -323,14 +368,13 @@ public static class ShellIntegration
             }
         }
 
-        // 2. Icon + XDG Desktop entry + .qz MIME package
-        string iconDir = Path.Combine(home, ".local", "share", "icons", "hicolor", "256x256", "apps");
+        string iconDir = Path.Combine(shareRoot, "icons", "hicolor", "256x256", "apps");
         Directory.CreateDirectory(iconDir);
         string iconTarget = Path.Combine(iconDir, "qubit-vault.png");
         if (iconPngBytes is { Length: > 0 })
             CodecsAndVolumes.AtomicWrite(iconTarget, iconPngBytes);
 
-        string appsDir = Path.Combine(home, ".local", "share", "applications");
+        string appsDir = Path.Combine(shareRoot, "applications");
         Directory.CreateDirectory(appsDir);
         string desktopFile = Path.Combine(appsDir, "qubit-vault.desktop");
         string desktopContent =
@@ -346,7 +390,7 @@ public static class ShellIntegration
             "MimeType=application/x-qz;application/x-pqc7z;application/x-7z-compressed;application/zip;\n";
         CodecsAndVolumes.AtomicWrite(desktopFile, Encoding.UTF8.GetBytes(desktopContent));
 
-        string mimeDir = Path.Combine(home, ".local", "share", "mime", "packages");
+        string mimeDir = Path.Combine(shareRoot, "mime", "packages");
         Directory.CreateDirectory(mimeDir);
         string mimeXml =
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" +
@@ -359,33 +403,34 @@ public static class ShellIntegration
             "</mime-info>\n";
         CodecsAndVolumes.AtomicWrite(Path.Combine(mimeDir, "qubit-vault-qz.xml"), Encoding.UTF8.GetBytes(mimeXml));
 
-        // 3. GNOME Files / Nautilus Right-Click Submenu Scripts
-        string nautSub = Path.Combine(home, ".local", "share", "nautilus", "scripts", "QUBIT VAULT (QZip)");
-        Directory.CreateDirectory(nautSub);
-        (string ScriptName, string Flag)[] linuxVerbs =
-        [
-            ("Add to archive... (QZip PQC)",    "--add-dialog"),
-            ("Add to .qz Archive (PQC-Enabled)","--quick-qz"),
-            ("Add to .zip Archive",             "--quick-zip"),
-            ("Extract Here",                    "--extract-here"),
-            ("Extract to Subfolder",            "--extract-subdir"),
-            ("Test Archive Integrity (Qz)",     "--test-archive"),
-            ("CRC & BLAKE3 Checksum",           "--hash-file"),
-        ];
-        foreach (var (name, flag) in linuxVerbs)
+        if (!systemWide)
         {
-            string sp = Path.Combine(nautSub, name);
-            string body =
-                "#!/usr/bin/env bash\n" +
-                "set -euo pipefail\n" +
-                "TARGET=\"${1:-$(printf '%s' \"${NAUTILUS_SCRIPT_SELECTED_FILE_PATHS:-}\" | head -n 1)}\"\n" +
-                $"exec \"{cliExe}\" gui {flag} \"$TARGET\"\n";
-            CodecsAndVolumes.AtomicWrite(sp, Encoding.UTF8.GetBytes(body));
-            Chmod755(sp);
+            string nautSub = Path.Combine(home, ".local", "share", "nautilus", "scripts", "QUBIT VAULT (QZip)");
+            Directory.CreateDirectory(nautSub);
+            (string ScriptName, string Flag)[] linuxVerbs =
+            [
+                ("Add to archive... (QZip PQC)",              "--add-dialog"),
+                ("Add to .qz Archive (PQC-Enabled)",          "--quick-qz"),
+                ("Add to .zip Archive",                       "--quick-zip"),
+                ("Extract Here",                              "--extract-here"),
+                ("Extract to Subfolder",                      "--extract-subdir"),
+                ("Test Archive Integrity (Qz)",               "--test-archive"),
+                ("Compute PQC Hash (BLAKE3 & SHA-384)",       "--hash-file"),
+            ];
+            foreach (var (name, flag) in linuxVerbs)
+            {
+                string sp = Path.Combine(nautSub, name);
+                string body =
+                    "#!/usr/bin/env bash\n" +
+                    "set -euo pipefail\n" +
+                    "TARGET=\"${1:-$(printf '%s' \"${NAUTILUS_SCRIPT_SELECTED_FILE_PATHS:-}\" | head -n 1)}\"\n" +
+                    $"exec \"{cliExe}\" gui {flag} \"$TARGET\"\n";
+                CodecsAndVolumes.AtomicWrite(sp, Encoding.UTF8.GetBytes(body));
+                Chmod755(sp);
+            }
         }
 
-        // 4. KDE Plasma / Dolphin Cascading ServiceMenu
-        string kdeDir = Path.Combine(home, ".local", "share", "kio", "servicemenus");
+        string kdeDir = Path.Combine(shareRoot, "kio", "servicemenus");
         Directory.CreateDirectory(kdeDir);
         string kdeDesktop =
             "[Desktop Entry]\n" +
@@ -399,12 +444,11 @@ public static class ShellIntegration
             $"[Desktop Action ExtractHere]\nName=Extract Here\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --extract-here %f\n\n" +
             $"[Desktop Action ExtractSub]\nName=Extract to Subfolder\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --extract-subdir %f\n\n" +
             $"[Desktop Action TestQz]\nName=Test Archive Integrity (Qz)\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --test-archive %f\n\n" +
-            $"[Desktop Action HashQz]\nName=CRC / SHA-384 / BLAKE3 Checksum\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --hash-file %f\n";
+            $"[Desktop Action HashQz]\nName=Compute PQC Hash (BLAKE3 / SHA-384 / CRC)\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --hash-file %f\n";
         CodecsAndVolumes.AtomicWrite(Path.Combine(kdeDir, "qubit-vault-qzip.desktop"), Encoding.UTF8.GetBytes(kdeDesktop));
         Chmod755(Path.Combine(kdeDir, "qubit-vault-qzip.desktop"));
 
-        // 5. Cinnamon Nemo Right-Click Action
-        string nemoDir = Path.Combine(home, ".local", "share", "nemo", "actions");
+        string nemoDir = Path.Combine(shareRoot, "nemo", "actions");
         Directory.CreateDirectory(nemoDir);
         string nemoAct =
             "[Nemo Action]\n" +
@@ -420,26 +464,31 @@ public static class ShellIntegration
         return GetStatus(installDirOverride);
     }
 
-    private static ShellIntegrationStatus UninstallLinuxFileManagerIntegration(bool removeCliFromUserPath)
+    private static ShellIntegrationStatus UninstallLinuxFileManagerIntegration(bool removeCliFromPath, bool systemWide)
     {
         string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        string[] files =
-        [
-            Path.Combine(home, ".local", "share", "applications", "qubit-vault.desktop"),
-            Path.Combine(home, ".local", "share", "mime", "packages", "qubit-vault-qz.xml"),
-            Path.Combine(home, ".local", "share", "kio", "servicemenus", "qubit-vault-qzip.desktop"),
-            Path.Combine(home, ".local", "share", "nemo", "actions", "qubit-vault-qzip.nemo_action"),
-        ];
-        foreach (string f in files)
-            try { if (File.Exists(f)) File.Delete(f); } catch { /* ignore */ }
+        var roots = systemWide ? new[] { "/usr/share", Path.Combine(home, ".local", "share") } : new[] { Path.Combine(home, ".local", "share") };
+        foreach (string shareRoot in roots)
+        {
+            string[] files =
+            [
+                Path.Combine(shareRoot, "applications", "qubit-vault.desktop"),
+                Path.Combine(shareRoot, "mime", "packages", "qubit-vault-qz.xml"),
+                Path.Combine(shareRoot, "kio", "servicemenus", "qubit-vault-qzip.desktop"),
+                Path.Combine(shareRoot, "nemo", "actions", "qubit-vault-qzip.nemo_action"),
+            ];
+            foreach (string f in files)
+                try { if (File.Exists(f)) File.Delete(f); } catch { /* ignore */ }
+        }
 
         string nautSub = Path.Combine(home, ".local", "share", "nautilus", "scripts", "QUBIT VAULT (QZip)");
         try { if (Directory.Exists(nautSub)) Directory.Delete(nautSub, recursive: true); } catch { /* ignore */ }
 
-        if (removeCliFromUserPath)
+        if (removeCliFromPath)
         {
-            string linkPath = Path.Combine(home, ".local", "bin", "qz");
-            try { if (File.Exists(linkPath)) File.Delete(linkPath); } catch { /* ignore */ }
+            var bins = systemWide ? new[] { "/usr/local/bin/qz", Path.Combine(home, ".local", "bin", "qz") } : new[] { Path.Combine(home, ".local", "bin", "qz") };
+            foreach (string linkPath in bins)
+                try { if (File.Exists(linkPath)) File.Delete(linkPath); } catch { /* ignore */ }
         }
         return GetStatus();
     }

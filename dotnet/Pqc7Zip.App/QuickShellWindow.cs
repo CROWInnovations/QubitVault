@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json.Nodes;
 using Avalonia;
 using Avalonia.Controls;
@@ -14,12 +16,16 @@ public enum QuickShellAction
     ExtractHere,
     ExtractToSubfolder,
     TestArchive,
+    ComputePqcHash,
 }
 
 /// <summary>
 /// Compact 7-Zip-style right-click Explorer / Linux file-manager popup dialog for QUBIT VAULT (QZip).
-/// Lets users immediately seal a Post-Quantum .qz archive ("Add to .qz Archive (PQC-Enabled)"),
-/// create a .zip, extract in-place / to subfolder, or test archive integrity directly from right-click.
+/// Opens ONLY a lightweight focused popup window (never the entire program!) for:
+///   - Compute PQC Hash (BLAKE3-256, SHA-384, SHA-512, SHA-256, CRC-32 + instant compare/copy)
+///   - Quick Seal to .qz (PQC-Enabled)
+///   - Quick Add to .zip
+///   - Extract Here / Extract to Subfolder / Test Archive Integrity
 /// </summary>
 public sealed class QuickShellWindow : Window
 {
@@ -38,6 +44,7 @@ public sealed class QuickShellWindow : Window
         Icon = BrandAssets.GetWindowIcon();
         Title = action switch
         {
+            QuickShellAction.ComputePqcHash     => "QUBIT VAULT · PQC File Hash (BLAKE3 / SHA-384 / CRC-32)",
             QuickShellAction.QuickSealQz        => "QUBIT VAULT · Quick Seal to .qz (PQC-Enabled)",
             QuickShellAction.QuickCreateZip     => "QUBIT VAULT · Add to .zip Archive",
             QuickShellAction.ExtractHere        => "QUBIT VAULT · Extract Here (QZip)",
@@ -45,7 +52,7 @@ public sealed class QuickShellWindow : Window
             _                                   => "QUBIT VAULT · Test Archive Integrity (Qz)",
         };
 
-        Width = 490;
+        Width = action == QuickShellAction.ComputePqcHash ? 640 : 500;
         SizeToContent = SizeToContent.Height;
         CanResize = false;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
@@ -58,33 +65,229 @@ public sealed class QuickShellWindow : Window
 
     private Control BuildContent()
     {
-        var root = new StackPanel { Spacing = 10, Margin = new Thickness(16) };
+        var root = new StackPanel { Spacing = 10, Margin = new Thickness(18, 16) };
 
-        // Top compact QUBIT VAULT brand header
         var headRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, VerticalAlignment = VerticalAlignment.Center };
         if (BrandAssets.GetCrowEmblemBitmap() is { } bmp)
-        {
             headRow.Children.Add(new Image { Source = bmp, Width = 34, Height = 34 });
-        }
+
+        string subTitle = _action == QuickShellAction.ComputePqcHash
+            ? "Post-Quantum Cryptographic Checksum & Hash Verifier"
+            : "CROW Innovations · Post-Quantum 7-Zip Right-Click Action";
+
         headRow.Children.Add(new StackPanel
         {
             Spacing = 1,
             Children =
             {
-                Txt("QUBIT VAULT · QZip (qz)", 14, FontWeight.Bold, _preset.TxtPrimary),
-                Txt("CROW Innovations · Post-Quantum 7-Zip Right-Click Action", 11, FontWeight.Normal, _preset.TxtMuted),
+                Txt($"QUBIT VAULT v{Program.VersionString} · QZip (qz)", 14.5, FontWeight.Bold, _preset.TxtPrimary),
+                Txt(subTitle, 11.5, FontWeight.Normal, _preset.TxtSecondary),
             },
         });
         root.Children.Add(headRow);
 
-        if (_action == QuickShellAction.QuickSealQz)
-            root.Children.Add(BuildQuickSealQzCard());
-        else if (_action == QuickShellAction.QuickCreateZip)
-            root.Children.Add(BuildQuickZipCard());
-        else
-            root.Children.Add(BuildExtractOrTestCard());
+        root.Children.Add(_action switch
+        {
+            QuickShellAction.ComputePqcHash => BuildPqcHashPopup(),
+            QuickShellAction.QuickSealQz    => BuildQuickSealQzCard(),
+            QuickShellAction.QuickCreateZip => BuildQuickZipCard(),
+            _                               => BuildExtractOrTestCard(),
+        });
 
         return root;
+    }
+
+    private Control BuildPqcHashPopup()
+    {
+        var panel = new StackPanel { Spacing = 7 };
+
+        try
+        {
+            if (Directory.Exists(_targetPath))
+            {
+                var files = Directory.EnumerateFiles(_targetPath, "*", SearchOption.AllDirectories)
+                    .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                long totalBytes = 0;
+                var manifestSb = new StringBuilder();
+                foreach (string f in files)
+                {
+                    var rep = CodecsAndVolumes.ComputeFileChecksums(f);
+                    totalBytes += rep.SizeBytes;
+                    string rel = Path.GetRelativePath(_targetPath, f).Replace('\\', '/');
+                    manifestSb.Append(rel).Append('|').Append(rep.SizeBytes).Append('|').Append(rep.Blake3Hex).Append('\n');
+                }
+                byte[] manifestBytes = Encoding.UTF8.GetBytes(manifestSb.ToString());
+                var dual = CryptoEngine.ComputeDualDigest(manifestBytes);
+                string dirBlake3 = dual.Blake3;
+                string dirSha384 = dual.Sha384;
+                string dirSha256 = Convert.ToHexStringLower(SHA256.HashData(manifestBytes));
+
+                panel.Children.Add(Field("Directory", Txt(_targetPath, 12, FontWeight.SemiBold, _preset.TxtPrimary, mono: true, wrap: true)));
+                panel.Children.Add(Txt($"Contents: {files.Count:N0} file(s)  ·  Total Size: {totalBytes:N0} bytes", 12, FontWeight.Normal, _preset.TxtSecondary));
+
+                string reportText =
+                    $"Directory  : {_targetPath}\n" +
+                    $"Files      : {files.Count} ({totalBytes:N0} bytes)\n" +
+                    $"BLAKE3-256 : {dirBlake3}\n" +
+                    $"SHA-384    : {dirSha384}\n" +
+                    $"SHA-256    : {dirSha256}";
+
+                panel.Children.Add(MakeHashRow("BLAKE3-256 (PQC)", dirBlake3));
+                panel.Children.Add(MakeHashRow("SHA-384 (NIST PQC)", dirSha384));
+                panel.Children.Add(MakeHashRow("SHA-256", dirSha256));
+                panel.Children.Add(BuildHashVerifyBox([("BLAKE3-256", dirBlake3), ("SHA-384", dirSha384), ("SHA-256", dirSha256)]));
+                panel.Children.Add(BuildHashPopupButtons(reportText));
+            }
+            else if (File.Exists(_targetPath))
+            {
+                var rep = CodecsAndVolumes.ComputeFileChecksums(_targetPath);
+                panel.Children.Add(Field("File", Txt(Path.GetFileName(_targetPath), 13, FontWeight.Bold, _preset.TxtPrimary)));
+                panel.Children.Add(Txt($"Location: {Path.GetDirectoryName(_targetPath)}  ·  Size: {rep.SizeBytes:N0} bytes", 11.5, FontWeight.Normal, _preset.TxtSecondary, wrap: true));
+
+                string reportText =
+                    $"File       : {_targetPath}\n" +
+                    $"Size       : {rep.SizeBytes:N0} bytes\n" +
+                    $"BLAKE3-256 : {rep.Blake3Hex}\n" +
+                    $"SHA-384    : {rep.Sha384Hex}\n" +
+                    $"SHA-512    : {rep.Sha512Hex}\n" +
+                    $"SHA-256    : {rep.Sha256Hex}\n" +
+                    $"CRC-32     : {rep.Crc32Hex}";
+
+                panel.Children.Add(MakeHashRow("BLAKE3-256 (PQC)", rep.Blake3Hex));
+                panel.Children.Add(MakeHashRow("SHA-384 (NIST PQC)", rep.Sha384Hex));
+                panel.Children.Add(MakeHashRow("SHA-512", rep.Sha512Hex));
+                panel.Children.Add(MakeHashRow("SHA-256", rep.Sha256Hex));
+                panel.Children.Add(MakeHashRow("CRC-32 (7-Zip)", rep.Crc32Hex));
+
+                panel.Children.Add(BuildHashVerifyBox([
+                    ("BLAKE3-256", rep.Blake3Hex),
+                    ("SHA-384",    rep.Sha384Hex),
+                    ("SHA-512",    rep.Sha512Hex),
+                    ("SHA-256",    rep.Sha256Hex),
+                    ("CRC-32",     rep.Crc32Hex),
+                ]));
+                panel.Children.Add(BuildHashPopupButtons(reportText));
+            }
+            else
+            {
+                var st = MakeStatus();
+                SetStatus(st, $"Target not found: {_targetPath}", true);
+                var closeBtn = MakeBtn("Close", primary: true);
+                closeBtn.Click += (_, _) => Close();
+                panel.Children.Add(st);
+                panel.Children.Add(BtnRow(closeBtn));
+            }
+        }
+        catch (Exception ex)
+        {
+            var st = MakeStatus();
+            SetStatus(st, ex.Message, true);
+            var closeBtn = MakeBtn("Close", primary: true);
+            closeBtn.Click += (_, _) => Close();
+            panel.Children.Add(st);
+            panel.Children.Add(BtnRow(closeBtn));
+        }
+
+        return Card(panel);
+    }
+
+    private Control MakeHashRow(string algoLabel, string hexValue)
+    {
+        var box = new TextBox
+        {
+            Text = hexValue,
+            IsReadOnly = true,
+            Height = 29,
+            FontSize = 11.5,
+            FontFamily = new FontFamily("Consolas, JetBrains Mono, monospace"),
+            Background = ThemeManager.Brush(_preset.InputBg),
+            Foreground = ThemeManager.Brush(_preset.TxtPrimary),
+            BorderBrush = ThemeManager.Brush(_preset.BorderStrong),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(5),
+            Padding = new Thickness(8, 4),
+            VerticalContentAlignment = VerticalAlignment.Center,
+        };
+
+        var copyBtn = MakeBtn("Copy", primary: false);
+        copyBtn.Height = 29;
+        copyBtn.Padding = new Thickness(10, 0);
+        copyBtn.Click += async (_, _) =>
+        {
+            if (Clipboard is not null) await Clipboard.SetTextAsync(hexValue);
+            copyBtn.Content = "Copied";
+        };
+
+        var lbl = Txt(algoLabel, 11.5, FontWeight.SemiBold, _preset.TxtSecondary);
+        lbl.VerticalAlignment = VerticalAlignment.Center;
+
+        var g = new SpacedGrid
+        {
+            ColumnDefinitions = new ColumnDefinitions("132,*,Auto"),
+            ColumnSpacing = 6,
+        };
+        g.Children.Add(lbl);
+        Grid.SetColumn(box, 1);
+        g.Children.Add(box);
+        Grid.SetColumn(copyBtn, 2);
+        g.Children.Add(copyBtn);
+        return g;
+    }
+
+    private Control BuildHashVerifyBox(IReadOnlyList<(string Name, string Hex)> knownHashes)
+    {
+        var verifyInput = MakeInput("", "Paste an expected hash here to verify instant match...");
+        verifyInput.Height = 30;
+        var verdictTxt = Txt("", 12, FontWeight.Bold, _preset.TxtSecondary);
+        verdictTxt.IsVisible = false;
+
+        verifyInput.TextChanged += (_, _) =>
+        {
+            string cand = (verifyInput.Text ?? "").Trim().Replace(" ", "").Replace("-", "");
+            if (string.IsNullOrEmpty(cand))
+            {
+                verdictTxt.IsVisible = false;
+                return;
+            }
+            var hit = knownHashes.FirstOrDefault(h => string.Equals(h.Hex, cand, StringComparison.OrdinalIgnoreCase));
+            verdictTxt.IsVisible = true;
+            if (!string.IsNullOrEmpty(hit.Name))
+            {
+                verdictTxt.Text = $"✓ VERIFIED MATCH ({hit.Name})";
+                verdictTxt.Foreground = ThemeManager.Brush("#10B981");
+            }
+            else
+            {
+                verdictTxt.Text = "✕ NO MATCH against BLAKE3 / SHA-384 / SHA-512 / SHA-256 / CRC-32";
+                verdictTxt.Foreground = ThemeManager.Brush("#DC2626");
+            }
+        };
+
+        return new StackPanel
+        {
+            Spacing = 4,
+            Margin = new Thickness(0, 4, 0, 2),
+            Children =
+            {
+                Txt("Verify Against Expected Hash", 11.5, FontWeight.SemiBold, _preset.TxtSecondary),
+                verifyInput,
+                verdictTxt,
+            },
+        };
+    }
+
+    private Control BuildHashPopupButtons(string allReportText)
+    {
+        var copyAllBtn = MakeBtn("Copy All Hashes", primary: false);
+        copyAllBtn.Click += async (_, _) =>
+        {
+            if (Clipboard is not null) await Clipboard.SetTextAsync(allReportText);
+            copyAllBtn.Content = "Copied All!";
+        };
+        var closeBtn = MakeBtn("Close", primary: true);
+        closeBtn.Click += (_, _) => Close();
+        return BtnRow(copyAllBtn, closeBtn);
     }
 
     private static string DefaultOutputArchiveForTarget(string targetPath, string ext)
@@ -109,7 +312,7 @@ public sealed class QuickShellWindow : Window
         var hwChk = new CheckBox
         {
             IsChecked = false,
-            Content = Txt("Bind to this PC's Hardware-ID PQC Key (PQC-Enabled)", 12, FontWeight.Normal, _preset.TxtPrimary),
+            Content = Txt("Bind to this PC's Hardware-ID System Lock (ML-KEM-1024)", 12, FontWeight.Normal, _preset.TxtPrimary),
         };
         var parChk = new CheckBox
         {
@@ -129,7 +332,7 @@ public sealed class QuickShellWindow : Window
                 if (!string.IsNullOrEmpty(pw) && pw != (pass2.Text ?? ""))
                     throw new ArgumentException("Passphrases do not match.");
                 if (string.IsNullOrEmpty(pw) && hwChk.IsChecked != true)
-                    throw new ArgumentException("Enter a passphrase or check Hardware-ID PQC Key Lock.");
+                    throw new ArgumentException("Enter a passphrase or check Hardware-ID System Lock.");
 
                 JsonObject? hwPub = hwChk.IsChecked == true
                     ? CrossPlatformAuth.GetOrEnrollThisDevicePqcIdentity()["certificate"]!["kem_public"]!.AsObject()
@@ -225,7 +428,7 @@ public sealed class QuickShellWindow : Window
             HorizontalAlignment = HorizontalAlignment.Stretch,
             Background = ThemeManager.Brush(_preset.InputBg),
             Foreground = ThemeManager.Brush(_preset.TxtPrimary),
-            BorderBrush = ThemeManager.Brush(_preset.BorderSubtle),
+            BorderBrush = ThemeManager.Brush(_preset.BorderStrong),
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(5),
         };
@@ -270,10 +473,7 @@ public sealed class QuickShellWindow : Window
         }
 
         goBtn.Click += (_, _) => RunOperation();
-
-        // Auto-execute immediately for non-PQC archives (.zip/.tar/.tar.zst/.7z) so right-click Extract Here is 1-click!
-        if (!isQzip)
-            Opened += (_, _) => RunOperation();
+        if (!isQzip) Opened += (_, _) => RunOperation();
 
         var stack = new StackPanel
         {
@@ -286,11 +486,9 @@ public sealed class QuickShellWindow : Window
         if (_action != QuickShellAction.TestArchive)
         {
             stack.Children.Add(Field("Destination Folder", Txt(destDir, 11.5, FontWeight.Normal, _preset.TxtSecondary, mono: true)));
-            if (isQzip)
-                stack.Children.Add(Field("Overwrite Mode (7-Zip Standard)", overwriteCombo));
+            if (isQzip) stack.Children.Add(Field("Overwrite Mode (7-Zip Standard)", overwriteCombo));
         }
-        if (isQzip)
-            stack.Children.Add(Field("QZip Passphrase", passBox));
+        if (isQzip) stack.Children.Add(Field("QZip Passphrase", passBox));
         stack.Children.Add(status);
         stack.Children.Add(BtnRow(closeBtn, goBtn));
         return Card(stack);
@@ -329,7 +527,7 @@ public sealed class QuickShellWindow : Window
             PasswordChar = password ? '●' : '\0',
             Background = ThemeManager.Brush(_preset.InputBg),
             Foreground = ThemeManager.Brush(_preset.TxtPrimary),
-            BorderBrush = ThemeManager.Brush(_preset.BorderSubtle),
+            BorderBrush = ThemeManager.Brush(_preset.BorderStrong),
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(5),
             Padding = new Thickness(9, 5),
@@ -346,12 +544,11 @@ public sealed class QuickShellWindow : Window
             CornerRadius = new CornerRadius(5),
             FontSize = 12.5,
             FontWeight = FontWeight.SemiBold,
-            Background = primary ? ThemeManager.Brush(_preset.BtnBg, _settings.ButtonBrightness) : ThemeManager.Brush(_preset.MenuBg),
+            Background = primary ? ThemeManager.Brush(_preset.BtnBg, _settings.ButtonBrightness) : ThemeManager.Brush(_preset.InputBg),
             Foreground = primary ? ThemeManager.Brush(_preset.BtnFg) : ThemeManager.Brush(_preset.TxtPrimary),
             BorderBrush = primary ? ThemeManager.Brush(_preset.BtnBg, _settings.ButtonBrightness) : ThemeManager.Brush(_preset.BorderStrong),
             BorderThickness = new Thickness(1),
         };
-        b.Classes.Add("pqc-lift");
         b.Classes.Add(primary ? "pqc-primary" : "pqc-secondary");
         return b;
     }

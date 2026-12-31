@@ -393,22 +393,28 @@ public sealed class Pqc7ZipCrossPlatformTests
         string tempSettings = Path.Combine(Path.GetTempPath(), $"pqc7z_ui_test_{Guid.NewGuid():N}.json");
         var cfg = ThemeManager.Save(new FortressUiSettings(), tempSettings);
 
-        string tdRoot = Directory.CreateTempSubdirectory("qv_ui_audit_").FullName;
-        string projectsDir = Path.Combine(tdRoot, "Documents", "Projects");
-        Directory.CreateDirectory(Path.Combine(projectsDir, "Design assets"));
-        Directory.CreateDirectory(Path.Combine(projectsDir, "Project notes"));
-        Directory.CreateDirectory(Path.Combine(projectsDir, "Reports"));
-        File.WriteAllBytes(Path.Combine(projectsDir, "Design assets", "asset.bin"), new byte[262144]);
-        File.WriteAllBytes(Path.Combine(projectsDir, "Project notes", "notes.txt"), new byte[32768]);
-        File.WriteAllBytes(Path.Combine(projectsDir, "Reports", "q4.bin"), new byte[131072]);
-        File.WriteAllBytes(Path.Combine(projectsDir, "Architecture.pdf"), new byte[98304]);
-        File.WriteAllBytes(Path.Combine(projectsDir, "Client backup.qz"), new byte[204800]);
-        File.WriteAllBytes(Path.Combine(projectsDir, "Deployment.7z"), new byte[163840]);
-        File.WriteAllBytes(Path.Combine(projectsDir, "Inventory.xlsx"), new byte[49152]);
-        File.WriteAllBytes(Path.Combine(projectsDir, "Network map.png"), new byte[65536]);
-        File.WriteAllBytes(Path.Combine(projectsDir, "Release notes.txt"), new byte[8192]);
-        File.WriteAllBytes(Path.Combine(projectsDir, "Source code.zip"), new byte[147456]);
+        // Use neutral CommonApplicationData (C:\ProgramData\...) if writable so showcase screenshots contain zero OS usernames
+        string neutralParent = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+        if (string.IsNullOrWhiteSpace(neutralParent) || !Directory.Exists(neutralParent))
+            neutralParent = Path.GetTempPath();
+        string tdRoot = Path.Combine(neutralParent, "QubitVault_Showcase_" + Guid.NewGuid().ToString("N")[..6]);
+        try { Directory.CreateDirectory(tdRoot); }
+        catch
+        {
+            tdRoot = Directory.CreateTempSubdirectory("qv_showcase_").FullName;
+        }
 
+        string projectsRoot = Path.Combine(tdRoot, "Projects");
+        string engFolder = Path.Combine(projectsRoot, "Engineering_Docs");
+        Directory.CreateDirectory(engFolder);
+        File.WriteAllBytes(Path.Combine(engFolder, "Architecture.pdf"), new byte[196608]);
+        File.WriteAllBytes(Path.Combine(engFolder, "Quantum_Spec.md"), new byte[65536]);
+        File.WriteAllBytes(Path.Combine(engFolder, "Network_Diagram.png"), new byte[131072]);
+
+        string reportPdf = Path.Combine(projectsRoot, "Quarterly_Audit_2026.pdf");
+        File.WriteAllBytes(reportPdf, new byte[262144]);
+
+        string usbSimRoot = Directory.CreateTempSubdirectory("qv_usb_sim_").FullName;
         var win = new MainWindow(cfg, tempSettings);
         win.Show();
         Dispatcher.UIThread.RunJobs();
@@ -423,62 +429,86 @@ public sealed class Pqc7ZipCrossPlatformTests
 
         try
         {
-            // 1. Default Light Mode ("Add" / "Create archive" matching Qubit Vault post-quantum encryption UI.png)
-            win.NavigateToDirectoryForAudit(projectsDir, selectIndices: [0, 2, 3], archiveNameOverride: "Projects.qz");
+            // 1. Default Startup State (Light Mode — ZERO pre-loaded default directory!)
+            win.ClearTargetsForAudit();
             Capture(win, "1_qubit_vault_default_light.png");
 
-            // 2. Dark Mode ("Add" / "Create archive" via Light/Dark toggle)
+            // 2. Full-Width Create Archive Page + Populated Bottom Selected-Targets Table (Light & Dark Mode)
+            win.AddTargetsForAudit([engFolder, reportPdf], Path.Combine(projectsRoot, "Engineering_Release.qz"));
+            Capture(win, "2_qubit_vault_targets_selected_light.png");
+
             win.ApplyThemeForAudit(lightMode: false);
-            Capture(win, "2_qubit_vault_dark_mode.png");
-
-            // 3. Sub-pages in Light Mode: USB vault, Extract, Keys, Tools, Settings
+            Capture(win, "3_qubit_vault_dark_mode.png");
             win.ApplyThemeForAudit(lightMode: true);
-            string usbSim1 = Path.Combine(tdRoot, "USB_Drive_1");
-            string usbSim2 = Path.Combine(tdRoot, "USB_Drive_2");
-            Directory.CreateDirectory(usbSim1);
-            Directory.CreateDirectory(usbSim2);
-            win.SelectPageForAudit("USB vault", $"{usbSim1}; {usbSim2}");
-            Capture(win, "3_qubit_vault_usb_vault_subpage.png");
 
-            win.NavigateToDirectoryForAudit(projectsDir, selectIndices: [4]); // Select Client backup.qz
-            win.SelectPageForAudit("Extract");
-            Capture(win, "4_qubit_vault_extract_subpage.png");
+            // 3. 3D Animated USB Page with ONLY 1 Connected USB (renders ONLY 1 3D USB with Drive/Name/UniqueID)
+            string singleUsb = Path.Combine(usbSimRoot, "USB_E");
+            Directory.CreateDirectory(singleUsb);
+            win.ConfigureUsbStageForAudit([
+                (singleUsb, "KINGSTON_PQC", "8F4A-29C1", 64L * 1024 * 1024 * 1024),
+            ]);
+            Capture(win, "4_qubit_vault_usb_3d_single.png");
 
-            win.SelectPageForAudit("Keys");
-            Capture(win, "5_qubit_vault_keys_subpage.png");
-
-            win.SelectPageForAudit("Settings");
-            Capture(win, "6_qubit_vault_settings_subpage.png");
-            win.Close();
-
-            // 4. Dedicated "About" Popup Dialog (Light Mode default)
-            var aboutWin = new AboutWindow(new FortressUiSettings());
-            aboutWin.Show();
-            Capture(aboutWin, "7_qubit_vault_about_popup.png");
-            aboutWin.Close();
-
-            // 5. 3D USB Vault Login Gate with 3-of-3 RAID-0 array
-            string u1 = Path.Combine(tdRoot, "USB_E"), u2 = Path.Combine(tdRoot, "USB_F"), u3 = Path.Combine(tdRoot, "USB_G");
+            // 4. 3D Animated USB Page with 3 USB Drives in OPEN / UNLOCKED Quantum RAID-0 (System Lock + Self-Destruct Armed!)
+            string u1 = Path.Combine(usbSimRoot, "USB_E_RAID1");
+            string u2 = Path.Combine(usbSimRoot, "USB_F_RAID2");
+            string u3 = Path.Combine(usbSimRoot, "USB_G_RAID3");
             Directory.CreateDirectory(u1); Directory.CreateDirectory(u2); Directory.CreateDirectory(u3);
+            File.WriteAllBytes(Path.Combine(u1, "Classified_Key_Schedule.pdf"), new byte[98304]);
+            File.WriteAllBytes(Path.Combine(u2, "Satellite_Telemetry.bin"), new byte[163840]);
+
+            const string raidPw = "Quantum-RAID0-Open-2026!";
             UsbVaultEngine.InitializeUsbPqcVault([u1, u2, u3], new VaultSetupConfig
             {
-                VaultLabel = "CROW-QUANTUM-RAID0",
-                Passphrase = "Gate-Preview-Password-2026!",
-                EnableTotp2Fa = true,
+                VaultLabel = "CROW-RAID0-ARRAY",
+                Passphrase = raidPw,
                 LockToThisHardwareId = true,
+                EnableTotp2Fa = false,
                 BundlePortableAppOnUsb = false,
+                SealExistingUsbFilesIntoVault = true,
+                SelfDestruct = new SelfDestructPolicy
+                {
+                    Enabled = true,
+                    MaxFailedAttempts = 5,
+                    CountdownAfterFirstFailSec = 120,
+                    WipeOnUnauthorizedSystem = true,
+                },
             });
 
-            var darkCfg = new FortressUiSettings { ThemeId = "qubit_vault_dark" };
-            var gateWin = new VaultLoginWindow(u1, darkCfg);
+            win.ConfigureUsbStageForAudit([
+                (u1, "SANDISK_PRO_1", "4A91-E01B · M1/3", 128L * 1024 * 1024 * 1024),
+                (u2, "SANDISK_PRO_2", "7C3D-982F · M2/3", 128L * 1024 * 1024 * 1024),
+                (u3, "SANDISK_PRO_3", "B204-55A7 · M3/3", 128L * 1024 * 1024 * 1024),
+            ], unlockPassphrase: raidPw);
+            Capture(win, "5_qubit_vault_usb_3d_raid0_open.png");
+
+            // 5. Settings Page showing USER vs SYSTEM Installation & Shell Scope
+            win.SelectPageForAudit("Settings");
+            Capture(win, "6_qubit_vault_settings_scope.png");
+            win.Close();
+
+            // 6. Standalone Right-Click PQC Hash Popup Window (--hash-file opens ONLY this popup!)
+            var hashPopup = new QuickShellWindow(QuickShellAction.ComputePqcHash, reportPdf, new FortressUiSettings());
+            hashPopup.Show();
+            Capture(hashPopup, "7_qubit_vault_pqc_hash_popup.png");
+            hashPopup.Close();
+
+            // 7. About Popup & 3D USB Login Gate
+            var aboutWin = new AboutWindow(new FortressUiSettings());
+            aboutWin.Show();
+            Capture(aboutWin, "8_qubit_vault_about_popup.png");
+            aboutWin.Close();
+
+            var gateWin = new VaultLoginWindow(u1, new FortressUiSettings { ThemeId = "qubit_vault_dark" });
             gateWin.Show();
-            Capture(gateWin, "8_qubit_vault_3d_usb_login_gate.png");
+            Capture(gateWin, "9_qubit_vault_3d_usb_login_gate.png");
             gateWin.Close();
         }
         finally
         {
             if (File.Exists(tempSettings)) File.Delete(tempSettings);
             try { Directory.Delete(tdRoot, recursive: true); } catch { }
+            try { Directory.Delete(usbSimRoot, recursive: true); } catch { }
         }
     }
 
@@ -858,6 +888,60 @@ public sealed class Pqc7ZipCrossPlatformTests
             Assert.Equal(2, restored.Count);
             Assert.Equal(secretText1, File.ReadAllText(Path.Combine(restoreDir, "Financials_2026.csv")));
             Assert.Equal(secretText2, File.ReadAllText(Path.Combine(restoreDir, "ClientEvidence", "CaseNotes.txt")));
+        }
+        finally
+        {
+            Directory.Delete(td, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Test12_UsbRaid0_SecurityPosture_SystemLock_And_SelfDestructOnUnauthorizedSystem()
+    {
+        string td = Directory.CreateTempSubdirectory("qv_syslock_sd_").FullName;
+        try
+        {
+            string authStateDir = Path.Combine(td, "authorized_pc_state");
+            string foreignStateDir = Path.Combine(td, "unauthorized_pc_state");
+            Directory.CreateDirectory(authStateDir);
+            Directory.CreateDirectory(foreignStateDir);
+
+            string d1 = Path.Combine(td, "USB_1"), d2 = Path.Combine(td, "USB_2"), d3 = Path.Combine(td, "USB_3");
+            Directory.CreateDirectory(d1); Directory.CreateDirectory(d2); Directory.CreateDirectory(d3);
+
+            const string pw = "SystemLocked-RAID0-2026!";
+            UsbVaultEngine.InitializeUsbPqcVault([d1, d2, d3], new VaultSetupConfig
+            {
+                VaultLabel = "SYS-LOCKED-3USB",
+                Passphrase = pw,
+                LockToThisHardwareId = true,
+                BundlePortableAppOnUsb = false,
+                SelfDestruct = new SelfDestructPolicy
+                {
+                    Enabled = true,
+                    MaxFailedAttempts = 3,
+                    CountdownAfterFirstFailSec = 90,
+                    WipeOnUnauthorizedSystem = true,
+                },
+            }, stateDir: authStateDir);
+
+            var postureAuth = UsbVaultEngine.InspectVaultSecurityPosture(d1, [d1, d2, d3], stateDir: authStateDir);
+            Assert.True(postureAuth.SystemLockEnabled);
+            Assert.True(postureAuth.IsAuthorizedOnThisSystem);
+            Assert.True(postureAuth.SelfDestructEnabled);
+            Assert.Equal(3, postureAuth.MaxFailedAttempts);
+            Assert.True(postureAuth.WipeOnUnauthorizedSystem);
+
+            // Foreign system without enrolled hardware key reports unauthorized and triggers immediate self-destruct on unlock attempt!
+            var postureForeign = UsbVaultEngine.InspectVaultSecurityPosture(d1, [d1, d2, d3], stateDir: foreignStateDir);
+            Assert.False(postureForeign.IsAuthorizedOnThisSystem);
+
+            Assert.Throws<UnauthorizedAccessException>(() =>
+                UsbVaultEngine.AuthenticateUsbVault(d1, pw, stateDir: foreignStateDir, extraSearchRoots: [d1, d2, d3]));
+
+            // Even back on the authorized system with the real password, the RAID-0 keyslots have been 3-pass self-destructed!
+            Assert.Throws<UnauthorizedAccessException>(() =>
+                UsbVaultEngine.AuthenticateUsbVault(d1, pw, stateDir: authStateDir, extraSearchRoots: [d1, d2, d3]));
         }
         finally
         {

@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -15,6 +16,7 @@ public sealed record SelfDestructPolicy
     public int MaxFailedAttempts { get; init; }
     public bool DuressPasswordEnabled { get; init; }
     public int InactivitySelfDestructDays { get; init; }
+    public bool WipeOnUnauthorizedSystem { get; init; }
 }
 
 public sealed record VaultSetupConfig
@@ -51,7 +53,36 @@ public sealed record RemovableUsbDriveInfo(
     bool HasPqcVault,
     string? RaidArrayUuid,
     int RaidMemberIndex,
-    int RaidMemberCount);
+    int RaidMemberCount,
+    string DeviceUniqueId = "");
+
+public sealed record UsbVaultSecurityPosture(
+    string VaultLabel,
+    string ArrayUuid,
+    string RaidMode,
+    int MemberCount,
+    int AttachedCount,
+    bool AllMembersPresent,
+    IReadOnlyList<RaidMemberNode> MemberNodes,
+    bool SystemLockEnabled,
+    string BoundHardwareId,
+    string ThisSystemHardwareId,
+    bool IsAuthorizedOnThisSystem,
+    bool SelfDestructEnabled,
+    int MaxFailedAttempts,
+    int FailedAttemptsRecorded,
+    int CountdownAfterFirstFailSec,
+    int InactivitySelfDestructDays,
+    bool DuressPasswordEnabled,
+    bool WipeOnUnauthorizedSystem,
+    bool Totp2FaRequired,
+    bool SsoOidcRequired,
+    string KemProfile,
+    string SigProfile,
+    string AeadProfile,
+    int Argon2MemoryKiB,
+    long AllocatedVaultBudgetBytes,
+    string CreatedAtUtc);
 
 public sealed record RaidMemberNode(int MemberIndex, bool Attached, string MountPoint);
 
@@ -283,7 +314,8 @@ public static class UsbVaultEngine
                     hasVault,
                     arrId,
                     mIdx,
-                    mCnt));
+                    mCnt,
+                    QueryVolumeUniqueId(rootFull, d.TotalSize, arrId, mIdx)));
             }
             catch { /* drive detached mid-scan */ }
         }
@@ -307,7 +339,8 @@ public static class UsbVaultEngine
                         bool hasVault = File.Exists(hdrPath);
                         results.Add(new RemovableUsbDriveInfo(
                             sub, Path.GetFileName(sub), di.DriveFormat ?? "USB",
-                            di.TotalSize, di.AvailableFreeSpace, hasVault, null, 0, 1));
+                            di.TotalSize, di.AvailableFreeSpace, hasVault, null, 0, 1,
+                            QueryVolumeUniqueId(sub, di.TotalSize, null, 0)));
                     }
                 }
                 catch { /* ignore */ }
@@ -556,6 +589,132 @@ public static class UsbVaultEngine
 
         var missing = Enumerable.Range(0, memberCount).Where(i => !byIdx.ContainsKey(i)).ToList();
         return (arrayUuid, seedHdr, memberCount, byIdx, missing);
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool GetVolumeInformationW(
+        string lpRootPathName,
+        StringBuilder? lpVolumeNameBuffer,
+        int nVolumeNameSize,
+        out uint lpVolumeSerialNumber,
+        out uint lpMaximumComponentLength,
+        out uint lpFileSystemFlags,
+        StringBuilder? lpFileSystemNameBuffer,
+        int nFileSystemNameSize);
+
+    public static string QueryVolumeUniqueId(string rootPath, long totalBytes = 0, string? arrayUuid = null, int memberIndex = 0)
+    {
+        string hwSerial = "";
+        if (OperatingSystem.IsWindows())
+        {
+            try
+            {
+                string norm = rootPath.EndsWith('\\') ? rootPath : rootPath + "\\";
+                if (GetVolumeInformationW(norm, null, 0, out uint serial, out _, out _, null, 0) && serial != 0)
+                    hwSerial = $"{(serial >> 16) & 0xFFFF:X4}-{serial & 0xFFFF:X4}";
+            }
+            catch { /* fallback below */ }
+        }
+        if (string.IsNullOrEmpty(hwSerial))
+        {
+            byte[] h = SHA256.HashData(Encoding.UTF8.GetBytes($"{Path.GetFullPath(rootPath)}|{totalBytes}"));
+            hwSerial = $"{h[0]:X2}{h[1]:X2}-{h[2]:X2}{h[3]:X2}";
+        }
+        if (!string.IsNullOrWhiteSpace(arrayUuid))
+        {
+            string shortArr = arrayUuid.Replace("ARR-", "", StringComparison.OrdinalIgnoreCase);
+            if (shortArr.Length > 6) shortArr = shortArr[..6];
+            return $"{hwSerial} · {shortArr}#M{memberIndex + 1}";
+        }
+        return hwSerial;
+    }
+
+    public static UsbVaultSecurityPosture InspectVaultSecurityPosture(
+        string targetRoot,
+        IReadOnlyList<string>? extraSearchRoots = null,
+        string? stateDir = null)
+    {
+        var (arrayUuid, hdr, memberCount, byIdx, missing) = DiscoverRaidArrayMembers(targetRoot, extraSearchRoots);
+        var nodes = new List<RaidMemberNode>(memberCount);
+        int maxFailsRecorded = 0;
+        long totalBudget = 0;
+
+        for (int i = 0; i < memberCount; i++)
+        {
+            bool att = byIdx.TryGetValue(i, out var info);
+            nodes.Add(new RaidMemberNode(i, att, att ? info.Root : "MISSING"));
+            if (att)
+            {
+                totalBudget += info.Header["partition_sizing"]?["allocated_vault_budget_bytes"]?.GetValue<long>() ?? 0;
+                try
+                {
+                    string gsPath = Path.Combine(info.Root, VaultDirName, "guard_state.json");
+                    if (File.Exists(gsPath))
+                    {
+                        var gs = JsonNode.Parse(File.ReadAllText(gsPath))?.AsObject();
+                        int f = gs?["failed_attempts"]?.GetValue<int>() ?? 0;
+                        if (f > maxFailsRecorded) maxFailsRecorded = f;
+                    }
+                }
+                catch { /* ignore */ }
+            }
+        }
+
+        var reqs = hdr["auth_requirements"]?.AsObject();
+        var sd = hdr["self_destruct_policy"]?.AsObject();
+        bool sysLock = reqs?["hardware_device_lock"]?.GetValue<bool>() ?? false;
+        string boundHw = reqs?["bound_hardware_id_hint"]?.GetValue<string>() ?? "";
+        string boundKeyId = hdr["hardware_kem_public"]?["key_id"]?.GetValue<string>() ?? "";
+        string thisHw = CrossPlatformAuth.ComputeHardwareDeviceId().DisplayHardwareId;
+        bool isAuthSys = !sysLock || string.IsNullOrEmpty(boundHw) || string.Equals(boundHw, thisHw, StringComparison.OrdinalIgnoreCase);
+
+        if (sysLock)
+        {
+            string idFile = Path.Combine(stateDir ?? CrossPlatformAuth.DefaultUserStateDir, "device_hardware_identity_cs.json");
+            if (!File.Exists(idFile))
+            {
+                isAuthSys = false;
+            }
+            else if (!string.IsNullOrEmpty(boundKeyId))
+            {
+                try
+                {
+                    var idDoc = JsonNode.Parse(File.ReadAllText(idFile))?.AsObject();
+                    string localKid = idDoc?["certificate"]?["kem_public"]?["key_id"]?.GetValue<string>() ?? "";
+                    if (!string.Equals(boundKeyId, localKid, StringComparison.Ordinal))
+                        isAuthSys = false;
+                }
+                catch { isAuthSys = false; }
+            }
+        }
+
+        return new UsbVaultSecurityPosture(
+            hdr["vault_label"]?.GetValue<string>() ?? "QUBIT-VAULT-USB",
+            arrayUuid,
+            hdr["raid_mode"]?.GetValue<string>() ?? (memberCount > 1 ? "N_OF_N_QUANTUM_RAID0" : "SINGLE_USB_VAULT"),
+            memberCount,
+            byIdx.Count,
+            missing.Count == 0,
+            nodes,
+            sysLock,
+            boundHw,
+            thisHw,
+            isAuthSys,
+            sd?["enabled"]?.GetValue<bool>() ?? false,
+            sd?["max_failed_attempts"]?.GetValue<int>() ?? 0,
+            maxFailsRecorded,
+            sd?["countdown_after_first_fail_sec"]?.GetValue<int>() ?? 0,
+            sd?["inactivity_self_destruct_days"]?.GetValue<int>() ?? 0,
+            sd?["duress_password_enabled"]?.GetValue<bool>() ?? false,
+            sd?["wipe_on_unauthorized_system"]?.GetValue<bool>() ?? false,
+            reqs?["totp_2fa_required"]?.GetValue<bool>() ?? false,
+            reqs?["sso_oidc_required"]?.GetValue<bool>() ?? false,
+            hdr["pqc_kem_profile"]?.GetValue<string>() ?? "P384-MLKEM1024",
+            hdr["pqc_sig_profile"]?.GetValue<string>() ?? "MLDSA87-ECDSAP384",
+            hdr["aead_profile"]?.GetValue<string>() ?? "CASCADE-AES256GCM-CHACHA20",
+            hdr["argon2id"]?["memory_kib"]?.GetValue<int>() ?? 65536,
+            totalBudget,
+            hdr["created_at_utc"]?.GetValue<string>() ?? "");
     }
 
     public static VaultLoginMetadata InspectVaultLoginMetadata(string targetRoot, IReadOnlyList<string>? extraSearchRoots = null)
@@ -1123,6 +1282,7 @@ public static class UsbVaultEngine
                         ["duress_salt"] = duressSaltB64,
                         ["duress_verifier_sha384"] = duressVerifier,
                         ["inactivity_self_destruct_days"] = sd.InactivitySelfDestructDays,
+                        ["wipe_on_unauthorized_system"] = sd.WipeOnUnauthorizedSystem,
                     },
                 };
                 CodecsAndVolumes.AtomicWrite(
@@ -1303,7 +1463,42 @@ public static class UsbVaultEngine
             var reqs = hdr["auth_requirements"]!.AsObject();
             JsonObject? hwPriv = null;
             if (reqs["hardware_device_lock"]?.GetValue<bool>() == true)
-                (_, hwPriv) = CrossPlatformAuth.LoadThisDeviceUnsealedKemPrivate(stateDir);
+            {
+                string effStateDir = stateDir ?? CrossPlatformAuth.DefaultUserStateDir;
+                string idFile = Path.Combine(effStateDir, "device_hardware_identity_cs.json");
+                string boundHint = reqs["bound_hardware_id_hint"]?.GetValue<string>() ?? "";
+                string boundKeyId = hdr["hardware_kem_public"]?["key_id"]?.GetValue<string>() ?? "";
+                string curSysHw = CrossPlatformAuth.ComputeHardwareDeviceId().DisplayHardwareId;
+                bool wipeOnUnauth = sdEnabled && (sdCfg["wipe_on_unauthorized_system"]?.GetValue<bool>() ?? false);
+
+                bool sysMismatch = !File.Exists(idFile)
+                    || (!string.IsNullOrEmpty(boundHint) && !string.Equals(boundHint, curSysHw, StringComparison.OrdinalIgnoreCase));
+
+                if (!sysMismatch)
+                {
+                    try
+                    {
+                        (_, hwPriv) = CrossPlatformAuth.LoadThisDeviceUnsealedKemPrivate(effStateDir);
+                        string localKid = hwPriv["key_id"]?.GetValue<string>() ?? "";
+                        if (!string.IsNullOrEmpty(boundKeyId) && !string.Equals(boundKeyId, localKid, StringComparison.Ordinal))
+                            sysMismatch = true;
+                    }
+                    catch
+                    {
+                        sysMismatch = true;
+                    }
+                }
+
+                if (sysMismatch)
+                {
+                    if (wipeOnUnauth)
+                    {
+                        ExecuteSilentSelfDestruct(seedRoot, extraSearchRoots);
+                        throw new UnauthorizedAccessException("System-lock violation triggered self-destruct.");
+                    }
+                    throw new UnauthorizedAccessException("Vault is system-locked to another hardware identity.");
+                }
+            }
 
             byte[]? ssoShare = null;
             if (reqs["sso_oidc_required"]?.GetValue<bool>() == true)
