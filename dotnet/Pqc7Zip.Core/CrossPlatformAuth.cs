@@ -163,7 +163,7 @@ public static class CrossPlatformAuth
         if (File.Exists(keyFile))
             return File.ReadAllBytes(keyFile);
 
-        byte[] key = RandomNumberGenerator.GetBytes(32);
+        byte[] key = CryptoEngine.GenerateConditionedSeed(32, "UNIX-KEYSTORE-SEAL-KEY-256B");
         CodecsAndVolumes.AtomicWrite(keyFile, key);
         if (!OperatingSystem.IsWindows())
         {
@@ -296,8 +296,9 @@ public static class CrossPlatformAuth
 
     public static (string SecretBase32, string OtpAuthUri) GenerateTotp2FaSetup(string accountLabel = "USB-Vault", string issuer = "QUBIT-VAULT")
     {
-        byte[] seed = RandomNumberGenerator.GetBytes(32);
+        byte[] seed = CryptoEngine.GenerateConditionedSeed(32, "TOTP-2FA-SECRET-256B");
         string b32 = Base32Encode(seed);
+        CryptoEngine.Zeroize(seed);
         string uri = $"otpauth://totp/{Uri.EscapeDataString(issuer)}:{Uri.EscapeDataString(accountLabel)}?secret={b32}&issuer={Uri.EscapeDataString(issuer)}&digits=6&period=30";
         return (b32, uri);
     }

@@ -105,69 +105,86 @@ public sealed class QuickShellWindow : Window
         {
             if (Directory.Exists(_targetPath))
             {
-                var files = Directory.EnumerateFiles(_targetPath, "*", SearchOption.AllDirectories)
+                var files = Directory.EnumerateFiles(_targetPath, "*", CodecsAndVolumes.SafeRecursiveEnumOpts)
                     .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
                     .ToList();
-                long totalBytes = 0;
-                var manifestSb = new StringBuilder();
-                foreach (string f in files)
+                long quickProbeBytes = 0;
+                foreach (string pf in files.Take(250))
                 {
-                    var rep = CodecsAndVolumes.ComputeFileChecksums(f);
-                    totalBytes += rep.SizeBytes;
-                    string rel = Path.GetRelativePath(_targetPath, f).Replace('\\', '/');
-                    manifestSb.Append(rel).Append('|').Append(rep.SizeBytes).Append('|').Append(rep.Blake3Hex).Append('\n');
+                    try { quickProbeBytes += new FileInfo(pf).Length; } catch { }
+                    if (quickProbeBytes > 64L * 1024 * 1024) break;
                 }
-                byte[] manifestBytes = Encoding.UTF8.GetBytes(manifestSb.ToString());
-                var dual = CryptoEngine.ComputeDualDigest(manifestBytes);
-                string dirBlake3 = dual.Blake3;
-                string dirSha384 = dual.Sha384;
-                string dirSha256 = Convert.ToHexStringLower(SHA256.HashData(manifestBytes));
 
-                panel.Children.Add(Field("Directory", Txt(_targetPath, 12, FontWeight.SemiBold, _preset.TxtPrimary, mono: true, wrap: true)));
-                panel.Children.Add(Txt($"Contents: {files.Count:N0} file(s)  ·  Total Size: {totalBytes:N0} bytes", 12, FontWeight.Normal, _preset.TxtSecondary));
-
-                string reportText =
-                    $"Directory  : {_targetPath}\n" +
-                    $"Files      : {files.Count} ({totalBytes:N0} bytes)\n" +
-                    $"BLAKE3-256 : {dirBlake3}\n" +
-                    $"SHA-384    : {dirSha384}\n" +
-                    $"SHA-256    : {dirSha256}";
-
-                panel.Children.Add(MakeHashRow("BLAKE3-256 (PQC)", dirBlake3));
-                panel.Children.Add(MakeHashRow("SHA-384 (NIST PQC)", dirSha384));
-                panel.Children.Add(MakeHashRow("SHA-256", dirSha256));
-                panel.Children.Add(BuildHashVerifyBox([("BLAKE3-256", dirBlake3), ("SHA-384", dirSha384), ("SHA-256", dirSha256)]));
-                panel.Children.Add(BuildHashPopupButtons(reportText));
+                if (files.Count <= 250 && quickProbeBytes <= 64L * 1024 * 1024)
+                {
+                    PopulateDirectoryHashPanel(panel, files);
+                }
+                else
+                {
+                    panel.Children.Add(Field("Directory", Txt(_targetPath, 12, FontWeight.SemiBold, _preset.TxtPrimary, mono: true, wrap: true)));
+                    var waitTxt = Txt("Streaming BLAKE3-256 & SHA-384 across directory on background thread…", 12, FontWeight.SemiBold, _preset.TxtSecondary);
+                    panel.Children.Add(waitTxt);
+                    _ = Task.Run(() =>
+                    {
+                        long totalBytes = 0;
+                        var manifestSb = new StringBuilder();
+                        foreach (string f in files)
+                        {
+                            var rep = CodecsAndVolumes.ComputeFileChecksums(f);
+                            totalBytes += rep.SizeBytes;
+                            string rel = Path.GetRelativePath(_targetPath, f).Replace('\\', '/');
+                            manifestSb.Append(rel).Append('|').Append(rep.SizeBytes).Append('|').Append(rep.Blake3Hex).Append('\n');
+                        }
+                        byte[] manifestBytes = Encoding.UTF8.GetBytes(manifestSb.ToString());
+                        var dual = CryptoEngine.ComputeDualDigest(manifestBytes);
+                        string dirSha256 = Convert.ToHexStringLower(SHA256.HashData(manifestBytes));
+                        return (totalBytes, dual.Blake3, dual.Sha384, dirSha256);
+                    }).ContinueWith(t =>
+                    {
+                        Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+                        {
+                            panel.Children.Clear();
+                            if (t.IsFaulted)
+                            {
+                                var st = MakeStatus();
+                                SetStatus(st, t.Exception?.GetBaseException().Message ?? "Hash error", true);
+                                panel.Children.Add(st);
+                                return;
+                            }
+                            var (totalBytes, dirBlake3, dirSha384, dirSha256) = t.Result;
+                            AppendDirectoryHashRows(panel, files.Count, totalBytes, dirBlake3, dirSha384, dirSha256);
+                        });
+                    });
+                }
             }
             else if (File.Exists(_targetPath))
             {
-                var rep = CodecsAndVolumes.ComputeFileChecksums(_targetPath);
-                panel.Children.Add(Field("File", Txt(Path.GetFileName(_targetPath), 13, FontWeight.Bold, _preset.TxtPrimary)));
-                panel.Children.Add(Txt($"Location: {Path.GetDirectoryName(_targetPath)}  ·  Size: {rep.SizeBytes:N0} bytes", 11.5, FontWeight.Normal, _preset.TxtSecondary, wrap: true));
-
-                string reportText =
-                    $"File       : {_targetPath}\n" +
-                    $"Size       : {rep.SizeBytes:N0} bytes\n" +
-                    $"BLAKE3-256 : {rep.Blake3Hex}\n" +
-                    $"SHA-384    : {rep.Sha384Hex}\n" +
-                    $"SHA-512    : {rep.Sha512Hex}\n" +
-                    $"SHA-256    : {rep.Sha256Hex}\n" +
-                    $"CRC-32     : {rep.Crc32Hex}";
-
-                panel.Children.Add(MakeHashRow("BLAKE3-256 (PQC)", rep.Blake3Hex));
-                panel.Children.Add(MakeHashRow("SHA-384 (NIST PQC)", rep.Sha384Hex));
-                panel.Children.Add(MakeHashRow("SHA-512", rep.Sha512Hex));
-                panel.Children.Add(MakeHashRow("SHA-256", rep.Sha256Hex));
-                panel.Children.Add(MakeHashRow("CRC-32 (7-Zip)", rep.Crc32Hex));
-
-                panel.Children.Add(BuildHashVerifyBox([
-                    ("BLAKE3-256", rep.Blake3Hex),
-                    ("SHA-384",    rep.Sha384Hex),
-                    ("SHA-512",    rep.Sha512Hex),
-                    ("SHA-256",    rep.Sha256Hex),
-                    ("CRC-32",     rep.Crc32Hex),
-                ]));
-                panel.Children.Add(BuildHashPopupButtons(reportText));
+                long fLen = new FileInfo(_targetPath).Length;
+                if (fLen <= 64L * 1024 * 1024)
+                {
+                    var rep = CodecsAndVolumes.ComputeFileChecksums(_targetPath);
+                    AppendFileHashRows(panel, rep);
+                }
+                else
+                {
+                    panel.Children.Add(Field("File", Txt(Path.GetFileName(_targetPath), 13, FontWeight.Bold, _preset.TxtPrimary)));
+                    panel.Children.Add(Txt($"Streaming 64-bit digests for {fLen:N0} bytes on background thread…", 12, FontWeight.SemiBold, _preset.TxtSecondary));
+                    _ = Task.Run(() => CodecsAndVolumes.ComputeFileChecksums(_targetPath)).ContinueWith(t =>
+                    {
+                        Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+                        {
+                            panel.Children.Clear();
+                            if (t.IsFaulted)
+                            {
+                                var st = MakeStatus();
+                                SetStatus(st, t.Exception?.GetBaseException().Message ?? "Hash error", true);
+                                panel.Children.Add(st);
+                                return;
+                            }
+                            AppendFileHashRows(panel, t.Result);
+                        });
+                    });
+                }
             }
             else
             {
@@ -190,6 +207,67 @@ public sealed class QuickShellWindow : Window
         }
 
         return Card(panel);
+    }
+
+    private void PopulateDirectoryHashPanel(StackPanel panel, List<string> files)
+    {
+        long totalBytes = 0;
+        var manifestSb = new StringBuilder();
+        foreach (string f in files)
+        {
+            var rep = CodecsAndVolumes.ComputeFileChecksums(f);
+            totalBytes += rep.SizeBytes;
+            string rel = Path.GetRelativePath(_targetPath, f).Replace('\\', '/');
+            manifestSb.Append(rel).Append('|').Append(rep.SizeBytes).Append('|').Append(rep.Blake3Hex).Append('\n');
+        }
+        byte[] manifestBytes = Encoding.UTF8.GetBytes(manifestSb.ToString());
+        var dual = CryptoEngine.ComputeDualDigest(manifestBytes);
+        string dirSha256 = Convert.ToHexStringLower(SHA256.HashData(manifestBytes));
+        AppendDirectoryHashRows(panel, files.Count, totalBytes, dual.Blake3, dual.Sha384, dirSha256);
+    }
+
+    private void AppendDirectoryHashRows(StackPanel panel, int count, long totalBytes, string dirBlake3, string dirSha384, string dirSha256)
+    {
+        panel.Children.Add(Field("Directory", Txt(_targetPath, 12, FontWeight.SemiBold, _preset.TxtPrimary, mono: true, wrap: true)));
+        panel.Children.Add(Txt($"Contents: {count:N0} file(s)  ·  Total Size: {totalBytes:N0} bytes", 12, FontWeight.Normal, _preset.TxtSecondary));
+        string reportText =
+            $"Directory  : {_targetPath}\n" +
+            $"Files      : {count} ({totalBytes:N0} bytes)\n" +
+            $"BLAKE3-256 : {dirBlake3}\n" +
+            $"SHA-384    : {dirSha384}\n" +
+            $"SHA-256    : {dirSha256}";
+        panel.Children.Add(MakeHashRow("BLAKE3-256 (PQC)", dirBlake3));
+        panel.Children.Add(MakeHashRow("SHA-384 (NIST PQC)", dirSha384));
+        panel.Children.Add(MakeHashRow("SHA-256", dirSha256));
+        panel.Children.Add(BuildHashVerifyBox([("BLAKE3-256", dirBlake3), ("SHA-384", dirSha384), ("SHA-256", dirSha256)]));
+        panel.Children.Add(BuildHashPopupButtons(reportText));
+    }
+
+    private void AppendFileHashRows(StackPanel panel, FileChecksumReport rep)
+    {
+        panel.Children.Add(Field("File", Txt(Path.GetFileName(_targetPath), 13, FontWeight.Bold, _preset.TxtPrimary)));
+        panel.Children.Add(Txt($"Location: {Path.GetDirectoryName(_targetPath)}  ·  Size: {rep.SizeBytes:N0} bytes", 11.5, FontWeight.Normal, _preset.TxtSecondary, wrap: true));
+        string reportText =
+            $"File       : {_targetPath}\n" +
+            $"Size       : {rep.SizeBytes:N0} bytes\n" +
+            $"BLAKE3-256 : {rep.Blake3Hex}\n" +
+            $"SHA-384    : {rep.Sha384Hex}\n" +
+            $"SHA-512    : {rep.Sha512Hex}\n" +
+            $"SHA-256    : {rep.Sha256Hex}\n" +
+            $"CRC-32     : {rep.Crc32Hex}";
+        panel.Children.Add(MakeHashRow("BLAKE3-256 (PQC)", rep.Blake3Hex));
+        panel.Children.Add(MakeHashRow("SHA-384 (NIST PQC)", rep.Sha384Hex));
+        panel.Children.Add(MakeHashRow("SHA-512", rep.Sha512Hex));
+        panel.Children.Add(MakeHashRow("SHA-256", rep.Sha256Hex));
+        panel.Children.Add(MakeHashRow("CRC-32 (7-Zip)", rep.Crc32Hex));
+        panel.Children.Add(BuildHashVerifyBox([
+            ("BLAKE3-256", rep.Blake3Hex),
+            ("SHA-384",    rep.Sha384Hex),
+            ("SHA-512",    rep.Sha512Hex),
+            ("SHA-256",    rep.Sha256Hex),
+            ("CRC-32",     rep.Crc32Hex),
+        ]));
+        panel.Children.Add(BuildHashPopupButtons(reportText));
     }
 
     private Control MakeHashRow(string algoLabel, string hexValue)
@@ -316,7 +394,7 @@ public sealed class QuickShellWindow : Window
         };
         var parChk = new CheckBox
         {
-            IsChecked = true,
+            IsChecked = false,
             Content = Txt("Create Reed-Solomon Recovery Parity (.qz.par)", 12, FontWeight.Normal, _preset.TxtPrimary),
         };
         var status = MakeStatus();
@@ -324,7 +402,7 @@ public sealed class QuickShellWindow : Window
         var cancelBtn = MakeBtn("Cancel", primary: false);
         cancelBtn.Click += (_, _) => Close();
         var sealBtn = MakeBtn("Seal .qz Archive", primary: true);
-        sealBtn.Click += (_, _) =>
+        sealBtn.Click += async (_, _) =>
         {
             try
             {
@@ -334,30 +412,38 @@ public sealed class QuickShellWindow : Window
                 if (string.IsNullOrEmpty(pw) && hwChk.IsChecked != true)
                     throw new ArgumentException("Enter a passphrase or check Hardware-ID System Lock.");
 
-                JsonObject? hwPub = hwChk.IsChecked == true
-                    ? CrossPlatformAuth.GetOrEnrollThisDevicePqcIdentity()["certificate"]!["kem_public"]!.AsObject()
-                    : null;
+                bool useHw = hwChk.IsChecked == true;
+                bool usePar = parChk.IsChecked == true;
+                string outTarget = (outBox.Text ?? defaultOut).Trim();
+                sealBtn.IsEnabled = false;
+                SetStatus(status, "Streaming & encrypting .qz archive on background thread…", false);
 
-                var res = CodecsAndVolumes.CreateArchiveWith7ZipOptions(
-                    [_targetPath],
-                    (outBox.Text ?? defaultOut).Trim(),
-                    "ZSTD",
-                    5,
-                    new ArchiveSecurityOptions
-                    {
-                        AeadProfile = "CASCADE-AES256GCM-CHACHA20",
-                        Passphrase = string.IsNullOrEmpty(pw) ? null : pw,
-                        HardwareKemPub = hwPub,
-                    },
-                    new Classic7ZipOptions { ArchiveFormat = "qz", VerifyAfterCreation = true },
-                    createParity: parChk.IsChecked == true);
+                var res = await Task.Run(() =>
+                {
+                    JsonObject? hwPub = useHw
+                        ? CrossPlatformAuth.GetOrEnrollThisDevicePqcIdentity()["certificate"]!["kem_public"]!.AsObject()
+                        : null;
+                    return CodecsAndVolumes.CreateArchiveWith7ZipOptions(
+                        [_targetPath],
+                        outTarget,
+                        "ZSTD",
+                        5,
+                        new ArchiveSecurityOptions
+                        {
+                            AeadProfile = "CASCADE-AES256GCM-CHACHA20",
+                            Passphrase = string.IsNullOrEmpty(pw) ? null : pw,
+                            HardwareKemPub = hwPub,
+                        },
+                        new Classic7ZipOptions { ArchiveFormat = "qz", VerifyAfterCreation = true },
+                        createParity: usePar);
+                });
 
                 SetStatus(status, $"Sealed {res.FileCount} file(s) -> {Path.GetFileName(res.Parts[0])} ({res.TotalEncryptedBytes:N0} B · BLAKE3 {res.ContainerDigests.Blake3[..12]}..)", false);
-                sealBtn.IsEnabled = false;
                 cancelBtn.Content = "Done";
             }
             catch (Exception ex)
             {
+                sealBtn.IsEnabled = true;
                 SetStatus(status, ex.Message, true);
             }
         };
@@ -383,21 +469,25 @@ public sealed class QuickShellWindow : Window
     {
         string outZip = DefaultOutputArchiveForTarget(_targetPath, ".zip");
         var status = MakeStatus();
+        SetStatus(status, $"Streaming {_targetPath} -> {Path.GetFileName(outZip)}…", false);
         var closeBtn = MakeBtn("Close", primary: true);
         closeBtn.Click += (_, _) => Close();
 
-        try
+        Opened += async (_, _) =>
         {
-            var res = CodecsAndVolumes.CreateArchiveWith7ZipOptions(
-                [_targetPath], outZip, "DEFLATE", 5,
-                new ArchiveSecurityOptions(),
-                new Classic7ZipOptions { ArchiveFormat = "zip" });
-            SetStatus(status, $"Created {outZip} ({res.FileCount} item(s) · {res.TotalEncryptedBytes:N0} B).", false);
-        }
-        catch (Exception ex)
-        {
-            SetStatus(status, ex.Message, true);
-        }
+            try
+            {
+                var res = await Task.Run(() => CodecsAndVolumes.CreateArchiveWith7ZipOptions(
+                    [_targetPath], outZip, "DEFLATE", 5,
+                    new ArchiveSecurityOptions(),
+                    new Classic7ZipOptions { ArchiveFormat = "zip" }));
+                SetStatus(status, $"Created {outZip} ({res.FileCount} item(s) · {res.TotalEncryptedBytes:N0} B).", false);
+            }
+            catch (Exception ex)
+            {
+                SetStatus(status, ex.Message, true);
+            }
+        };
 
         return Card(new StackPanel { Spacing = 8, Children = { status, BtnRow(closeBtn) } });
     }
@@ -439,41 +529,46 @@ public sealed class QuickShellWindow : Window
         string primaryLabel = _action == QuickShellAction.TestArchive ? "Test Archive" : "Extract Now";
         var goBtn = MakeBtn(primaryLabel, primary: true);
 
-        void RunOperation()
+        async Task RunOperationAsync()
         {
             try
             {
+                goBtn.IsEnabled = false;
                 string? pw = string.IsNullOrEmpty(passBox.Text) ? null : passBox.Text;
-                if (_action == QuickShellAction.TestArchive)
+                var oMode = Enum.Parse<ExtractOverwriteMode>(((ComboOption?)overwriteCombo.SelectedItem)?.Value ?? "OverwriteExisting");
+                SetStatus(status, "Streaming & verifying archive on background thread…", false);
+
+                string msg = await Task.Run(() =>
                 {
-                    var (_, _, summary) = CodecsAndVolumes.TestArchiveIntegrity(_targetPath, pw);
-                    SetStatus(status, summary, false);
-                }
-                else if (!isQzip)
-                {
-                    var files = CodecsAndVolumes.ExtractLegacyArchiveCrossPlatform(_targetPath, destDir);
-                    SetStatus(status, $"Extracted {files.Count} file(s) -> {destDir}", false);
-                }
-                else
-                {
+                    if (_action == QuickShellAction.TestArchive)
+                    {
+                        var (_, _, summary) = CodecsAndVolumes.TestArchiveIntegrity(_targetPath, pw);
+                        return summary;
+                    }
+                    if (!isQzip)
+                    {
+                        var files = CodecsAndVolumes.ExtractLegacyArchiveCrossPlatform(_targetPath, destDir);
+                        return $"Extracted {files.Count} file(s) -> {destDir}";
+                    }
                     JsonObject? hwPriv = null;
                     try { (_, hwPriv) = CrossPlatformAuth.LoadThisDeviceUnsealedKemPrivate(); } catch { /* optional */ }
-                    var oMode = Enum.Parse<ExtractOverwriteMode>(((ComboOption?)overwriteCombo.SelectedItem)?.Value ?? "OverwriteExisting");
                     var res = CodecsAndVolumes.ExtractArchiveWith7ZipOptions(
                         _targetPath, destDir, pw, hardwareKemPriv: hwPriv, overwriteMode: oMode);
-                    SetStatus(status, $"Verified & extracted {res.ExtractedFiles.Count} file(s) -> {destDir}", false);
-                }
-                goBtn.IsEnabled = false;
+                    return $"Verified & extracted {res.ExtractedFiles.Count} file(s) -> {destDir}";
+                });
+
+                SetStatus(status, msg, false);
                 closeBtn.Content = "Done";
             }
             catch (Exception ex)
             {
+                goBtn.IsEnabled = true;
                 SetStatus(status, ex.Message, true);
             }
         }
 
-        goBtn.Click += (_, _) => RunOperation();
-        if (!isQzip) Opened += (_, _) => RunOperation();
+        goBtn.Click += async (_, _) => await RunOperationAsync();
+        if (!isQzip) Opened += async (_, _) => await RunOperationAsync();
 
         var stack = new StackPanel
         {

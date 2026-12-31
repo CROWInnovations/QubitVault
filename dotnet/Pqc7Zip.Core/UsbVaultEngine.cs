@@ -465,16 +465,32 @@ public static class UsbVaultEngine
     private static void CryptographicErase3Pass(string filePath)
     {
         if (!File.Exists(filePath)) return;
-        int sz = (int)Math.Max(4096L, new FileInfo(filePath).Length);
-        using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+        long totalLen = Math.Max(4096L, new FileInfo(filePath).Length);
+        const int shredChunk = 1024 * 1024;
+        byte[] buf = new byte[ (int)Math.Min(shredChunk, totalLen) ];
+        try
         {
-            byte[][] passes = [RandomNumberGenerator.GetBytes(sz), new byte[sz], RandomNumberGenerator.GetBytes(sz)];
-            foreach (byte[] p in passes)
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Write, FileShare.None, 65536, FileOptions.WriteThrough);
+            for (int pass = 0; pass < 3; pass++)
             {
                 fs.Seek(0, SeekOrigin.Begin);
-                fs.Write(p, 0, p.Length);
+                long rem = totalLen;
+                if (pass == 1)
+                    Array.Clear(buf, 0, buf.Length);
+                while (rem > 0)
+                {
+                    int take = (int)Math.Min(buf.Length, rem);
+                    if (pass != 1)
+                        RandomNumberGenerator.Fill(buf.AsSpan(0, take));
+                    fs.Write(buf, 0, take);
+                    rem -= take;
+                }
                 fs.Flush(flushToDisk: true);
             }
+        }
+        finally
+        {
+            CryptoEngine.Zeroize(buf);
         }
         File.Delete(filePath);
     }
@@ -855,13 +871,13 @@ public static class UsbVaultEngine
         if (ssoShare is not null)
             factors.Add(("sso_oidc_share", ssoShare.ToArray()));
 
-        byte[] combSalt = RandomNumberGenerator.GetBytes(32);
+        byte[] combSalt = CryptoEngine.GenerateConditionedSeed(32, $"USB-KEYSLOT-SALT-M{memberIndex}-E{ratchetEpoch}");
         byte[] packed = CryptoEngine.PackLengthPrefixedFactors(factors);
         byte[] kek = CryptoEngine.HkdfDerive(packed, combSalt, "pqc7z-usb-raid0-member-kek-v2"u8.ToArray(), 32, useSha512: true);
         CryptoEngine.Zeroize(packed);
         foreach (var (_, sec) in factors) CryptoEngine.Zeroize(sec);
 
-        byte[] nonce = RandomNumberGenerator.GetBytes(12);
+        byte[] nonce = CryptoEngine.GenerateConditionedSeed(12, $"USB-KEYSLOT-NONCE-M{memberIndex}-E{ratchetEpoch}");
         var innerDoc = new JsonObject
         {
             ["member_index"] = memberIndex,
@@ -1084,7 +1100,8 @@ public static class UsbVaultEngine
         }
         else if (Directory.Exists(entryPath))
         {
-            foreach (string subFile in Directory.EnumerateFiles(entryPath, "*", SearchOption.AllDirectories).ToList())
+            var safeEnum = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint };
+            foreach (string subFile in Directory.EnumerateFiles(entryPath, "*", safeEnum).ToList())
             {
                 try { File.SetAttributes(subFile, FileAttributes.Normal); } catch { }
                 CryptographicErase3Pass(subFile);
@@ -1142,15 +1159,15 @@ public static class UsbVaultEngine
         }
 
         int memberCount = memberRoots.Count;
-        string arrayUuid = "ARR-" + Convert.ToHexString(RandomNumberGenerator.GetBytes(12));
-        byte[] arraySalt = RandomNumberGenerator.GetBytes(32);
-        byte[] pwSalt = RandomNumberGenerator.GetBytes(32);
+        string arrayUuid = "ARR-" + Convert.ToHexString(CryptoEngine.GenerateConditionedSeed(12, "USB-RAID0-ARRAY-UUID-96B"));
+        byte[] arraySalt = CryptoEngine.GenerateConditionedSeed(32, "USB-RAID0-ARRAY-SALT-256B");
+        byte[] pwSalt = CryptoEngine.GenerateConditionedSeed(32, "USB-RAID0-ARGON2ID-SALT-256B");
         byte[] kPw = CryptoEngine.DeriveArgon2idKey(cfg.Passphrase, pwSalt, cfg.Argon2MemoryKiB, cfg.Argon2TimeCost);
 
         string duressVerifier = "", duressSaltB64 = "";
         if (sd.Enabled && sd.DuressPasswordEnabled && !string.IsNullOrEmpty(cfg.DuressPassphrase))
         {
-            byte[] dSalt = RandomNumberGenerator.GetBytes(32);
+            byte[] dSalt = CryptoEngine.GenerateConditionedSeed(32, "USB-RAID0-DURESS-SALT-256B");
             byte[] dKey = CryptoEngine.DeriveArgon2idKey(cfg.DuressPassphrase, dSalt, cfg.Argon2MemoryKiB, cfg.Argon2TimeCost);
             duressVerifier = Convert.ToHexStringLower(SHA384.HashData(CryptoEngine.CombineBytes("DURESS|"u8.ToArray(), dKey)));
             duressSaltB64 = CryptoEngine.B64E(dSalt);
@@ -1173,8 +1190,8 @@ public static class UsbVaultEngine
             (totpSecretB32, totpUri) = CrossPlatformAuth.GenerateTotp2FaSetup(cleanLabel, "QUBIT-VAULT-RAID0");
         }
 
-        byte[] ssoSalt = RandomNumberGenerator.GetBytes(32);
-        byte[] idpBindingSecret = RandomNumberGenerator.GetBytes(32);
+        byte[] ssoSalt = CryptoEngine.GenerateConditionedSeed(32, "USB-RAID0-SSO-SALT-256B");
+        byte[] idpBindingSecret = CryptoEngine.GenerateConditionedSeed(32, "USB-RAID0-SSO-IDP-SECRET-256B");
         byte[]? ssoShare = null;
         if (cfg.EnableSsoOidc)
         {
@@ -1184,8 +1201,10 @@ public static class UsbVaultEngine
         }
 
         var (vaultSigPub, vaultSigPriv) = CryptoEngine.GenerateSignatureKeypair("MLDSA87-ECDSAP384", arrayUuid);
-        byte[] coreSecret = RandomNumberGenerator.GetBytes(32);
-        var memberShares = Enumerable.Range(0, memberCount).Select(_ => RandomNumberGenerator.GetBytes(32)).ToList();
+        byte[] coreSecret = CryptoEngine.GenerateConditionedSeed(32, "USB-RAID0-CORE-SECRET-256B");
+        var memberShares = Enumerable.Range(0, memberCount)
+            .Select(m => CryptoEngine.GenerateConditionedSeed(32, $"USB-RAID0-MEMBER-SHARE-{m}-256B"))
+            .ToList();
         byte[] maskedCore = coreSecret.ToArray();
         foreach (byte[] s in memberShares)
             for (int i = 0; i < 32; i++) maskedCore[i] ^= s[i];
@@ -1193,7 +1212,7 @@ public static class UsbVaultEngine
         byte[] vaultDek = DeriveFinalRaidDek(arrayUuid, arraySalt, maskedCore, memberShares);
         CryptoEngine.Zeroize(coreSecret);
 
-        byte[] sharedGuardKey = RandomNumberGenerator.GetBytes(32);
+        byte[] sharedGuardKey = CryptoEngine.GenerateConditionedSeed(32, "USB-RAID0-GUARD-HMAC-KEY-256B");
         var memberBudgets = new JsonObject();
         long totalPooledBudget = 0;
 
@@ -1329,10 +1348,11 @@ public static class UsbVaultEngine
             {
                 for (int m = 0; m < memberCount; m++)
                 {
+                    var safeEnum = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint };
                     foreach (string loose in preExistingByMember[m])
                     {
                         bool hasFiles = File.Exists(loose) ||
-                            (Directory.Exists(loose) && Directory.EnumerateFiles(loose, "*", SearchOption.AllDirectories).Any());
+                            (Directory.Exists(loose) && Directory.EnumerateFiles(loose, "*", safeEnum).Any());
                         if (hasFiles)
                             migratedFilesCount = VaultStoreFiles(memberRoots[0], vaultDek, [loose], extraSearchRoots: memberRoots);
                         ShredLooseEntryTree3Pass(loose);
@@ -1841,7 +1861,8 @@ public static class UsbVaultEngine
                 var di = new DirectoryInfo(full);
                 if (di.LinkTarget is not null) throw new ArgumentException($"Refusing symlink directory: {full}");
                 string baseParent = di.Parent?.FullName ?? di.FullName;
-                foreach (string cp in Directory.EnumerateFiles(full, "*", SearchOption.AllDirectories).OrderBy(x => x, StringComparer.Ordinal))
+                var safeEnum = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint };
+                foreach (string cp in Directory.EnumerateFiles(full, "*", safeEnum).OrderBy(x => x, StringComparer.Ordinal))
                 {
                     var cfi = new FileInfo(cp);
                     if (cfi.LinkTarget is not null) continue;

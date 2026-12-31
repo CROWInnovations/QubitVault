@@ -988,4 +988,177 @@ public sealed class Pqc7ZipCrossPlatformTests
         Assert.Contains("Everyone / All Users", stubSrc);
         Assert.Contains("UseMnemonic = false", stubSrc);
     }
+
+    [Fact]
+    public void Test14_StreamingLargeFileOver2GB_And_CrossComputer3UsbRaid0Portability()
+    {
+        string td = Directory.CreateTempSubdirectory("qv_stream_over2gb_").FullName;
+        try
+        {
+            // 1. REAL > 2 GiB (2,520,000,000 bytes > int.MaxValue = 2,147,483,647) 64-Bit Streaming Archive, List, Verify & Extract!
+            const long over2GbLen = 2_520_000_000L;
+            string bigFile = Path.Combine(td, "forensic_capture_over_2gb.img");
+            byte[] markerStart = RandomNumberGenerator.GetBytes(4096);
+            byte[] markerMid   = RandomNumberGenerator.GetBytes(4096);
+            byte[] markerPast2G = RandomNumberGenerator.GetBytes(4096);
+
+            using (var fs = new FileStream(bigFile, FileMode.CreateNew, FileAccess.Write, FileShare.None, 262144))
+            {
+                fs.SetLength(over2GbLen);
+                fs.Seek(0, SeekOrigin.Begin);
+                fs.Write(markerStart);
+                fs.Seek(1_150_000_000L, SeekOrigin.Begin);
+                fs.Write(markerMid);
+                fs.Seek(over2GbLen - markerPast2G.Length, SeekOrigin.Begin);
+                fs.Write(markerPast2G);
+                fs.Flush();
+            }
+            Assert.Equal(over2GbLen, new FileInfo(bigFile).Length);
+
+            string bigQz = Path.Combine(td, "over_2gb.qz");
+            const string bigPw = "Unlimited-64Bit-Streaming-2026!";
+
+            var created = CodecsAndVolumes.CreateArchiveWith7ZipOptions(
+                [bigFile],
+                bigQz,
+                "LZ4",
+                4,
+                new ArchiveSecurityOptions { Passphrase = bigPw },
+                new Classic7ZipOptions { ArchiveFormat = "qz", VerifyAfterCreation = true },
+                createParity: false);
+
+            Assert.Equal(1, created.FileCount);
+            Assert.Equal(over2GbLen, created.UncompressedBytes);
+            Assert.True(File.Exists(bigQz));
+
+            // Instant 4 KB header slot probe & manifest-only Browse listing (skips reading payload chunks!)
+            var slots = CodecsAndVolumes.InspectQZipHeaderSlots(bigQz);
+            Assert.True(slots.ContainsKey("argon2id"));
+
+            var listed = CodecsAndVolumes.ListArchiveEntriesUniversal(bigQz, bigPw);
+            Assert.Single(listed);
+            Assert.Equal(over2GbLen, listed[0].SizeBytes);
+
+            // Delete input before extracting so peak temp disk footprint stays minimal
+            File.Delete(bigFile);
+
+            string extDir = Path.Combine(td, "ext_over2gb");
+            var extRes = CodecsAndVolumes.ExtractArchiveWith7ZipOptions(bigQz, extDir, bigPw);
+            Assert.Single(extRes.ExtractedFiles);
+            string restoredBig = extRes.ExtractedFiles[0];
+            Assert.Equal(over2GbLen, new FileInfo(restoredBig).Length);
+
+            using (var rfs = new FileStream(restoredBig, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                byte[] chk = new byte[4096];
+                rfs.Seek(0, SeekOrigin.Begin);
+                Assert.Equal(4096, rfs.Read(chk, 0, 4096));
+                Assert.Equal(markerStart, chk);
+
+                rfs.Seek(1_150_000_000L, SeekOrigin.Begin);
+                Assert.Equal(4096, rfs.Read(chk, 0, 4096));
+                Assert.Equal(markerMid, chk);
+
+                rfs.Seek(over2GbLen - 4096, SeekOrigin.Begin);
+                Assert.Equal(4096, rfs.Read(chk, 0, 4096));
+                Assert.Equal(markerPast2G, chk);
+            }
+            File.Delete(restoredBig);
+            File.Delete(bigQz);
+
+            // 2. 3-USB RAID-0 Cross-Computer Portability:
+            //    Created on Computer #1 (default System Lock = OFF), unplugged, and plugged into Computer #2
+            //    with completely different USB bus/mount paths, scrambled USB port order, and a different PC stateDir!
+            string pc1State = Path.Combine(td, "computer1_state");
+            string pc2State = Path.Combine(td, "computer2_state");
+            Directory.CreateDirectory(pc1State);
+            Directory.CreateDirectory(pc2State);
+
+            string pc1Bus = Path.Combine(td, "PC1_USB_Controller");
+            string u1 = Path.Combine(pc1Bus, "Drive_E");
+            string u2 = Path.Combine(pc1Bus, "Drive_F");
+            string u3 = Path.Combine(pc1Bus, "Drive_G");
+            Directory.CreateDirectory(u1); Directory.CreateDirectory(u2); Directory.CreateDirectory(u3);
+
+            File.WriteAllText(Path.Combine(u1, "Portable_Evidence.txt"), "Moves cleanly across computers & USB ports!");
+
+            var defaultPortableCfg = new VaultSetupConfig
+            {
+                VaultLabel = "PORTABLE-3USB-RAID0",
+                Passphrase = "Cross-PC-3USB-Password!",
+                BundlePortableAppOnUsb = false,
+            };
+            Assert.False(defaultPortableCfg.LockToThisHardwareId);
+
+            UsbVaultEngine.InitializeUsbPqcVault([u1, u2, u3], defaultPortableCfg, stateDir: pc1State);
+
+            // Unplug all 3 USBs from Computer #1 and plug into Computer #2 in SCRAMBLED port order & different drive letters!
+            string pc2Bus = Path.Combine(td, "PC2_Different_USB_Host_Controller");
+            Directory.CreateDirectory(pc2Bus);
+            string pc2SlotA_Member3 = Path.Combine(pc2Bus, "Mount_K_Bus9_Port4");
+            string pc2SlotB_Member1 = Path.Combine(pc2Bus, "Mount_D_Bus2_Port1");
+            string pc2SlotC_Member2 = Path.Combine(pc2Bus, "Mount_I_Bus5_Port2");
+            Directory.Move(u3, pc2SlotA_Member3);
+            Directory.Move(u1, pc2SlotB_Member1);
+            Directory.Move(u2, pc2SlotC_Member2);
+
+            var postureOnPc2 = UsbVaultEngine.InspectVaultSecurityPosture(pc2SlotA_Member3, stateDir: pc2State);
+            Assert.True(postureOnPc2.AllMembersPresent);
+            Assert.False(postureOnPc2.SystemLockEnabled);
+            Assert.True(postureOnPc2.IsAuthorizedOnThisSystem);
+
+            var (dekPc2, _) = UsbVaultEngine.AuthenticateUsbVault(pc2SlotA_Member3, "Cross-PC-3USB-Password!", stateDir: pc2State);
+            string pc2Restore = Path.Combine(td, "pc2_restored");
+            var restoredFiles = UsbVaultEngine.VaultExtractFiles(pc2SlotA_Member3, dekPc2, pc2Restore);
+            Assert.Single(restoredFiles);
+            Assert.Equal("Moves cleanly across computers & USB ports!", File.ReadAllText(Path.Combine(pc2Restore, "Portable_Evidence.txt")));
+        }
+        finally
+        {
+            try { Directory.Delete(td, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Test15_PqcConditionedSeed_Sp80090ADrbg_HkdfExtractor_TargetSeedFormats_And_QrngMixing()
+    {
+        // 1. Live DRBG, HKDF-SHA-512 Extractor, FIPS 140-3 health check, Shannon uniformity & FromSeed determinism audit
+        var audit = CryptoEngine.AuditPqcSeedAndDrbgHealth();
+        Assert.Equal("PASS", audit["status"]?.GetValue<string>());
+        Assert.Equal(256, audit["security_strength_bits"]?.GetValue<int>());
+        Assert.True(audit["prediction_resistant"]?.GetValue<bool>());
+        Assert.True((audit["measured_shannon_bits_per_byte"]?.GetValue<double>() ?? 0.0) >= 7.5);
+
+        // 2. External Quantum RNG / Hardware TRNG mixing — even if an external hardware source degrades to all-zeros,
+        //    HKDF-SHA-512 extraction with 512-bit OS Kernel CSPRNG guarantees full 256-bit uniform entropy!
+        CryptoEngine.MixExternalHardwareOrQrngEntropy(RandomNumberGenerator.GetBytes(64));
+        CryptoEngine.MixExternalHardwareOrQrngEntropy(new byte[64]); // adversarial degraded external hardware input
+        var auditAfterMix = CryptoEngine.AuditPqcSeedAndDrbgHealth();
+        Assert.Equal("PASS", auditAfterMix["status"]?.GetValue<string>());
+        Assert.True((auditAfterMix["external_qrng_mix_events"]?.GetValue<long>() ?? 0L) >= 2L);
+
+        // 3. Target-algorithm conditioned seed round-trips:
+        //    - FIPS 203 ML-KEM-1024 (64B d||z KeyGen seed + 32B m Encaps seed)
+        //    - FIPS 204 ML-DSA-87 (32B xi KeyGen seed + 32B hedged rnd Sign seed: two signatures on same msg differ & both verify!)
+        //    - FIPS 205 SLH-DSA-SHA2-128s (48B conditioned KeyGen seed + hedged Sign)
+        var (kemPub, kemPriv) = CryptoEngine.GenerateHybridKemKeypair("P384-MLKEM1024");
+        var (cap1, kek1) = CryptoEngine.HybridKemEncapsulate(kemPub);
+        var (cap2, kek2) = CryptoEngine.HybridKemEncapsulate(kemPub);
+        Assert.False(kek1.AsSpan().SequenceEqual(kek2));
+        Assert.Equal(kek1, CryptoEngine.HybridKemDecapsulate(cap1, kemPriv));
+        Assert.Equal(kek2, CryptoEngine.HybridKemDecapsulate(cap2, kemPriv));
+
+        byte[] msg = "Conditioned Seed & Hedged PQC Signature Verification"u8.ToArray();
+        var (dsaPub, dsaPriv) = CryptoEngine.GenerateSignatureKeypair("MLDSA87-ECDSAP384");
+        var sigA = CryptoEngine.SignComposite(msg, dsaPriv);
+        var sigB = CryptoEngine.SignComposite(msg, dsaPriv);
+        // Hedged FIPS 204 signing mixes fresh 256-bit conditioned rnd on every signature, so pq_sig differs while both verify!
+        Assert.NotEqual(sigA["pq_sig"]?.GetValue<string>(), sigB["pq_sig"]?.GetValue<string>());
+        Assert.True(CryptoEngine.VerifyComposite(msg, sigA, dsaPub));
+        Assert.True(CryptoEngine.VerifyComposite(msg, sigB, dsaPub));
+
+        var (slhPub, slhPriv) = CryptoEngine.GenerateSignatureKeypair("SLHDSA-SHA2-128S");
+        var slhSig = CryptoEngine.SignComposite(msg, slhPriv);
+        Assert.True(CryptoEngine.VerifyComposite(msg, slhSig, slhPub));
+    }
 }

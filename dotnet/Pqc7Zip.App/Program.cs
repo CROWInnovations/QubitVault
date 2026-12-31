@@ -65,8 +65,8 @@ public sealed class FortressAvaloniaApp : Application
 
 public static class Program
 {
-    public const string VersionString = "2.2.2";
-    public const string BannerLine = "QUBIT VAULT v2.2.2 · QZip (qz) Post-Quantum 7-Zip & Multi-USB Vault (CROW Innovations · https://crowinnovations.com)";
+    public const string VersionString = "2.3.0";
+    public const string BannerLine = "QUBIT VAULT v2.3.0 · QZip (qz) Post-Quantum 7-Zip & Multi-USB Vault (CROW Innovations · https://crowinnovations.com)";
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool AttachConsole(int dwProcessId);
@@ -446,9 +446,8 @@ public static class Program
             string input = ValidateCliPath(GetRequiredOpt(args, "-i", "--input"), "--input");
             string par = GetOpt(args, "-p", "");
             string parPath = string.IsNullOrEmpty(par) ? input + ".par" : ValidateCliPath(par, "--parity");
-            byte[] fixedBytes = CodecsAndVolumes.RepairWithParityFile(File.ReadAllBytes(input), parPath);
-            CodecsAndVolumes.AtomicWrite(input, fixedBytes);
-            Console.WriteLine(new JsonObject { ["repaired_archive"] = input, ["bytes"] = fixedBytes.Length }.ToJsonString());
+            long fixedLen = CodecsAndVolumes.RepairFileWithParityOnDisk(input, parPath);
+            Console.WriteLine(new JsonObject { ["repaired_archive"] = input, ["bytes"] = fixedLen }.ToJsonString());
             return 0;
         }
 
@@ -504,12 +503,14 @@ public static class Program
 
         if (verb == "i")
         {
+            var seedAudit = CryptoEngine.AuditPqcSeedAndDrbgHealth();
             Console.WriteLine(BannerLine);
-            Console.WriteLine("Formats : qz (QZip PQC Default), pqc7z (PQC), 7z, zip, tar.zst, tar, rar (extract/list/test)");
+            Console.WriteLine("Formats : qz (QZip PQC Default · Unlimited 64-Bit Streaming), pqc7z (PQC), 7z, zip, tar.zst, tar, rar");
             Console.WriteLine("Codecs  : ZSTD, LZMA2, LZMA, PPMd, BZip2, Deflate, Brotli, LZ4, Store");
-            Console.WriteLine("PQC KEM : P384-MLKEM1024 (FIPS 203), X25519-MLKEM768 (FIPS 203)");
-            Console.WriteLine("PQC SIG : MLDSA87-ECDSAP384 (FIPS 204), MLDSA65-ED25519 (FIPS 204), SLHDSA-SHA2-128S (FIPS 205)");
+            Console.WriteLine("PQC KEM : P384-MLKEM1024 (FIPS 203 · 512-bit d||z seed), X25519-MLKEM768 (FIPS 203 · 512-bit d||z seed)");
+            Console.WriteLine("PQC SIG : MLDSA87-ECDSAP384 (FIPS 204 · 256-bit xi + hedged rnd), MLDSA65-ED25519, SLHDSA-SHA2-128S (FIPS 205)");
             Console.WriteLine("AEAD/KDF: CASCADE-AES256GCM-CHACHA20, AES-256-GCM, CHACHA20-POLY1305 | Argon2id (64..1024 MiB)");
+            Console.WriteLine($"RNG/Seed: {seedAudit["cryptographic_extractor"]} -> {seedAudit["drbg"]} (Strength: {seedAudit["security_strength_bits"]}-bit · Health: {seedAudit["status"]})");
             Console.WriteLine("Hashes  : BLAKE3-256, SHA-384, SHA-512, SHA-256, CRC-32");
             return 0;
         }
@@ -639,6 +640,16 @@ public static class Program
             else if (a == "--recipient-priv" && i + 1 < rest.Length) recPrivPath = ValidateCliPath(rest[++i], "--recipient-priv");
             else if (a == "--signer-priv" && i + 1 < rest.Length) sigPrivPath = ValidateCliPath(rest[++i], "--signer-priv");
             else if (a == "--trusted-signer-pub" && i + 1 < rest.Length) sigPubPath = ValidateCliPath(rest[++i], "--trusted-signer-pub");
+            else if (a == "--qrng-seed-file" && i + 1 < rest.Length)
+            {
+                string qrngPath = ValidateCliPath(rest[++i], "--qrng-seed-file");
+                using var qfs = new FileStream(qrngPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                byte[] qbuf = new byte[(int)Math.Min(65536L, qfs.Length)];
+                int qread = qfs.Read(qbuf, 0, qbuf.Length);
+                if (qread <= 0) throw new ArgumentException("QRNG seed file is empty.");
+                CryptoEngine.MixExternalHardwareOrQrngEntropy(qbuf.AsSpan(0, qread));
+                CryptoEngine.Zeroize(qbuf);
+            }
             else if (a == "--hardware-lock") hwLock = true;
             else if (a.StartsWith('-'))
                 throw new ArgumentException($"Unknown or unsafe leading-dash switch: {a}");

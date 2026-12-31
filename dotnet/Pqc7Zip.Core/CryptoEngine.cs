@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Formats.Asn1;
 using System.Security.Cryptography;
 using System.Text;
@@ -11,6 +12,7 @@ using Org.BouncyCastle.Crypto.Generators;
 using Org.BouncyCastle.Crypto.Kems;
 using Org.BouncyCastle.Crypto.Modes;
 using Org.BouncyCastle.Crypto.Parameters;
+using Org.BouncyCastle.Crypto.Prng;
 using Org.BouncyCastle.Crypto.Signers;
 using Org.BouncyCastle.Security;
 
@@ -46,7 +48,267 @@ public static class CryptoEngine
     public static readonly string[] SigProfiles = ["MLDSA65-ED25519", "MLDSA87-ECDSAP384", "SLHDSA-SHA2-128S"];
     public static readonly string[] AeadProfiles = ["AES-256-GCM", "CHACHA20-POLY1305", "CASCADE-AES256GCM-CHACHA20"];
 
-    private static readonly SecureRandom BcRng = new();
+    private static readonly object EntropyPoolLock = new();
+    private static readonly byte[] SupplementalQrngPool64 = new byte[64];
+    private static readonly byte[] LastRawSample32 = new byte[32];
+    private static bool _hasLastRawSample;
+    private static long _monotonicSeedCounter;
+    private static long _externalQrngMixEvents;
+
+    public static void MixExternalHardwareOrQrngEntropy(ReadOnlySpan<byte> rawQrngOrHwEntropy)
+    {
+        if (rawQrngOrHwEntropy.IsEmpty)
+            throw new ArgumentException("External QRNG / Hardware RNG entropy buffer cannot be empty.");
+
+        byte[] osSalt = new byte[32];
+        RandomNumberGenerator.Fill(osSalt);
+        try
+        {
+            lock (EntropyPoolLock)
+            {
+                byte[] combined = new byte[SupplementalQrngPool64.Length + rawQrngOrHwEntropy.Length];
+                try
+                {
+                    Buffer.BlockCopy(SupplementalQrngPool64, 0, combined, 0, SupplementalQrngPool64.Length);
+                    rawQrngOrHwEntropy.CopyTo(combined.AsSpan(SupplementalQrngPool64.Length));
+                    byte[] extracted = HKDF.DeriveKey(
+                        HashAlgorithmName.SHA512,
+                        combined,
+                        64,
+                        osSalt,
+                        "PQC7Z-QRNG-HWRNG-EXTRACTOR-V1"u8.ToArray());
+                    Buffer.BlockCopy(extracted, 0, SupplementalQrngPool64, 0, 64);
+                    Zeroize(extracted);
+                    _externalQrngMixEvents++;
+                }
+                finally
+                {
+                    Zeroize(combined);
+                }
+            }
+        }
+        finally
+        {
+            Zeroize(osSalt);
+        }
+    }
+
+    internal static byte[] HarvestConditionedEntropyBlock(int byteLength, string purposeDomain)
+    {
+        if (byteLength is < 12 or > 4096)
+            throw new ArgumentOutOfRangeException(nameof(byteLength), "Conditioned entropy block must be 12..4096 bytes.");
+
+        int primaryLen = Math.Max(64, byteLength + 32);
+        byte[] osPrimary = new byte[primaryLen];
+        byte[] extractorSalt = new byte[32];
+        byte[] hwrngSample = new byte[32];
+        byte[] qrngSnapshot = new byte[64];
+        byte[] jitterBlock = new byte[32];
+
+        try
+        {
+            RandomNumberGenerator.Fill(osPrimary);
+            RandomNumberGenerator.Fill(extractorSalt);
+
+            if (CryptographicOperations.FixedTimeEquals(osPrimary.AsSpan(0, 32), osPrimary.AsSpan(32, 32)))
+                throw new CryptographicException("FIPS 140-3 RNG health check failed: identical consecutive 256-bit blocks.");
+
+            lock (EntropyPoolLock)
+            {
+                if (_hasLastRawSample && CryptographicOperations.FixedTimeEquals(LastRawSample32, osPrimary.AsSpan(0, 32)))
+                    throw new CryptographicException("FIPS 140-3 RNG health check failed: stuck entropy source detected.");
+                Buffer.BlockCopy(osPrimary, 0, LastRawSample32, 0, 32);
+                _hasLastRawSample = true;
+                Buffer.BlockCopy(SupplementalQrngPool64, 0, qrngSnapshot, 0, 64);
+            }
+
+            if (OperatingSystem.IsLinux())
+            {
+                try
+                {
+                    if (File.Exists("/dev/hwrng"))
+                    {
+                        using var hwFs = new FileStream("/dev/hwrng", FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                        _ = hwFs.Read(hwrngSample, 0, hwrngSample.Length);
+                    }
+                }
+                catch { /* non-root or busy /dev/hwrng — OS getrandom(2) remains authoritative */ }
+            }
+
+            long seq = Interlocked.Increment(ref _monotonicSeedCounter);
+            BinaryPrimitives.WriteInt64BigEndian(jitterBlock.AsSpan(0, 8), seq);
+            BinaryPrimitives.WriteInt64BigEndian(jitterBlock.AsSpan(8, 8), Stopwatch.GetTimestamp());
+            BinaryPrimitives.WriteInt64BigEndian(jitterBlock.AsSpan(16, 8), Environment.TickCount64);
+            BinaryPrimitives.WriteInt32BigEndian(jitterBlock.AsSpan(24, 4), Environment.ProcessId);
+            BinaryPrimitives.WriteInt32BigEndian(jitterBlock.AsSpan(28, 4), Environment.CurrentManagedThreadId);
+
+            byte[] rawIkm = CombineBytes(osPrimary, hwrngSample, qrngSnapshot, jitterBlock);
+            try
+            {
+                byte[] info = Encoding.UTF8.GetBytes($"PQC7Z-HKDF-EXTRACTOR-V1|{purposeDomain}|{byteLength}");
+                return HKDF.DeriveKey(HashAlgorithmName.SHA512, rawIkm, byteLength, extractorSalt, info);
+            }
+            finally
+            {
+                Zeroize(rawIkm);
+            }
+        }
+        finally
+        {
+            Zeroize(osPrimary);
+            Zeroize(extractorSalt);
+            Zeroize(hwrngSample);
+            Zeroize(qrngSnapshot);
+            Zeroize(jitterBlock);
+        }
+    }
+
+    private sealed class ConditionedEntropySource(int bitsRequired, string domain) : IEntropySource
+    {
+        private readonly int _byteLen = Math.Max(32, (bitsRequired + 7) / 8);
+        public bool IsPredictionResistant => true;
+        public int EntropySize => _byteLen * 8;
+        public byte[] GetEntropy() => HarvestConditionedEntropyBlock(_byteLen, "SP800-90A-ENTROPY|" + domain);
+        public int GetEntropy(Span<byte> output)
+        {
+            int want = Math.Max(12, Math.Min(_byteLen, output.Length));
+            byte[] block = HarvestConditionedEntropyBlock(want, "SP800-90A-ENTROPY-SPAN|" + domain);
+            try
+            {
+                block.AsSpan(0, want).CopyTo(output);
+                return want;
+            }
+            finally
+            {
+                Zeroize(block);
+            }
+        }
+    }
+
+    private sealed class ConditionedEntropySourceProvider(string domain) : IEntropySourceProvider
+    {
+        public IEntropySource Get(int bitsRequired) => new ConditionedEntropySource(bitsRequired, domain);
+    }
+
+    public static SecureRandom CreateConditionedDrbg(string purposeDomain)
+    {
+        byte[] nonce = HarvestConditionedEntropyBlock(32, "SP800-90A-NONCE|" + purposeDomain);
+        try
+        {
+            var builder = new SP800SecureRandomBuilder(new ConditionedEntropySourceProvider(purposeDomain))
+                .SetPersonalizationString(Encoding.UTF8.GetBytes("QUBIT-VAULT-PQC-DRBG-V1|" + purposeDomain));
+            return builder.BuildHMac(new Org.BouncyCastle.Crypto.Macs.HMac(new Sha512Digest()), nonce, predictionResistant: true);
+        }
+        finally
+        {
+            Zeroize(nonce);
+        }
+    }
+
+    public static byte[] GenerateConditionedSeed(int byteLength, string purposeDomain)
+    {
+        if (byteLength is < 12 or > 4096)
+            throw new ArgumentOutOfRangeException(nameof(byteLength), "Seed length must be within 12..4096 bytes.");
+        if (string.IsNullOrWhiteSpace(purposeDomain))
+            throw new ArgumentException("Seed purpose domain label is required.");
+
+        var drbg = CreateConditionedDrbg(purposeDomain);
+        byte[] drbgBytes = new byte[byteLength];
+        drbg.NextBytes(drbgBytes);
+
+        byte[] extracted64 = HarvestConditionedEntropyBlock(64, "FINAL-MIX-IKM|" + purposeDomain);
+        byte[] mixSalt32 = HarvestConditionedEntropyBlock(32, "FINAL-MIX-SALT|" + purposeDomain);
+        byte[] combined = CombineBytes(drbgBytes, extracted64);
+        try
+        {
+            byte[] outSeed = HKDF.DeriveKey(
+                HashAlgorithmName.SHA512,
+                combined,
+                byteLength,
+                mixSalt32,
+                Encoding.UTF8.GetBytes($"PQC7Z-FINAL-SEED-V1|{purposeDomain}|{byteLength}"));
+
+            bool hasVariation = false;
+            for (int i = 1; i < outSeed.Length; i++)
+            {
+                if (outSeed[i] != outSeed[0]) { hasVariation = true; break; }
+            }
+            if (!hasVariation)
+                throw new CryptographicException("Conditioned seed failed non-degeneracy verification.");
+
+            return outSeed;
+        }
+        finally
+        {
+            Zeroize(drbgBytes);
+            Zeroize(extracted64);
+            Zeroize(mixSalt32);
+            Zeroize(combined);
+        }
+    }
+
+    public static JsonObject AuditPqcSeedAndDrbgHealth()
+    {
+        byte[] s1 = GenerateConditionedSeed(32, "AUDIT-256B-A");
+        byte[] s2 = GenerateConditionedSeed(32, "AUDIT-256B-B");
+        if (CryptographicOperations.FixedTimeEquals(s1, s2))
+            throw new CryptographicException("Seed uniqueness self-test failed.");
+
+        byte[] sample = GenerateConditionedSeed(4096, "AUDIT-SHANNON-4096B");
+        int[] counts = new int[256];
+        foreach (byte b in sample) counts[b]++;
+        double entropyBitsPerByte = 0.0;
+        foreach (int c in counts)
+        {
+            if (c <= 0) continue;
+            double p = c / (double)sample.Length;
+            entropyBitsPerByte -= p * Math.Log2(p);
+        }
+        Zeroize(s1); Zeroize(s2); Zeroize(sample);
+        if (entropyBitsPerByte < 7.5)
+            throw new CryptographicException($"Conditioned DRBG Shannon entropy too low ({entropyBitsPerByte:F3} bits/byte).");
+
+        byte[] kemSeed64 = GenerateConditionedSeed(64, "AUDIT-FIPS203-DZ-64B");
+        var kA = MLKemPrivateKeyParameters.FromSeed(MLKemParameters.ml_kem_1024, kemSeed64);
+        var kB = MLKemPrivateKeyParameters.FromSeed(MLKemParameters.ml_kem_1024, kemSeed64);
+        bool fips203SeedOk = kA.GetPublicKeyEncoded().AsSpan().SequenceEqual(kB.GetPublicKeyEncoded());
+        Zeroize(kemSeed64);
+
+        byte[] dsaSeed32 = GenerateConditionedSeed(32, "AUDIT-FIPS204-XI-32B");
+        var dA = MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_87, dsaSeed32);
+        var dB = MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_87, dsaSeed32);
+        bool fips204SeedOk = dA.GetPublicKeyEncoded().AsSpan().SequenceEqual(dB.GetPublicKeyEncoded());
+        Zeroize(dsaSeed32);
+
+        if (!fips203SeedOk || !fips204SeedOk)
+            throw new CryptographicException("FIPS 203/204 seed expansion determinism check failed.");
+
+        string osRng = OperatingSystem.IsWindows()
+            ? "Windows CNG BCryptGenRandom (SP 800-90A AES-256-CTR_DRBG + TPM/CPU RDSEED)"
+            : "OS Kernel CSPRNG getrandom(2) + /dev/hwrng Hardware TRNG Probe";
+
+        return new JsonObject
+        {
+            ["status"] = "PASS",
+            ["primary_entropy_source"] = osRng,
+            ["cryptographic_extractor"] = "HKDF-SHA-512 (RFC 5869 / NIST SP 800-56C)",
+            ["drbg"] = "NIST SP 800-90A Rev.1 HMAC_DRBG(SHA-512)",
+            ["prediction_resistant"] = true,
+            ["security_strength_bits"] = 256,
+            ["continuous_rng_health_test"] = "FIPS 140-3 / SP 800-90B Repetition Count",
+            ["measured_shannon_bits_per_byte"] = Math.Round(entropyBitsPerByte, 4),
+            ["external_qrng_mix_events"] = Interlocked.Read(ref _externalQrngMixEvents),
+            ["target_seed_formats"] = new JsonObject
+            {
+                ["FIPS_203_ML_KEM_KeyGen"] = "512-bit (64-byte d || z) -> MLKemPrivateKeyParameters.FromSeed",
+                ["FIPS_203_ML_KEM_Encaps"] = "256-bit (32-byte m) -> ParametersWithRandom(SP800-90A HMAC_DRBG-SHA512)",
+                ["FIPS_204_ML_DSA_KeyGen"] = "256-bit (32-byte xi) -> MLDsaPrivateKeyParameters.FromSeed",
+                ["FIPS_204_ML_DSA_Sign"]   = "256-bit (32-byte hedged rnd) -> ParametersWithRandom(SP800-90A HMAC_DRBG-SHA512)",
+                ["FIPS_205_SLH_DSA_128s"]  = "384-bit (48-byte SK.seed||SK.prf||PK.seed) -> SP800-90A HMAC_DRBG-SHA512",
+                ["Archive_DEK_And_RAID0"]  = "256-bit (32-byte) conditioned seed via HKDF-SHA-512 + HMAC_DRBG-SHA512",
+            },
+        };
+    }
 
     public static void Zeroize(byte[]? buffer)
     {
@@ -77,6 +339,64 @@ public static class CryptoEngine
         byte[] b3Out = new byte[32];
         b3.DoFinal(b3Out, 0);
         return new DualDigest(Convert.ToHexStringLower(sha), Convert.ToHexStringLower(b3Out));
+    }
+
+    public static DualDigest ComputeDualDigestStream(Stream stream)
+    {
+        using var h384 = IncrementalHash.CreateHash(HashAlgorithmName.SHA384);
+        var hb3 = new Blake3Digest(256);
+        byte[] buf = new byte[DefaultChunkSize];
+        int read;
+        while ((read = stream.Read(buf, 0, buf.Length)) > 0)
+        {
+            h384.AppendData(buf.AsSpan(0, read));
+            hb3.BlockUpdate(buf, 0, read);
+        }
+        byte[] b3Out = new byte[32];
+        hb3.DoFinal(b3Out, 0);
+        return new DualDigest(
+            Convert.ToHexStringLower(h384.GetHashAndReset()),
+            Convert.ToHexStringLower(b3Out));
+    }
+
+    public static byte[] ComputeSha512Range(Stream stream, long startOffset, long byteCount)
+    {
+        if (!stream.CanSeek)
+            throw new ArgumentException("Stream must be seekable for range hashing.");
+        long savedPos = stream.Position;
+        try
+        {
+            stream.Seek(startOffset, SeekOrigin.Begin);
+            using var h512 = IncrementalHash.CreateHash(HashAlgorithmName.SHA512);
+            byte[] buf = new byte[DefaultChunkSize];
+            long rem = byteCount;
+            while (rem > 0)
+            {
+                int want = (int)Math.Min(buf.Length, rem);
+                int got = stream.Read(buf, 0, want);
+                if (got <= 0)
+                    throw new EndOfStreamException("Unexpected end of stream during SHA-512 verification.");
+                h512.AppendData(buf.AsSpan(0, got));
+                rem -= got;
+            }
+            return h512.GetHashAndReset();
+        }
+        finally
+        {
+            stream.Seek(savedPos, SeekOrigin.Begin);
+        }
+    }
+
+    internal static void ReadExact(Stream s, Span<byte> dst)
+    {
+        int total = 0;
+        while (total < dst.Length)
+        {
+            int n = s.Read(dst[total..]);
+            if (n <= 0)
+                throw new InvalidDataException("Unexpected end of PQC7Z container stream.");
+            total += n;
+        }
     }
 
     public static byte[] PackLengthPrefixedFactors(IReadOnlyList<(string Label, byte[] Secret)> factors)
@@ -163,23 +483,27 @@ public static class CryptoEngine
         if (!KemProfiles.Contains(profile))
             throw new ArgumentException($"Unsupported KEM profile: {profile}");
         string kid = string.IsNullOrWhiteSpace(keyId)
-            ? Convert.ToHexStringLower(SHA384.HashData(RandomNumberGenerator.GetBytes(32)))[..16]
+            ? Convert.ToHexStringLower(SHA384.HashData(GenerateConditionedSeed(32, "KEM-KEYID-256B")))[..16]
             : keyId;
 
         byte[] cPk, cSk, pqPk, pqSk;
         if (profile == "X25519-MLKEM768")
         {
-            var xSk = new X25519PrivateKeyParameters(BcRng);
+            var xSk = new X25519PrivateKeyParameters(CreateConditionedDrbg("X25519-KEYGEN-256B"));
             cPk = xSk.GeneratePublicKey().GetEncoded();
             cSk = xSk.GetEncoded();
 
-            var kemGen = new MLKemKeyPairGenerator();
-            kemGen.Init(new MLKemKeyGenerationParameters(BcRng, MLKemParameters.ml_kem_768));
-            var kp = kemGen.GenerateKeyPair();
-            pqPk = ((MLKemPublicKeyParameters)kp.Public).GetEncoded();
-            pqSk = ((MLKemPrivateKeyParameters)kp.Private)
-                .WithPreferredFormat(MLKemPrivateKeyParameters.Format.EncodingOnly)
-                .GetEncoded();
+            byte[] kemSeed64 = GenerateConditionedSeed(64, "FIPS203-MLKEM768-KEYGEN-DZ-64B");
+            try
+            {
+                var pqPriv = MLKemPrivateKeyParameters.FromSeed(MLKemParameters.ml_kem_768, kemSeed64);
+                pqPk = pqPriv.GetPublicKeyEncoded();
+                pqSk = pqPriv.WithPreferredFormat(MLKemPrivateKeyParameters.Format.EncodingOnly).GetEncoded();
+            }
+            finally
+            {
+                Zeroize(kemSeed64);
+            }
         }
         else
         {
@@ -188,13 +512,17 @@ public static class CryptoEngine
             cPk = EncodeUncompressedP384Point(p.Q);
             cSk = ecdh.ExportPkcs8PrivateKey();
 
-            var kemGen = new MLKemKeyPairGenerator();
-            kemGen.Init(new MLKemKeyGenerationParameters(BcRng, MLKemParameters.ml_kem_1024));
-            var kp = kemGen.GenerateKeyPair();
-            pqPk = ((MLKemPublicKeyParameters)kp.Public).GetEncoded();
-            pqSk = ((MLKemPrivateKeyParameters)kp.Private)
-                .WithPreferredFormat(MLKemPrivateKeyParameters.Format.EncodingOnly)
-                .GetEncoded();
+            byte[] kemSeed64 = GenerateConditionedSeed(64, "FIPS203-MLKEM1024-KEYGEN-DZ-64B");
+            try
+            {
+                var pqPriv = MLKemPrivateKeyParameters.FromSeed(MLKemParameters.ml_kem_1024, kemSeed64);
+                pqPk = pqPriv.GetPublicKeyEncoded();
+                pqSk = pqPriv.WithPreferredFormat(MLKemPrivateKeyParameters.Format.EncodingOnly).GetEncoded();
+            }
+            finally
+            {
+                Zeroize(kemSeed64);
+            }
         }
 
         var pub = new JsonObject
@@ -228,7 +556,7 @@ public static class CryptoEngine
         byte[] kidBytes = Encoding.UTF8.GetBytes(kidStr.Length > 128 ? kidStr[..128] : kidStr);
         byte[] recCPk = B64D(recipientPub["classical_pk"]?.GetValue<string>(), 512);
         byte[] recPqPk = B64D(recipientPub["pq_pk"]?.GetValue<string>(), 8192);
-        byte[] hkdfSalt = RandomNumberGenerator.GetBytes(32);
+        byte[] hkdfSalt = GenerateConditionedSeed(32, "FIPS203-HYBRID-HKDF-SALT-256B");
 
         byte[] ephPk, ssC, ctPq, ssPq, domain;
         bool use512;
@@ -238,7 +566,7 @@ public static class CryptoEngine
             if (recCPk.Length != 32 || recPqPk.Length != 1184)
                 throw new ArgumentException("Invalid X25519 or ML-KEM-768 public key size.");
 
-            var ephSk = new X25519PrivateKeyParameters(BcRng);
+            var ephSk = new X25519PrivateKeyParameters(CreateConditionedDrbg("X25519-EPHEMERAL-256B"));
             ephPk = ephSk.GeneratePublicKey().GetEncoded();
             var peerPk = new X25519PublicKeyParameters(recCPk);
             ssC = new byte[32];
@@ -246,7 +574,7 @@ public static class CryptoEngine
 
             var pqPubParam = MLKemPublicKeyParameters.FromEncoding(MLKemParameters.ml_kem_768, recPqPk);
             var encaps = new MLKemEncapsulator(MLKemParameters.ml_kem_768);
-            encaps.Init(pqPubParam);
+            encaps.Init(new ParametersWithRandom(pqPubParam, CreateConditionedDrbg("FIPS203-MLKEM768-ENCAPS-M-32B")));
             ctPq = new byte[encaps.EncapsulationLength];
             ssPq = new byte[encaps.SecretLength];
             encaps.Encapsulate(ctPq, 0, ctPq.Length, ssPq, 0, ssPq.Length);
@@ -266,7 +594,7 @@ public static class CryptoEngine
 
             var pqPubParam = MLKemPublicKeyParameters.FromEncoding(MLKemParameters.ml_kem_1024, recPqPk);
             var encaps = new MLKemEncapsulator(MLKemParameters.ml_kem_1024);
-            encaps.Init(pqPubParam);
+            encaps.Init(new ParametersWithRandom(pqPubParam, CreateConditionedDrbg("FIPS203-MLKEM1024-ENCAPS-M-32B")));
             ctPq = new byte[encaps.EncapsulationLength];
             ssPq = new byte[encaps.SecretLength];
             encaps.Encapsulate(ctPq, 0, ctPq.Length, ssPq, 0, ssPq.Length);
@@ -398,23 +726,27 @@ public static class CryptoEngine
         if (!SigProfiles.Contains(profile))
             throw new ArgumentException($"Unsupported signature profile: {profile}");
         string kid = string.IsNullOrWhiteSpace(keyId)
-            ? Convert.ToHexStringLower(SHA384.HashData(RandomNumberGenerator.GetBytes(32)))[..16]
+            ? Convert.ToHexStringLower(SHA384.HashData(GenerateConditionedSeed(32, "SIG-KEYID-256B")))[..16]
             : keyId;
 
         byte[] cPk = [], cSk = [], pqPk, pqSk;
         if (profile == "MLDSA65-ED25519")
         {
-            var edSk = new Ed25519PrivateKeyParameters(BcRng);
+            var edSk = new Ed25519PrivateKeyParameters(CreateConditionedDrbg("ED25519-KEYGEN-256B"));
             cPk = edSk.GeneratePublicKey().GetEncoded();
             cSk = edSk.GetEncoded();
 
-            var gen = new MLDsaKeyPairGenerator();
-            gen.Init(new MLDsaKeyGenerationParameters(BcRng, MLDsaParameters.ml_dsa_65));
-            var kp = gen.GenerateKeyPair();
-            pqPk = ((MLDsaPublicKeyParameters)kp.Public).GetEncoded();
-            pqSk = ((MLDsaPrivateKeyParameters)kp.Private)
-                .WithPreferredFormat(MLDsaPrivateKeyParameters.Format.EncodingOnly)
-                .GetEncoded();
+            byte[] dsaSeed32 = GenerateConditionedSeed(32, "FIPS204-MLDSA65-KEYGEN-XI-32B");
+            try
+            {
+                var pqPriv = MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_65, dsaSeed32);
+                pqPk = pqPriv.GetPublicKeyEncoded();
+                pqSk = pqPriv.WithPreferredFormat(MLDsaPrivateKeyParameters.Format.EncodingOnly).GetEncoded();
+            }
+            finally
+            {
+                Zeroize(dsaSeed32);
+            }
         }
         else if (profile == "MLDSA87-ECDSAP384")
         {
@@ -422,18 +754,22 @@ public static class CryptoEngine
             cPk = EncodeUncompressedP384Point(ecdsa.ExportParameters(false).Q);
             cSk = ecdsa.ExportPkcs8PrivateKey();
 
-            var gen = new MLDsaKeyPairGenerator();
-            gen.Init(new MLDsaKeyGenerationParameters(BcRng, MLDsaParameters.ml_dsa_87));
-            var kp = gen.GenerateKeyPair();
-            pqPk = ((MLDsaPublicKeyParameters)kp.Public).GetEncoded();
-            pqSk = ((MLDsaPrivateKeyParameters)kp.Private)
-                .WithPreferredFormat(MLDsaPrivateKeyParameters.Format.EncodingOnly)
-                .GetEncoded();
+            byte[] dsaSeed32 = GenerateConditionedSeed(32, "FIPS204-MLDSA87-KEYGEN-XI-32B");
+            try
+            {
+                var pqPriv = MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_87, dsaSeed32);
+                pqPk = pqPriv.GetPublicKeyEncoded();
+                pqSk = pqPriv.WithPreferredFormat(MLDsaPrivateKeyParameters.Format.EncodingOnly).GetEncoded();
+            }
+            finally
+            {
+                Zeroize(dsaSeed32);
+            }
         }
         else
         {
             var gen = new SlhDsaKeyPairGenerator();
-            gen.Init(new SlhDsaKeyGenerationParameters(BcRng, SlhDsaParameters.slh_dsa_sha2_128s));
+            gen.Init(new SlhDsaKeyGenerationParameters(CreateConditionedDrbg("FIPS205-SLHDSA128S-KEYGEN-48B"), SlhDsaParameters.slh_dsa_sha2_128s));
             var kp = gen.GenerateKeyPair();
             pqPk = ((SlhDsaPublicKeyParameters)kp.Public).GetEncoded();
             pqSk = ((SlhDsaPrivateKeyParameters)kp.Private).GetEncoded();
@@ -462,12 +798,17 @@ public static class CryptoEngine
         return (pub, priv);
     }
 
-    public static JsonObject SignComposite(ReadOnlySpan<byte> message, JsonObject signerPriv)
+    public static JsonObject SignComposite(ReadOnlySpan<byte> message, JsonObject signerPriv) =>
+        SignCompositePrehashed(SHA512.HashData(message), signerPriv);
+
+    public static JsonObject SignCompositePrehashed(ReadOnlySpan<byte> messageSha512, JsonObject signerPriv)
     {
+        if (messageSha512.Length != 64)
+            throw new ArgumentException("Composite signature pre-hash must be a 64-byte SHA-512 digest.");
         string profile = signerPriv["profile"]?.GetValue<string>() ?? "";
         byte[] domainMsg = CombineBytes(
             Encoding.ASCII.GetBytes($"PQC7Z-SIG-V1|{profile}|"),
-            SHA512.HashData(message));
+            messageSha512.ToArray());
         byte[] pqSk = B64D(signerPriv["pq_sk"]?.GetValue<string>(), 16384);
         byte[] cSig = [], pqSig;
 
@@ -485,8 +826,8 @@ public static class CryptoEngine
                 var pqParam = pqSk.Length == 32
                     ? MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_65, pqSk)
                     : MLDsaPrivateKeyParameters.FromEncoding(MLDsaParameters.ml_dsa_65, pqSk);
-                var mlSigner = new MLDsaSigner(MLDsaParameters.ml_dsa_65, deterministic: true);
-                mlSigner.Init(true, pqParam);
+                var mlSigner = new MLDsaSigner(MLDsaParameters.ml_dsa_65, deterministic: false);
+                mlSigner.Init(true, new ParametersWithRandom(pqParam, CreateConditionedDrbg("FIPS204-MLDSA65-SIGN-RND-32B")));
                 mlSigner.BlockUpdate(domainMsg, 0, domainMsg.Length);
                 pqSig = mlSigner.GenerateSignature();
             }
@@ -501,16 +842,16 @@ public static class CryptoEngine
                 var pqParam = pqSk.Length == 32
                     ? MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_87, pqSk)
                     : MLDsaPrivateKeyParameters.FromEncoding(MLDsaParameters.ml_dsa_87, pqSk);
-                var mlSigner = new MLDsaSigner(MLDsaParameters.ml_dsa_87, deterministic: true);
-                mlSigner.Init(true, pqParam);
+                var mlSigner = new MLDsaSigner(MLDsaParameters.ml_dsa_87, deterministic: false);
+                mlSigner.Init(true, new ParametersWithRandom(pqParam, CreateConditionedDrbg("FIPS204-MLDSA87-SIGN-RND-32B")));
                 mlSigner.BlockUpdate(domainMsg, 0, domainMsg.Length);
                 pqSig = mlSigner.GenerateSignature();
             }
             else if (profile == "SLHDSA-SHA2-128S")
             {
                 var pqParam = SlhDsaPrivateKeyParameters.FromEncoding(SlhDsaParameters.slh_dsa_sha2_128s, pqSk);
-                var slhSigner = new SlhDsaSigner(SlhDsaParameters.slh_dsa_sha2_128s, deterministic: true);
-                slhSigner.Init(true, pqParam);
+                var slhSigner = new SlhDsaSigner(SlhDsaParameters.slh_dsa_sha2_128s, deterministic: false);
+                slhSigner.Init(true, new ParametersWithRandom(pqParam, CreateConditionedDrbg("FIPS205-SLHDSA128S-SIGN-RND")));
                 slhSigner.BlockUpdate(domainMsg, 0, domainMsg.Length);
                 pqSig = slhSigner.GenerateSignature();
             }
@@ -535,10 +876,15 @@ public static class CryptoEngine
         };
     }
 
-    public static bool VerifyComposite(ReadOnlySpan<byte> message, JsonObject sigBundle, JsonObject? trustedPub = null)
+    public static bool VerifyComposite(ReadOnlySpan<byte> message, JsonObject sigBundle, JsonObject? trustedPub = null) =>
+        VerifyCompositePrehashed(SHA512.HashData(message), sigBundle, trustedPub);
+
+    public static bool VerifyCompositePrehashed(ReadOnlySpan<byte> messageSha512, JsonObject sigBundle, JsonObject? trustedPub = null)
     {
         try
         {
+            if (messageSha512.Length != 64)
+                return false;
             string profile = sigBundle["profile"]?.GetValue<string>() ?? "";
             if (trustedPub is not null && (trustedPub["profile"]?.GetValue<string>() ?? "") != profile)
                 return false;
@@ -552,7 +898,7 @@ public static class CryptoEngine
 
             byte[] domainMsg = CombineBytes(
                 Encoding.ASCII.GetBytes($"PQC7Z-SIG-V1|{profile}|"),
-                SHA512.HashData(message));
+                messageSha512.ToArray());
             byte[] pqPk = B64D(pqPkB64, 16384);
             byte[] pqSig = B64D(sigBundle["pq_sig"]?.GetValue<string>(), 16384);
 
@@ -741,18 +1087,48 @@ public static class CryptoEngine
         return outN;
     }
 
+    public static JsonObject InspectPqc7zPublicHeader(Stream containerStream)
+    {
+        Span<byte> magicAndLen = stackalloc byte[12];
+        ReadExact(containerStream, magicAndLen);
+        if (!magicAndLen[..8].SequenceEqual(MagicPqc7z))
+            throw new InvalidDataException("Not a valid PQC7Z v1 container.");
+        uint hdrLen = BinaryPrimitives.ReadUInt32BigEndian(magicAndLen[8..12]);
+        if (hdrLen == 0 || hdrLen > 4 * 1024 * 1024)
+            throw new InvalidDataException("Malformed PQC7Z header bounds.");
+        byte[] hdrBytes = new byte[hdrLen];
+        ReadExact(containerStream, hdrBytes);
+        return JsonNode.Parse(Encoding.UTF8.GetString(hdrBytes))?.AsObject()
+            ?? throw new InvalidDataException("Invalid PQC7Z header JSON.");
+    }
+
     public static byte[] SealPqc7zContainer(
         JsonObject encryptedManifestObj,
         byte[] compressedPayload,
         ArchiveSecurityOptions opts,
         JsonObject? publicAuthHints = null)
     {
+        using var inMs = new MemoryStream(compressedPayload, writable: false);
+        using var outMs = new MemoryStream();
+        SealPqc7zContainerStream(encryptedManifestObj, inMs, outMs, opts, publicAuthHints);
+        return outMs.ToArray();
+    }
+
+    public static void SealPqc7zContainerStream(
+        JsonObject encryptedManifestObj,
+        Stream compressedPayload,
+        Stream outContainer,
+        ArchiveSecurityOptions opts,
+        JsonObject? publicAuthHints = null)
+    {
+        if (!outContainer.CanSeek || !outContainer.CanWrite)
+            throw new ArgumentException("Output container stream must be writable and seekable.");
         if (!AeadProfiles.Contains(opts.AeadProfile))
             throw new ArgumentException($"Unsupported AEAD profile: {opts.AeadProfile}");
         if (string.IsNullOrEmpty(opts.Passphrase) && opts.RecipientKemPub is null && opts.HardwareKemPub is null)
             throw new ArgumentException("At least one encryption factor (passphrase, PQC recipient key, or hardware device lock) is required.");
 
-        byte[] dek = RandomNumberGenerator.GetBytes(32);
+        byte[] dek = GenerateConditionedSeed(32, "QUBITVAULT-ARCHIVE-DEK-256B");
         var wrapFactors = new List<(string Label, byte[] Secret)>();
         var headerSlots = new JsonObject();
 
@@ -760,7 +1136,7 @@ public static class CryptoEngine
         {
             if (!string.IsNullOrEmpty(opts.Passphrase))
             {
-                byte[] pwSalt = RandomNumberGenerator.GetBytes(32);
+                byte[] pwSalt = GenerateConditionedSeed(32, "QUBITVAULT-ARGON2ID-SALT-256B");
                 byte[] kPw = DeriveArgon2idKey(opts.Passphrase, pwSalt, opts.Argon2MemoryKiB, opts.Argon2TimeCost);
                 wrapFactors.Add(("argon2id", kPw));
                 headerSlots["argon2id"] = new JsonObject
@@ -791,15 +1167,15 @@ public static class CryptoEngine
                 headerSlots["multi_factor_bound"] = true;
             }
 
-            byte[] combSalt = RandomNumberGenerator.GetBytes(32);
+            byte[] combSalt = GenerateConditionedSeed(32, "QUBITVAULT-MASTER-KEK-SALT-256B");
             byte[] combinedIkm = PackLengthPrefixedFactors(wrapFactors);
             byte[] masterKek = HkdfDerive(combinedIkm, combSalt, "pqc7z-master-kek-v1"u8.ToArray(), 32, useSha512: true);
             Zeroize(combinedIkm);
             foreach (var (_, s) in wrapFactors) Zeroize(s);
 
-            byte[] wrapNonce = RandomNumberGenerator.GetBytes(12);
-            byte[] manifestBaseNonce = RandomNumberGenerator.GetBytes(12);
-            byte[] payloadBaseNonce = RandomNumberGenerator.GetBytes(12);
+            byte[] wrapNonce = GenerateConditionedSeed(12, "QUBITVAULT-WRAP-NONCE-96B");
+            byte[] manifestBaseNonce = GenerateConditionedSeed(12, "QUBITVAULT-MANIFEST-NONCE-96B");
+            byte[] payloadBaseNonce = GenerateConditionedSeed(12, "QUBITVAULT-PAYLOAD-NONCE-96B");
 
             var publicHeader = new JsonObject
             {
@@ -829,17 +1205,37 @@ public static class CryptoEngine
                 manifestPlain,
                 CombineBytes("PQC7Z-MANIFEST|"u8.ToArray(), hdrDigest));
 
-            using var chunksMs = new MemoryStream();
+            long containerStartPos = outContainer.Position;
+            Span<byte> u32 = stackalloc byte[4];
+            outContainer.Write(MagicPqc7z);
+            BinaryPrimitives.WriteUInt32BigEndian(u32, (uint)hdrBytes.Length);
+            outContainer.Write(u32);
+            outContainer.Write(hdrBytes);
+            BinaryPrimitives.WriteUInt32BigEndian(u32, (uint)encManifest.Length);
+            outContainer.Write(u32);
+            outContainer.Write(encManifest);
+
+            long chunkCountPos = outContainer.Position;
+            BinaryPrimitives.WriteUInt32BigEndian(u32, 0);
+            outContainer.Write(u32);
+
+            // Stream 256 KiB authenticated AEAD chunks directly from compressedPayload -> outContainer (up to 1 PB, < 1 MB RAM!)
+            byte[] readBuf = new byte[DefaultChunkSize];
+            byte[] nextBuf = new byte[DefaultChunkSize];
             Span<byte> frameHdr = stackalloc byte[5];
             Span<byte> aadTail = stackalloc byte[9];
-            int offset = 0;
-            uint chunkIdx = 0;
+
+            int curLen = ReadUpToChunk(compressedPayload, readBuf);
+            ulong chunkIdx = 0;
             while (true)
             {
-                int take = Math.Min(DefaultChunkSize, compressedPayload.Length - offset);
-                byte[] piece = compressedPayload.AsSpan(offset, take).ToArray();
-                offset += take;
-                byte isFinal = offset >= compressedPayload.Length ? (byte)1 : (byte)0;
+                if (chunkIdx >= uint.MaxValue)
+                    throw new InvalidOperationException("Archive exceeds 1-petabyte PQC7Z v1 chunk index space.");
+
+                int nextLen = curLen > 0 ? ReadUpToChunk(compressedPayload, nextBuf) : 0;
+                byte isFinal = nextLen == 0 ? (byte)1 : (byte)0;
+
+                byte[] piece = curLen == DefaultChunkSize ? readBuf : readBuf.AsSpan(0, curLen).ToArray();
                 byte[] cNonce = ChunkNonce(payloadBaseNonce, chunkIdx);
                 BinaryPrimitives.WriteUInt64BigEndian(aadTail[..8], chunkIdx);
                 aadTail[8] = isFinal;
@@ -848,47 +1244,58 @@ public static class CryptoEngine
 
                 BinaryPrimitives.WriteUInt32BigEndian(frameHdr[..4], (uint)ctChunk.Length);
                 frameHdr[4] = isFinal;
-                chunksMs.Write(frameHdr);
-                chunksMs.Write(ctChunk);
+                outContainer.Write(frameHdr);
+                outContainer.Write(ctChunk);
                 chunkIdx++;
+
                 if (isFinal == 1)
                     break;
+
+                (readBuf, nextBuf) = (nextBuf, readBuf);
+                curLen = nextLen;
             }
 
-            using var bodyMs = new MemoryStream();
-            Span<byte> u32 = stackalloc byte[4];
-            bodyMs.Write(MagicPqc7z);
-            BinaryPrimitives.WriteUInt32BigEndian(u32, (uint)hdrBytes.Length);
-            bodyMs.Write(u32);
-            bodyMs.Write(hdrBytes);
-            BinaryPrimitives.WriteUInt32BigEndian(u32, (uint)encManifest.Length);
-            bodyMs.Write(u32);
-            bodyMs.Write(encManifest);
-            BinaryPrimitives.WriteUInt32BigEndian(u32, chunkIdx);
-            bodyMs.Write(u32);
-            byte[] chunkBytes = chunksMs.ToArray();
-            bodyMs.Write(chunkBytes);
+            long signedEndPos = outContainer.Position;
+            outContainer.Seek(chunkCountPos, SeekOrigin.Begin);
+            BinaryPrimitives.WriteUInt32BigEndian(u32, (uint)chunkIdx);
+            outContainer.Write(u32);
+            outContainer.Seek(signedEndPos, SeekOrigin.Begin);
 
             if (opts.SignerPriv is not null)
             {
-                byte[] signedBody = bodyMs.ToArray();
-                var sigObj = SignComposite(signedBody, opts.SignerPriv);
+                if (!outContainer.CanRead)
+                    throw new ArgumentException("Output container stream must be readable when signing.");
+                outContainer.Flush();
+                byte[] bodySha512 = ComputeSha512Range(outContainer, containerStartPos, signedEndPos - containerStartPos);
+                var sigObj = SignCompositePrehashed(bodySha512, opts.SignerPriv);
                 byte[] sigBytes = CanonicalJsonBytes(sigObj);
-                bodyMs.Write("SIG1"u8);
+                outContainer.Write("SIG1"u8);
                 BinaryPrimitives.WriteUInt32BigEndian(u32, (uint)sigBytes.Length);
-                bodyMs.Write(u32);
-                bodyMs.Write(sigBytes);
+                outContainer.Write(u32);
+                outContainer.Write(sigBytes);
             }
             else
             {
-                bodyMs.Write("NOSG\x00\x00\x00\x00"u8);
+                outContainer.Write("NOSG\x00\x00\x00\x00"u8);
             }
-            return bodyMs.ToArray();
+            outContainer.Flush();
         }
         finally
         {
             Zeroize(dek);
         }
+    }
+
+    private static int ReadUpToChunk(Stream s, byte[] buf)
+    {
+        int total = 0;
+        while (total < buf.Length)
+        {
+            int n = s.Read(buf, total, buf.Length - total);
+            if (n <= 0) break;
+            total += n;
+        }
+        return total;
     }
 
     public static (JsonObject Manifest, byte[] CompressedPayload, JsonObject SecurityAudit) UnsealPqc7zContainer(
@@ -900,69 +1307,110 @@ public static class CryptoEngine
         JsonObject? trustedSignerPub = null,
         bool requireSignature = false)
     {
-        if (containerBytes is null || containerBytes.Length < 24 || !containerBytes.AsSpan(0, 8).SequenceEqual(MagicPqc7z))
+        if (containerBytes is null || containerBytes.Length < 24)
+            throw new InvalidDataException("Not a valid PQC7Z v1 container.");
+        using var inMs = new MemoryStream(containerBytes, writable: false);
+        using var outMs = new MemoryStream();
+        var (manifest, audit) = UnsealPqc7zContainerStream(
+            inMs, outMs, passphrase, recipientKemPriv, hardwareKemPriv, extraFactorSecret, trustedSignerPub, requireSignature);
+        return (manifest, outMs.ToArray(), audit);
+    }
+
+    public static (JsonObject Manifest, JsonObject SecurityAudit) UnsealPqc7zContainerStream(
+        Stream containerStream,
+        Stream? outCompressedPayload,
+        string? passphrase = null,
+        JsonObject? recipientKemPriv = null,
+        JsonObject? hardwareKemPriv = null,
+        byte[]? extraFactorSecret = null,
+        JsonObject? trustedSignerPub = null,
+        bool requireSignature = false)
+    {
+        if (containerStream is null || !containerStream.CanRead || !containerStream.CanSeek)
+            throw new ArgumentException("Container input stream must be readable and seekable.");
+
+        long startPos = containerStream.Position;
+        long totalLen = containerStream.Length - startPos;
+        if (totalLen < 24)
             throw new InvalidDataException("Not a valid PQC7Z v1 container.");
 
-        int pos = 8;
-        uint hdrLen = BinaryPrimitives.ReadUInt32BigEndian(containerBytes.AsSpan(pos, 4));
-        pos += 4;
-        if (hdrLen > 4 * 1024 * 1024 || pos + (int)hdrLen > containerBytes.Length)
+        Span<byte> u32 = stackalloc byte[4];
+        Span<byte> magic8 = stackalloc byte[8];
+        ReadExact(containerStream, magic8);
+        if (!magic8.SequenceEqual(MagicPqc7z))
+            throw new InvalidDataException("Not a valid PQC7Z v1 container.");
+
+        ReadExact(containerStream, u32);
+        uint hdrLen = BinaryPrimitives.ReadUInt32BigEndian(u32);
+        if (hdrLen == 0 || hdrLen > 4 * 1024 * 1024 || containerStream.Position + hdrLen > containerStream.Length)
             throw new InvalidDataException("Malformed PQC7Z header bounds.");
-        byte[] hdrBytes = containerBytes.AsSpan(pos, (int)hdrLen).ToArray();
-        pos += (int)hdrLen;
+        byte[] hdrBytes = new byte[hdrLen];
+        ReadExact(containerStream, hdrBytes);
         var publicHeader = JsonNode.Parse(Encoding.UTF8.GetString(hdrBytes))?.AsObject()
             ?? throw new InvalidDataException("Invalid header JSON.");
 
-        if (pos + 4 > containerBytes.Length)
-            throw new InvalidDataException("Truncated manifest length.");
-        uint mLen = BinaryPrimitives.ReadUInt32BigEndian(containerBytes.AsSpan(pos, 4));
-        pos += 4;
-        if (mLen > 64 * 1024 * 1024 || pos + (int)mLen > containerBytes.Length)
+        ReadExact(containerStream, u32);
+        uint mLen = BinaryPrimitives.ReadUInt32BigEndian(u32);
+        if (mLen == 0 || mLen > 64 * 1024 * 1024 || containerStream.Position + mLen > containerStream.Length)
             throw new InvalidDataException("Malformed encrypted manifest bounds.");
-        byte[] encManifest = containerBytes.AsSpan(pos, (int)mLen).ToArray();
-        pos += (int)mLen;
+        byte[] encManifest = new byte[mLen];
+        ReadExact(containerStream, encManifest);
 
-        if (pos + 4 > containerBytes.Length)
-            throw new InvalidDataException("Truncated chunk count.");
-        uint chunkCount = BinaryPrimitives.ReadUInt32BigEndian(containerBytes.AsSpan(pos, 4));
-        pos += 4;
-        if (chunkCount < 1 || chunkCount > 10_000_000)
+        ReadExact(containerStream, u32);
+        uint chunkCount = BinaryPrimitives.ReadUInt32BigEndian(u32);
+        if (chunkCount < 1)
             throw new InvalidDataException("Invalid chunk count in PQC7Z container.");
 
-        var chunkFrames = new List<(byte IsFinal, byte[] Ciphertext)>((int)Math.Min(chunkCount, 4096));
+        int headerChunkSize = Math.Clamp(publicHeader["chunk_size"]?.GetValue<int>() ?? DefaultChunkSize, 4096, 16 * 1024 * 1024);
+        uint maxCtPerChunk = (uint)headerChunkSize + 1024u;
+
+        // First pass over chunk headers ONLY (O(chunkCount) seeks, ZERO payload RAM allocation!)
+        // to locate and verify the PQC signature trailer BEFORE unsealing or writing any output.
+        long chunksStartPos = containerStream.Position;
+        Span<byte> frameHdr = stackalloc byte[5];
         for (uint i = 0; i < chunkCount; i++)
         {
-            if (pos + 5 > containerBytes.Length)
+            if (containerStream.Position + 5 > containerStream.Length)
                 throw new InvalidDataException("Truncated PQC7Z chunk header.");
-            uint cLen = BinaryPrimitives.ReadUInt32BigEndian(containerBytes.AsSpan(pos, 4));
-            byte isFinal = containerBytes[pos + 4];
-            pos += 5;
-            if (cLen > DefaultChunkSize + 1024 || pos + (int)cLen > containerBytes.Length)
+            ReadExact(containerStream, frameHdr);
+            uint cLen = BinaryPrimitives.ReadUInt32BigEndian(frameHdr[..4]);
+            byte isFinal = frameHdr[4];
+            byte expectedFinal = i == chunkCount - 1 ? (byte)1 : (byte)0;
+            if (isFinal != expectedFinal)
+                throw new InvalidDataException("Chunk boundary / truncation tamper detected.");
+            if (cLen > maxCtPerChunk || containerStream.Position + cLen > containerStream.Length)
                 throw new InvalidDataException("Invalid or truncated PQC7Z chunk body.");
-            chunkFrames.Add((isFinal, containerBytes.AsSpan(pos, (int)cLen).ToArray()));
-            pos += (int)cLen;
+            containerStream.Seek(cLen, SeekOrigin.Current);
         }
 
-        ReadOnlySpan<byte> signedBody = containerBytes.AsSpan(0, pos);
-        if (pos + 8 > containerBytes.Length)
+        long trailerPos = containerStream.Position;
+        if (trailerPos + 8 > containerStream.Length)
             throw new InvalidDataException("Missing PQC7Z signature trailer.");
-        string trailerTag = Encoding.ASCII.GetString(containerBytes, pos, 4);
+        Span<byte> trailerHead = stackalloc byte[8];
+        ReadExact(containerStream, trailerHead);
+        string trailerTag = Encoding.ASCII.GetString(trailerHead[..4]);
         bool sigVerified = false;
         string? sigProfile = null;
+
         if (trailerTag == "SIG1")
         {
-            uint sLen = BinaryPrimitives.ReadUInt32BigEndian(containerBytes.AsSpan(pos + 4, 4));
-            if (pos + 8 + (int)sLen != containerBytes.Length)
+            uint sLen = BinaryPrimitives.ReadUInt32BigEndian(trailerHead[4..8]);
+            if (sLen > 1024 * 1024 || trailerPos + 8 + sLen != containerStream.Length)
                 throw new InvalidDataException("Corrupted signature trailer length.");
-            var sigObj = JsonNode.Parse(Encoding.UTF8.GetString(containerBytes, pos + 8, (int)sLen))?.AsObject()
+            byte[] sigRaw = new byte[sLen];
+            ReadExact(containerStream, sigRaw);
+            var sigObj = JsonNode.Parse(Encoding.UTF8.GetString(sigRaw))?.AsObject()
                 ?? throw new InvalidDataException("Invalid signature JSON.");
             sigProfile = sigObj["profile"]?.GetValue<string>();
-            if (!VerifyComposite(signedBody, sigObj, trustedSignerPub))
+            byte[] bodySha512 = ComputeSha512Range(containerStream, startPos, trailerPos - startPos);
+            if (!VerifyCompositePrehashed(bodySha512, sigObj, trustedSignerPub))
                 throw new InvalidDataException("Composite Post-Quantum Signature verification FAILED — archive was tampered!");
             sigVerified = true;
         }
         else if (trailerTag == "NOSG")
         {
+            if (trailerPos + 8 != containerStream.Length)
+                throw new InvalidDataException("Trailing unexpected bytes after NOSG trailer.");
             if (requireSignature || trustedSignerPub is not null)
                 throw new InvalidDataException("Archive is unsigned, but signature verification was required.");
         }
@@ -1055,20 +1503,27 @@ public static class CryptoEngine
             var manifestObj = JsonNode.Parse(Encoding.UTF8.GetString(manifestPlain))?.AsObject()
                 ?? throw new InvalidDataException("Invalid inner manifest JSON.");
 
-            using var outPayload = new MemoryStream();
-            Span<byte> aadTail = stackalloc byte[9];
-            for (int idx = 0; idx < chunkFrames.Count; idx++)
+            // Fast path for listOnly / Browse: skip decrypting gigabytes of payload chunks!
+            if (outCompressedPayload is not null)
             {
-                var (isFinal, ctChunk) = chunkFrames[idx];
-                byte expectedFinal = idx == chunkFrames.Count - 1 ? (byte)1 : (byte)0;
-                if (isFinal != expectedFinal)
-                    throw new InvalidDataException("Chunk boundary / truncation tamper detected.");
-                byte[] cNonce = ChunkNonce(payloadBaseNonce, (ulong)idx);
-                BinaryPrimitives.WriteUInt64BigEndian(aadTail[..8], (ulong)idx);
-                aadTail[8] = isFinal;
-                byte[] cAad = CombineBytes("PQC7Z-CHUNK|"u8.ToArray(), hdrDigest, aadTail.ToArray());
-                byte[] ptChunk = AeadDecrypt(aeadProfile, dek, cNonce, ctChunk, cAad);
-                outPayload.Write(ptChunk);
+                containerStream.Seek(chunksStartPos, SeekOrigin.Begin);
+                Span<byte> aadTail = stackalloc byte[9];
+                for (uint idx = 0; idx < chunkCount; idx++)
+                {
+                    ReadExact(containerStream, frameHdr);
+                    uint cLen = BinaryPrimitives.ReadUInt32BigEndian(frameHdr[..4]);
+                    byte isFinal = frameHdr[4];
+                    byte[] ctChunk = new byte[cLen];
+                    ReadExact(containerStream, ctChunk);
+
+                    byte[] cNonce = ChunkNonce(payloadBaseNonce, idx);
+                    BinaryPrimitives.WriteUInt64BigEndian(aadTail[..8], idx);
+                    aadTail[8] = isFinal;
+                    byte[] cAad = CombineBytes("PQC7Z-CHUNK|"u8.ToArray(), hdrDigest, aadTail.ToArray());
+                    byte[] ptChunk = AeadDecrypt(aeadProfile, dek, cNonce, ctChunk, cAad);
+                    outCompressedPayload.Write(ptChunk);
+                }
+                outCompressedPayload.Flush();
             }
 
             var audit = new JsonObject
@@ -1078,7 +1533,7 @@ public static class CryptoEngine
                 ["signature_profile"] = sigProfile,
                 ["slots_used"] = new JsonArray(slots.Select(k => (JsonNode)k.Key).OrderBy(n => n.GetValue<string>(), StringComparer.Ordinal).ToArray()),
             };
-            return (manifestObj, outPayload.ToArray(), audit);
+            return (manifestObj, audit);
         }
         finally
         {

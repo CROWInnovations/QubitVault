@@ -94,9 +94,18 @@ public sealed record ArchiveExtractResult(
 public static class CodecsAndVolumes
 {
     public static readonly string[] Codecs = ["ZSTD", "LZMA2", "BROTLI", "LZ4", "STORE"];
-    public const long MaxTotalExtractBytes = 2L * 1024 * 1024 * 1024; // 2 GiB streaming cap
-    public const int MaxParityArchiveBytes = 256 * 1024 * 1024;       // 256 MiB Reed-Solomon cap
-    public const int MaxSplitParts = 1000;
+    public const long MaxTotalExtractBytes = long.MaxValue;            // 64-bit unlimited disk streaming (like 7-Zip)
+    public const int MaxParityArchiveBytes = int.MaxValue;             // In-memory overload bound; disk streaming has NO cap
+    public const int MaxSplitParts = 99_999;
+    private const int IoBufSize = 256 * 1024;
+    private const long Fat32MaxSingleFileBytes = 4_294_967_295L;
+
+    public static readonly EnumerationOptions SafeRecursiveEnumOpts = new()
+    {
+        RecurseSubdirectories = true,
+        IgnoreInaccessible = true,
+        AttributesToSkip = FileAttributes.ReparsePoint,
+    };
 
     private static readonly HashSet<string> WindowsReservedNames = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -172,63 +181,75 @@ public static class CodecsAndVolumes
 
     public static byte[] CompressBytes(string codec, byte[] raw, int level = 6)
     {
+        using var inMs = new MemoryStream(raw, writable: false);
+        using var outMs = new MemoryStream();
+        CompressStream(codec, inMs, raw.LongLength, outMs, level);
+        return outMs.ToArray();
+    }
+
+    public static void CompressStream(string codec, Stream rawIn, long rawLength, Stream compOut, int level = 6)
+    {
         string c = (codec ?? "ZSTD").ToUpperInvariant();
         if (c is "LZMA" or "PPMD" or "BZIP2" or "DEFLATE")
         {
             if (c == "DEFLATE")
             {
-                using var ms = new MemoryStream();
-                using (var ds = new DeflateStream(ms, level >= 7 ? CompressionLevel.SmallestSize : CompressionLevel.Optimal, leaveOpen: true))
-                    ds.Write(raw);
-                return ms.ToArray();
+                using var ds = new DeflateStream(compOut, level >= 7 ? CompressionLevel.SmallestSize : CompressionLevel.Optimal, leaveOpen: true);
+                rawIn.CopyTo(ds, IoBufSize);
+                ds.Flush();
+                return;
             }
-            c = "LZMA2"; // Managed cross-platform high-ratio fallback inside .pqc7z containers
+            c = "LZMA2";
         }
         if (c == "STORE")
-            return raw.ToArray();
-
+        {
+            rawIn.CopyTo(compOut, IoBufSize);
+            return;
+        }
         if (c == "ZSTD")
         {
             int lvl = Math.Clamp(level, 1, 22);
-            using var comp = new Compressor(lvl);
-            return comp.Wrap(raw).ToArray();
+            using var zstd = new CompressionStream(compOut, lvl, 0, true);
+            rawIn.CopyTo(zstd, IoBufSize);
+            zstd.Flush();
+            return;
         }
         if (c == "BROTLI")
         {
             int q = Math.Clamp(level, 1, 11);
-            using var ms = new MemoryStream();
-            using (var bs = new BrotliStream(ms, (CompressionLevel)Math.Min(3, q), leaveOpen: true))
-                bs.Write(raw);
-            return ms.ToArray();
+            using var bs = new BrotliStream(compOut, (CompressionLevel)Math.Min(3, q), leaveOpen: true);
+            rawIn.CopyTo(bs, IoBufSize);
+            bs.Flush();
+            return;
         }
         if (c == "LZ4")
         {
             var lzLvl = level >= 9 ? LZ4Level.L09_HC : LZ4Level.L00_FAST;
-            using var ms = new MemoryStream();
-            using (var lzs = LZ4Stream.Encode(ms, lzLvl, leaveOpen: true))
-                lzs.Write(raw);
-            return ms.ToArray();
+            using var lzs = LZ4Stream.Encode(compOut, lzLvl, leaveOpen: true);
+            rawIn.CopyTo(lzs, IoBufSize);
+            lzs.Flush();
+            return;
         }
         if (c == "LZMA2")
         {
-            using var lzBody = new MemoryStream();
-            byte[] propBytes;
             var props = new LzmaEncoderProperties(eos: false, dictionary: 1 << Math.Clamp(18 + (level / 2), 18, 23));
-            using (var lzma = LzmaStream.Create(props, isLzma2: false, presetDictionary: null, outputStream: lzBody))
-            {
-                propBytes = lzma.Properties;
-                lzma.Write(raw, 0, raw.Length);
-            }
-            byte[] compBody = lzBody.ToArray();
-            using var ms = new MemoryStream(13 + propBytes.Length + compBody.Length);
-            ms.Write("LZ2F"u8);
+            byte[] propBytes;
+            using (var probe = LzmaStream.Create(props, isLzma2: false, presetDictionary: null, outputStream: Stream.Null))
+                propBytes = probe.Properties;
+
+            compOut.Write("LZ2F"u8);
             Span<byte> len8 = stackalloc byte[8];
-            BinaryPrimitives.WriteInt64BigEndian(len8, raw.Length);
-            ms.Write(len8);
-            ms.WriteByte((byte)propBytes.Length);
-            ms.Write(propBytes);
-            ms.Write(compBody);
-            return ms.ToArray();
+            BinaryPrimitives.WriteInt64BigEndian(len8, rawLength);
+            compOut.Write(len8);
+            compOut.WriteByte((byte)propBytes.Length);
+            compOut.Write(propBytes);
+
+            using (var lzma = LzmaStream.Create(props, isLzma2: false, presetDictionary: null, outputStream: new NonClosingStreamWrapper(compOut)))
+            {
+                rawIn.CopyTo(lzma, IoBufSize);
+                lzma.Flush();
+            }
+            return;
         }
         throw new ArgumentException($"Unsupported compression codec: {codec}");
     }
@@ -236,116 +257,191 @@ public static class CodecsAndVolumes
     public static byte[] DecompressBytes(string codec, byte[] compressed, long maxOutputBytes = MaxTotalExtractBytes)
     {
         ArgumentNullException.ThrowIfNull(compressed);
-        long cap = Math.Max(1024L, maxOutputBytes);
+        using var src = new MemoryStream(compressed, writable: false);
+        using var dst = new MemoryStream();
+        DecompressStream(codec, src, compressed.LongLength, dst, maxOutputBytes);
+        return dst.ToArray();
+    }
+
+    public static long DecompressStream(string codec, Stream compIn, long compLength, Stream rawOut, long maxOutputBytes = MaxTotalExtractBytes)
+    {
+        ArgumentNullException.ThrowIfNull(compIn);
+        ArgumentNullException.ThrowIfNull(rawOut);
+        long cap = maxOutputBytes <= 0 ? long.MaxValue : Math.Max(1024L, maxOutputBytes);
         string c = (codec ?? "ZSTD").ToUpperInvariant();
+
         if (c == "DEFLATE")
         {
-            using var src = new MemoryStream(compressed, writable: false);
-            using var ds = new DeflateStream(src, CompressionMode.Decompress);
-            return ReadBoundedStream(ds, cap, "DEFLATE");
+            using var ds = new DeflateStream(compIn, CompressionMode.Decompress, leaveOpen: true);
+            return CopyBoundedStream(ds, rawOut, cap, "DEFLATE");
         }
         if (c is "LZMA" or "PPMD" or "BZIP2")
             c = "LZMA2";
 
         if (c == "STORE")
         {
-            if (compressed.Length > cap)
+            if (compLength > cap)
                 throw new InvalidDataException($"STORE payload exceeds {cap}-byte safety cap.");
-            return compressed.ToArray();
+            return CopyBoundedStream(compIn, rawOut, cap, "STORE");
         }
         if (c == "ZSTD")
         {
-            using var src = new MemoryStream(compressed, writable: false);
-            using var dec = new DecompressionStream(src);
-            return ReadBoundedStream(dec, cap, "ZSTD");
+            using var dec = new DecompressionStream(compIn, 0, true);
+            return CopyBoundedStream(dec, rawOut, cap, "ZSTD");
         }
         if (c == "BROTLI")
         {
-            using var src = new MemoryStream(compressed, writable: false);
-            using var bs = new BrotliStream(src, CompressionMode.Decompress);
-            return ReadBoundedStream(bs, cap, "BROTLI");
+            using var bs = new BrotliStream(compIn, CompressionMode.Decompress, leaveOpen: true);
+            return CopyBoundedStream(bs, rawOut, cap, "BROTLI");
         }
         if (c == "LZ4")
         {
-            using var src = new MemoryStream(compressed, writable: false);
-            using var lzs = LZ4Stream.Decode(src);
-            return ReadBoundedStream(lzs, cap, "LZ4");
+            using var lzs = LZ4Stream.Decode(compIn, leaveOpen: true);
+            return CopyBoundedStream(lzs, rawOut, cap, "LZ4");
         }
         if (c == "LZMA2")
         {
-            if (compressed.Length >= 13 && compressed.AsSpan(0, 4).SequenceEqual("LZ2F"u8))
+            Span<byte> head = stackalloc byte[13];
+            int got = ReadUpTo(compIn, head);
+            if (got == 13 && head[..4].SequenceEqual("LZ2F"u8))
             {
-                long plainLen = BinaryPrimitives.ReadInt64BigEndian(compressed.AsSpan(4, 8));
+                long plainLen = BinaryPrimitives.ReadInt64BigEndian(head[4..12]);
                 if (plainLen < 0 || plainLen > cap)
                     throw new InvalidDataException($"LZMA2 stream exceeds {cap}-byte safety cap.");
-                int pLen = compressed[12];
-                if (13 + pLen > compressed.Length)
+                int pLen = head[12];
+                if (13L + pLen > compLength)
                     throw new InvalidDataException("Malformed LZMA2 property header.");
-                byte[] props = compressed.AsSpan(13, pLen).ToArray();
-                int bodyLen = compressed.Length - (13 + pLen);
-                using var src = new MemoryStream(compressed, 13 + pLen, bodyLen, writable: false);
-                using var lzma = LzmaStream.Create(props, src, bodyLen, plainLen);
-                byte[] res = ReadBoundedStream(lzma, cap, "LZMA2");
-                if (res.Length != plainLen)
+                byte[] props = new byte[pLen];
+                CryptoEngine.ReadExact(compIn, props);
+                long bodyLen = compLength - (13L + pLen);
+                using var lzma = LzmaStream.Create(props, new NonClosingStreamWrapper(compIn), bodyLen, plainLen);
+                long written = CopyBoundedStream(lzma, rawOut, cap, "LZMA2");
+                if (written != plainLen)
                     throw new InvalidDataException("Truncated LZMA2 compressed stream.");
-                return res;
+                return written;
             }
-            // Also support standard XZ-wrapped LZMA2 streams created by Python lzma (0xFD + "7zXZ\0")!
-            if (compressed.Length >= 6 && compressed[0] == 0xFD && compressed.AsSpan(1, 4).SequenceEqual("7zXZ"u8))
+            if (got >= 6 && head[0] == 0xFD && head[1..5].SequenceEqual("7zXZ"u8))
             {
-                using var src = new MemoryStream(compressed, writable: false);
-                using var xz = new SharpCompress.Compressors.Xz.XZStream(src);
-                return ReadBoundedStream(xz, cap, "XZ-LZMA2");
+                if (!compIn.CanSeek)
+                    throw new InvalidDataException("XZ-LZMA2 stream requires seekable input.");
+                compIn.Seek(-got, SeekOrigin.Current);
+                using var xz = new SharpCompress.Compressors.Xz.XZStream(new NonClosingStreamWrapper(compIn));
+                return CopyBoundedStream(xz, rawOut, cap, "XZ-LZMA2");
             }
             throw new InvalidDataException("Unrecognized LZMA2 stream framing.");
         }
         throw new ArgumentException($"Unsupported compression codec: {codec}");
     }
 
+    private static int ReadUpTo(Stream s, Span<byte> dst)
+    {
+        int total = 0;
+        while (total < dst.Length)
+        {
+            int n = s.Read(dst[total..]);
+            if (n <= 0) break;
+            total += n;
+        }
+        return total;
+    }
+
+    private static long CopyBoundedStream(Stream src, Stream dst, long cap, string label)
+    {
+        byte[] buf = new byte[IoBufSize];
+        long total = 0;
+        int read;
+        while ((read = src.Read(buf, 0, buf.Length)) > 0)
+        {
+            if (cap - total < read)
+                throw new InvalidDataException($"{label} stream exceeds {cap}-byte decompression safety cap.");
+            total += read;
+            dst.Write(buf, 0, read);
+        }
+        return total;
+    }
+
     private static byte[] ReadBoundedStream(Stream stream, long cap, string label)
     {
         using var outMs = new MemoryStream();
-        byte[] buf = new byte[64 * 1024];
-        long total = 0;
-        int read;
-        while ((read = stream.Read(buf, 0, buf.Length)) > 0)
-        {
-            total += read;
-            if (total > cap)
-                throw new InvalidDataException($"{label} stream exceeds {cap}-byte decompression bomb safety cap.");
-            outMs.Write(buf, 0, read);
-        }
+        CopyBoundedStream(stream, outMs, cap, label);
         return outMs.ToArray();
     }
 
-    // -------------------------------------------------------------------------
-    // Safe Input Packing (Refuses Symlinks & Duplicate Relative Paths)
-    // -------------------------------------------------------------------------
-
-    public static (JsonArray Entries, byte[] Blob) PackInputsToBlob(IReadOnlyList<string> inputPaths)
+    private static string CreateTempStagingPath(string targetDirOrFile, string prefix)
     {
-        var entries = new JsonArray();
-        var seenRelpaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        using var blob = new MemoryStream();
+        string? dir = Directory.Exists(targetDirOrFile) ? targetDirOrFile : Path.GetDirectoryName(Path.GetFullPath(targetDirOrFile));
+        if (!string.IsNullOrEmpty(dir))
+        {
+            try
+            {
+                Directory.CreateDirectory(dir);
+                return Path.Combine(dir, $".{prefix}_{Guid.NewGuid():N}.tmp");
+            }
+            catch { /* fallback to OS temp */ }
+        }
+        return Path.Combine(Path.GetTempPath(), $".{prefix}_{Guid.NewGuid():N}.tmp");
+    }
 
-        void RecordEntry(string rel, FileInfo fi)
+    private static void CheckFat32SingleFileLimit(string outputFilePath, long payloadBytes, long splitSizeBytes)
+    {
+        if (splitSizeBytes > 0 && splitSizeBytes <= Fat32MaxSingleFileBytes)
+            return;
+        if (payloadBytes <= Fat32MaxSingleFileBytes)
+            return;
+        try
+        {
+            string? root = Path.GetPathRoot(Path.GetFullPath(outputFilePath));
+            if (!string.IsNullOrEmpty(root))
+            {
+                var di = new DriveInfo(root);
+                if (di.IsReady && string.Equals(di.DriveFormat, "FAT32", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new IOException(
+                        $"Destination drive '{root}' is formatted as FAT32, which limits single files to 4 GB. " +
+                        "Either set 'Split size (MB)' (e.g., 2048 MB) or save to an exFAT/NTFS drive.");
+                }
+            }
+        }
+        catch (IOException) { throw; }
+        catch { /* non-local or virtual mount */ }
+    }
+
+    private static void EnsureSufficientDiskSpace(string destDirectory, long requiredBytes)
+    {
+        if (requiredBytes <= 0) return;
+        try
+        {
+            string full = Path.GetFullPath(destDirectory);
+            string? root = Path.GetPathRoot(full);
+            if (!string.IsNullOrEmpty(root))
+            {
+                var di = new DriveInfo(root);
+                if (di.IsReady && di.AvailableFreeSpace > 0 && requiredBytes > di.AvailableFreeSpace)
+                {
+                    throw new IOException(
+                        $"Insufficient free disk space on '{root}' (requires {requiredBytes:N0} bytes, available {di.AvailableFreeSpace:N0} bytes).");
+                }
+            }
+        }
+        catch (IOException) { throw; }
+        catch { /* network/virtual mount without DriveInfo quota */ }
+    }
+
+    // -------------------------------------------------------------------------
+    // Safe 64-Bit Streaming Input Packing (Refuses Symlinks & Duplicate Paths)
+    // -------------------------------------------------------------------------
+
+    public static List<(string RelPath, FileInfo Info)> CollectInputFileList(IReadOnlyList<string> inputPaths)
+    {
+        var collected = new List<(string RelPath, FileInfo Info)>();
+        var seenRelpaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddCandidate(string rel, FileInfo fi)
         {
             string normRel = rel.Replace('\\', '/');
             if (!seenRelpaths.Add(normRel))
                 throw new ArgumentException($"Duplicate relative path '{normRel}' in input selection — place identically named files inside distinct parent folders.");
-            byte[] data = File.ReadAllBytes(fi.FullName);
-            var dig = CryptoEngine.ComputeDualDigest(data);
-            long offset = blob.Length;
-            blob.Write(data);
-            entries.Add(new JsonObject
-            {
-                ["relpath"] = normRel,
-                ["size"] = (long)data.Length,
-                ["offset"] = offset,
-                ["mtime_utc"] = fi.LastWriteTimeUtc.ToString("O"),
-                ["sha384"] = dig.Sha384,
-                ["blake3"] = dig.Blake3,
-            });
+            collected.Add((normRel, fi));
         }
 
         foreach (string rawIn in inputPaths)
@@ -356,7 +452,7 @@ public static class CodecsAndVolumes
                 var fi = new FileInfo(full);
                 if (fi.LinkTarget is not null)
                     throw new ArgumentException($"Refusing symlink input for safety: {full}");
-                RecordEntry(fi.Name, fi);
+                AddCandidate(fi.Name, fi);
             }
             else if (Directory.Exists(full))
             {
@@ -364,13 +460,13 @@ public static class CodecsAndVolumes
                 if (di.LinkTarget is not null)
                     throw new ArgumentException($"Refusing symlink directory input: {full}");
                 string baseParent = di.Parent?.FullName ?? di.FullName;
-                foreach (string childPath in Directory.EnumerateFiles(full, "*", SearchOption.AllDirectories).OrderBy(p => p, StringComparer.Ordinal))
+                foreach (string childPath in Directory.EnumerateFiles(full, "*", SafeRecursiveEnumOpts).OrderBy(p => p, StringComparer.Ordinal))
                 {
                     var cfi = new FileInfo(childPath);
                     if (cfi.LinkTarget is not null)
                         continue;
                     string rel = Path.GetRelativePath(baseParent, cfi.FullName).Replace('\\', '/');
-                    RecordEntry(rel, cfi);
+                    AddCandidate(rel, cfi);
                 }
             }
             else
@@ -379,89 +475,247 @@ public static class CodecsAndVolumes
             }
         }
 
-        if (entries.Count == 0)
+        if (collected.Count == 0)
             throw new ArgumentException("No regular files found in the selected input path(s).");
+        return collected;
+    }
+
+    public static (JsonArray Entries, long TotalBytes, DualDigest BlobDigests) PackInputsToStream(
+        IReadOnlyList<string> inputPaths,
+        Stream blobOut)
+    {
+        var files = CollectInputFileList(inputPaths);
+        var entries = new JsonArray();
+        bool singleFile = files.Count == 1;
+        using var blobSha384 = singleFile ? null : IncrementalHash.CreateHash(HashAlgorithmName.SHA384);
+        var blobB3 = singleFile ? null : new Org.BouncyCastle.Crypto.Digests.Blake3Digest(256);
+        byte[] buf = new byte[IoBufSize];
+        long currentOffset = 0;
+        DualDigest? singleDig = null;
+
+        foreach (var (normRel, fi) in files)
+        {
+            using var fileSha384 = IncrementalHash.CreateHash(HashAlgorithmName.SHA384);
+            var fileB3 = new Org.BouncyCastle.Crypto.Digests.Blake3Digest(256);
+            long fileLen = 0;
+
+            using (var fs = new FileStream(fi.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, IoBufSize, FileOptions.SequentialScan))
+            {
+                int read;
+                while ((read = fs.Read(buf, 0, buf.Length)) > 0)
+                {
+                    blobOut.Write(buf, 0, read);
+                    ReadOnlySpan<byte> span = buf.AsSpan(0, read);
+                    fileSha384.AppendData(span);
+                    fileB3.BlockUpdate(buf, 0, read);
+                    if (!singleFile)
+                    {
+                        blobSha384!.AppendData(span);
+                        blobB3!.BlockUpdate(buf, 0, read);
+                    }
+                    fileLen += read;
+                }
+            }
+
+            byte[] fB3Out = new byte[32];
+            fileB3.DoFinal(fB3Out, 0);
+            string fShaHex = Convert.ToHexStringLower(fileSha384.GetHashAndReset());
+            string fB3Hex = Convert.ToHexStringLower(fB3Out);
+            if (singleFile)
+                singleDig = new DualDigest(fShaHex, fB3Hex);
+
+            entries.Add(new JsonObject
+            {
+                ["relpath"] = normRel,
+                ["size"] = fileLen,
+                ["offset"] = currentOffset,
+                ["mtime_utc"] = fi.LastWriteTimeUtc.ToString("O"),
+                ["sha384"] = fShaHex,
+                ["blake3"] = fB3Hex,
+            });
+            currentOffset += fileLen;
+        }
+
+        blobOut.Flush();
+        if (singleFile && singleDig is not null)
+            return (entries, currentOffset, singleDig);
+
+        byte[] bB3Out = new byte[32];
+        blobB3!.DoFinal(bB3Out, 0);
+        var blobDig = new DualDigest(
+            Convert.ToHexStringLower(blobSha384!.GetHashAndReset()),
+            Convert.ToHexStringLower(bB3Out));
+        return (entries, currentOffset, blobDig);
+    }
+
+    public static (JsonArray Entries, byte[] Blob) PackInputsToBlob(IReadOnlyList<string> inputPaths)
+    {
+        using var blob = new MemoryStream();
+        var (entries, _, _) = PackInputsToStream(inputPaths, blob);
         return (entries, blob.ToArray());
     }
 
     // -------------------------------------------------------------------------
-    // Pure Cross-Platform GF(2^8) Reed-Solomon Recovery Parity (.par)
+    // Pure Cross-Platform 64-Bit Streaming GF(2^8) Reed-Solomon Parity (.par)
     // -------------------------------------------------------------------------
 
     public static void GenerateParityFile(byte[] containerBytes, string parityPath, int nsym = 32)
     {
-        if (containerBytes.Length > MaxParityArchiveBytes)
-            throw new ArgumentException($"Parity encoding capped at {MaxParityArchiveBytes} bytes.");
         if (nsym < 8 || nsym > 64 || (nsym % 2) != 0)
             throw new ArgumentException("Reed-Solomon nsym must be an even integer in 8..64.");
 
-        byte[] encoded = ReedSolomonGf256.EncodeBlocks(containerBytes, nsym);
         var dig = CryptoEngine.ComputeDualDigest(containerBytes);
         var meta = new JsonObject
         {
             ["v"] = 1,
             ["engine"] = "PQC7Z-RS256-CS",
-            ["orig_len"] = containerBytes.Length,
+            ["orig_len"] = (long)containerBytes.Length,
             ["nsym"] = nsym,
             ["orig_digests"] = new JsonObject { ["sha384"] = dig.Sha384, ["blake3"] = dig.Blake3 },
         };
         byte[] hdr = CryptoEngine.CanonicalJsonBytes(meta);
-        using var ms = new MemoryStream();
-        ms.Write("PQCPAR1\x00"u8);
-        Span<byte> u32 = stackalloc byte[4];
-        BinaryPrimitives.WriteUInt32BigEndian(u32, (uint)hdr.Length);
-        ms.Write(u32);
-        ms.Write(hdr);
-        ms.Write(encoded);
-        AtomicWrite(parityPath, ms.ToArray());
+        using var inMs = new MemoryStream(containerBytes, writable: false);
+        string tmpPar = CreateTempStagingPath(parityPath, "pqcpar");
+        try
+        {
+            using (var outFs = new FileStream(tmpPar, FileMode.CreateNew, FileAccess.Write, FileShare.None, IoBufSize))
+            {
+                outFs.Write("PQCPAR1\x00"u8);
+                Span<byte> u32 = stackalloc byte[4];
+                BinaryPrimitives.WriteUInt32BigEndian(u32, (uint)hdr.Length);
+                outFs.Write(u32);
+                outFs.Write(hdr);
+                ReedSolomonGf256.EncodeStream(inMs, outFs, nsym);
+                outFs.Flush(flushToDisk: true);
+            }
+            File.Move(tmpPar, Path.GetFullPath(parityPath), overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmpPar)) File.Delete(tmpPar); } catch { }
+            throw;
+        }
+    }
+
+    public static void GenerateParityFileFromDisk(string containerFilePath, string parityPath, DualDigest? knownDigests = null, int nsym = 32)
+    {
+        if (nsym < 8 || nsym > 64 || (nsym % 2) != 0)
+            throw new ArgumentException("Reed-Solomon nsym must be an even integer in 8..64.");
+
+        string fullIn = Path.GetFullPath(containerFilePath);
+        using var inFs = new FileStream(fullIn, FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.SequentialScan);
+        long origLen = inFs.Length;
+        DualDigest dig = knownDigests ?? CryptoEngine.ComputeDualDigestStream(inFs);
+        inFs.Seek(0, SeekOrigin.Begin);
+
+        var meta = new JsonObject
+        {
+            ["v"] = 1,
+            ["engine"] = "PQC7Z-RS256-CS",
+            ["orig_len"] = origLen,
+            ["nsym"] = nsym,
+            ["orig_digests"] = new JsonObject { ["sha384"] = dig.Sha384, ["blake3"] = dig.Blake3 },
+        };
+        byte[] hdr = CryptoEngine.CanonicalJsonBytes(meta);
+        string tmpPar = CreateTempStagingPath(parityPath, "pqcpar");
+        try
+        {
+            using (var outFs = new FileStream(tmpPar, FileMode.CreateNew, FileAccess.Write, FileShare.None, IoBufSize))
+            {
+                outFs.Write("PQCPAR1\x00"u8);
+                Span<byte> u32 = stackalloc byte[4];
+                BinaryPrimitives.WriteUInt32BigEndian(u32, (uint)hdr.Length);
+                outFs.Write(u32);
+                outFs.Write(hdr);
+                ReedSolomonGf256.EncodeStream(inFs, outFs, nsym);
+                outFs.Flush(flushToDisk: true);
+            }
+            File.Move(tmpPar, Path.GetFullPath(parityPath), overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmpPar)) File.Delete(tmpPar); } catch { }
+            throw;
+        }
+    }
+
+    public static long RepairFileWithParityOnDisk(string corruptedFilePath, string parityPath)
+    {
+        string fullData = Path.GetFullPath(corruptedFilePath);
+        string fullPar = Path.GetFullPath(parityPath);
+        using var parFs = new FileStream(fullPar, FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.SequentialScan);
+        if (parFs.Length < 16)
+            throw new InvalidDataException("Invalid PQC-7Zip parity file.");
+
+        Span<byte> magicAndLen = stackalloc byte[12];
+        CryptoEngine.ReadExact(parFs, magicAndLen);
+        if (!magicAndLen[..8].SequenceEqual("PQCPAR1\x00"u8))
+            throw new InvalidDataException("Invalid PQC-7Zip parity file.");
+        uint hlen = BinaryPrimitives.ReadUInt32BigEndian(magicAndLen[8..12]);
+        if (hlen == 0 || hlen > 65536 || 12L + hlen > parFs.Length)
+            throw new InvalidDataException("Malformed parity header length.");
+        byte[] hdrBytes = new byte[hlen];
+        CryptoEngine.ReadExact(parFs, hdrBytes);
+        var meta = JsonNode.Parse(Encoding.UTF8.GetString(hdrBytes))?.AsObject()
+            ?? throw new InvalidDataException("Malformed QZip parity metadata JSON.");
+
+        int nsym = meta["nsym"]?.GetValue<int>() ?? -1;
+        long origLen = JsonInt64(meta["orig_len"]);
+        if (nsym < 8 || nsym > 64)
+            throw new InvalidDataException($"Invalid Reed-Solomon nsym ({nsym}); must be in 8..64.");
+        if (origLen < 0)
+            throw new InvalidDataException($"Invalid parity orig_len ({origLen}).");
+
+        int dataPerBlock = 255 - nsym;
+        long expectedBlocks = origLen > 0 ? (origLen + dataPerBlock - 1) / dataPerBlock : 0;
+        long expectedEncLen = origLen + (expectedBlocks * nsym);
+        if (parFs.Length - parFs.Position != expectedEncLen)
+            throw new InvalidDataException("Parity codeword stream length mismatch.");
+
+        string tmpHealed = CreateTempStagingPath(fullData, "healed");
+        try
+        {
+            using (var badFs = File.Exists(fullData)
+                ? new FileStream(fullData, FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.SequentialScan)
+                : null)
+            using (var outFs = new FileStream(tmpHealed, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, IoBufSize))
+            {
+                Stream? overlay = (badFs is not null && badFs.Length == origLen) ? badFs : null;
+                ReedSolomonGf256.DecodeStream(parFs, overlay, outFs, origLen, nsym);
+                outFs.Flush(flushToDisk: true);
+                outFs.Seek(0, SeekOrigin.Begin);
+                var dig = CryptoEngine.ComputeDualDigestStream(outFs);
+                var origDig = meta["orig_digests"]?.AsObject();
+                if (dig.Sha384 != origDig?["sha384"]?.GetValue<string>() || dig.Blake3 != origDig?["blake3"]?.GetValue<string>())
+                    throw new InvalidDataException("Corruption exceeded Reed-Solomon parity recovery capacity.");
+            }
+            File.Move(tmpHealed, fullData, overwrite: true);
+            return origLen;
+        }
+        catch
+        {
+            try { if (File.Exists(tmpHealed)) File.Delete(tmpHealed); } catch { }
+            throw;
+        }
     }
 
     public static byte[] RepairWithParityFile(byte[] corruptedBytes, string parityPath)
     {
-        byte[] raw = File.ReadAllBytes(parityPath);
-        if (raw.Length < 16 || !raw.AsSpan(0, 8).SequenceEqual("PQCPAR1\x00"u8))
-            throw new InvalidDataException("Invalid PQC-7Zip parity file.");
-        uint hlen = BinaryPrimitives.ReadUInt32BigEndian(raw.AsSpan(8, 4));
-        if (hlen == 0 || hlen > 65536 || 12 + (int)hlen > raw.Length)
-            throw new InvalidDataException("Malformed parity header length.");
-        var meta = JsonNode.Parse(Encoding.UTF8.GetString(raw, 12, (int)hlen))?.AsObject()
-            ?? throw new InvalidDataException("Malformed QZip parity metadata JSON.");
-        int nsym = meta["nsym"]?.GetValue<int>() ?? -1;
-        int origLen = meta["orig_len"]?.GetValue<int>() ?? -1;
-        if (nsym < 8 || nsym > 64)
-            throw new InvalidDataException($"Invalid Reed-Solomon nsym ({nsym}); must be in 8..64.");
-        if (origLen < 0 || origLen > MaxParityArchiveBytes)
-            throw new InvalidDataException($"Invalid parity orig_len ({origLen}).");
-
-        int dataPerBlock = 255 - nsym;
-        int expectedBlocks = origLen > 0 ? (int)Math.Ceiling((double)origLen / dataPerBlock) : 0;
-        int expectedEncLen = origLen + (expectedBlocks * nsym);
-        byte[] encodedRef = raw.AsSpan(12 + (int)hlen).ToArray();
-        if (encodedRef.Length != expectedEncLen)
-            throw new InvalidDataException("Parity codeword stream length mismatch.");
-
-        if (corruptedBytes.Length == origLen && origLen > 0)
+        string tmp = CreateTempStagingPath(parityPath, "memheal");
+        try
         {
-            int inOff = 0, codeOff = 0;
-            while (inOff < origLen)
-            {
-                int take = Math.Min(dataPerBlock, origLen - inOff);
-                Buffer.BlockCopy(corruptedBytes, inOff, encodedRef, codeOff, take);
-                inOff += take;
-                codeOff += take + nsym;
-            }
+            File.WriteAllBytes(tmp, corruptedBytes);
+            _ = RepairFileWithParityOnDisk(tmp, parityPath);
+            return File.ReadAllBytes(tmp);
         }
-
-        byte[] repaired = ReedSolomonGf256.DecodeBlocks(encodedRef, origLen, nsym);
-        var dig = CryptoEngine.ComputeDualDigest(repaired);
-        var origDig = meta["orig_digests"]?.AsObject();
-        if (dig.Sha384 != origDig?["sha384"]?.GetValue<string>() || dig.Blake3 != origDig?["blake3"]?.GetValue<string>())
-            throw new InvalidDataException("Corruption exceeded Reed-Solomon parity recovery capacity.");
-        return repaired;
+        finally
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+        }
     }
 
     // -------------------------------------------------------------------------
-    // Split Multi-Volume Archive Create & Extract + Cross-Platform Legacy 7z/Zip
+    // 64-Bit Streaming Archive Create & Extract (Unlimited File/Archive Sizes!)
     // -------------------------------------------------------------------------
 
     public static ArchiveCreateResult CreatePqc7zArchive(
@@ -473,101 +727,193 @@ public static class CodecsAndVolumes
         long splitSizeBytes = 0,
         bool createParity = false)
     {
-        var (entries, rawBlob) = PackInputsToBlob(inputPaths);
-        string effectiveCodec = level <= 0 ? "STORE" : codec.ToUpperInvariant();
-        byte[] compressed = CompressBytes(effectiveCodec, rawBlob, level);
-        var blobDig = CryptoEngine.ComputeDualDigest(rawBlob);
-        var manifest = new JsonObject
-        {
-            ["v"] = 1,
-            ["created_at_utc"] = DateTime.UtcNow.ToString("O"),
-            ["codec"] = effectiveCodec,
-            ["compression_level"] = level,
-            ["uncompressed_total_bytes"] = rawBlob.Length,
-            ["compressed_total_bytes"] = compressed.Length,
-            ["blob_digests"] = new JsonObject { ["sha384"] = blobDig.Sha384, ["blake3"] = blobDig.Blake3 },
-            ["files"] = entries,
-        };
-
-        byte[] sealedBytes = CryptoEngine.SealPqc7zContainer(manifest, compressed, secOpts);
         string outFull = Path.GetFullPath(outputArchive);
-        var parts = new List<string>();
+        string outDir = Path.GetDirectoryName(outFull) ?? ".";
+        Directory.CreateDirectory(outDir);
 
-        if (splitSizeBytes > 0 && sealedBytes.Length > splitSizeBytes)
+        string tmpRaw = CreateTempStagingPath(outFull, "qz_raw");
+        string tmpComp = CreateTempStagingPath(outFull, "qz_comp");
+        string tmpSealed = CreateTempStagingPath(outFull, "qz_seal");
+
+        try
         {
-            long numParts = (long)Math.Ceiling((double)sealedBytes.Length / splitSizeBytes);
-            if (numParts > MaxSplitParts)
-                throw new ArgumentException($"Split archive would exceed {MaxSplitParts}-volume safety limit.");
-            int idx = 1;
-            for (int off = 0; off < sealedBytes.Length; off += (int)splitSizeBytes)
+            JsonArray entries;
+            long uncompressedLen;
+            DualDigest blobDig;
+            using (var rawFs = new FileStream(tmpRaw, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, IoBufSize))
             {
-                int take = (int)Math.Min(splitSizeBytes, sealedBytes.Length - off);
-                string partPath = $"{outFull}.part{idx:D3}";
-                AtomicWrite(partPath, sealedBytes.AsSpan(off, take));
-                parts.Add(partPath);
-                idx++;
+                (entries, uncompressedLen, blobDig) = PackInputsToStream(inputPaths, rawFs);
             }
+
+            CheckFat32SingleFileLimit(outFull, uncompressedLen, splitSizeBytes);
+
+            string effectiveCodec = level <= 0 ? "STORE" : codec.ToUpperInvariant();
+            long compressedLen;
+            using (var rawRead = new FileStream(tmpRaw, FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.SequentialScan))
+            using (var compFs = new FileStream(tmpComp, FileMode.CreateNew, FileAccess.Write, FileShare.None, IoBufSize))
+            {
+                CompressStream(effectiveCodec, rawRead, uncompressedLen, compFs, level);
+                compFs.Flush();
+                compressedLen = compFs.Length;
+            }
+            try { File.Delete(tmpRaw); } catch { }
+
+            var manifest = new JsonObject
+            {
+                ["v"] = 1,
+                ["created_at_utc"] = DateTime.UtcNow.ToString("O"),
+                ["codec"] = effectiveCodec,
+                ["compression_level"] = level,
+                ["uncompressed_total_bytes"] = uncompressedLen,
+                ["compressed_total_bytes"] = compressedLen,
+                ["blob_digests"] = new JsonObject { ["sha384"] = blobDig.Sha384, ["blake3"] = blobDig.Blake3 },
+                ["files"] = entries,
+            };
+
+            long sealedLen;
+            DualDigest containerDigests;
+            using (var compRead = new FileStream(tmpComp, FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.SequentialScan))
+            using (var sealFs = new FileStream(tmpSealed, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, IoBufSize))
+            {
+                CryptoEngine.SealPqc7zContainerStream(manifest, compRead, sealFs, secOpts);
+                sealedLen = sealFs.Length;
+                sealFs.Seek(0, SeekOrigin.Begin);
+                containerDigests = CryptoEngine.ComputeDualDigestStream(sealFs);
+            }
+            try { File.Delete(tmpComp); } catch { }
+
+            CheckFat32SingleFileLimit(outFull, sealedLen, splitSizeBytes);
+
+            string? parityFile = null;
+            if (createParity)
+            {
+                parityFile = $"{outFull}.par";
+                GenerateParityFileFromDisk(tmpSealed, parityFile, containerDigests);
+            }
+
+            var parts = new List<string>();
+            if (splitSizeBytes > 0 && sealedLen > splitSizeBytes)
+            {
+                long numParts = (sealedLen + splitSizeBytes - 1) / splitSizeBytes;
+                if (numParts > MaxSplitParts)
+                    throw new ArgumentException($"Split archive would exceed {MaxSplitParts}-volume safety limit.");
+
+                int padWidth = numParts >= 10_000 ? 5 : (numParts >= 1000 ? 4 : 3);
+                byte[] copyBuf = new byte[IoBufSize];
+                using (var sealRead = new FileStream(tmpSealed, FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.SequentialScan))
+                {
+                    for (long idx = 1; idx <= numParts; idx++)
+                    {
+                        string partPath = $"{outFull}.part{idx.ToString($"D{padWidth}")}";
+                        string partTmp = CreateTempStagingPath(partPath, $"part{idx}");
+                        long rem = Math.Min(splitSizeBytes, sealedLen - sealRead.Position);
+                        try
+                        {
+                            using (var partFs = new FileStream(partTmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, IoBufSize))
+                            {
+                                while (rem > 0)
+                                {
+                                    int take = (int)Math.Min(copyBuf.Length, rem);
+                                    int got = sealRead.Read(copyBuf, 0, take);
+                                    if (got <= 0) break;
+                                    partFs.Write(copyBuf, 0, got);
+                                    rem -= got;
+                                }
+                                partFs.Flush(flushToDisk: true);
+                            }
+                            File.Move(partTmp, partPath, overwrite: true);
+                            parts.Add(partPath);
+                        }
+                        catch
+                        {
+                            try { if (File.Exists(partTmp)) File.Delete(partTmp); } catch { }
+                            throw;
+                        }
+                    }
+                }
+                try { File.Delete(tmpSealed); } catch { }
+            }
+            else
+            {
+                File.Move(tmpSealed, outFull, overwrite: true);
+                parts.Add(outFull);
+            }
+
+            return new ArchiveCreateResult(
+                parts,
+                sealedLen,
+                entries.Count,
+                uncompressedLen,
+                compressedLen,
+                effectiveCodec,
+                containerDigests,
+                parityFile);
         }
-        else
+        finally
         {
-            AtomicWrite(outFull, sealedBytes);
-            parts.Add(outFull);
+            try { if (File.Exists(tmpRaw)) File.Delete(tmpRaw); } catch { }
+            try { if (File.Exists(tmpComp)) File.Delete(tmpComp); } catch { }
+            try { if (File.Exists(tmpSealed)) File.Delete(tmpSealed); } catch { }
+        }
+    }
+
+    public static IReadOnlyList<string> ResolveSplitOrSingleParts(string archiveOrFirstPart)
+    {
+        string full = Path.GetFullPath(archiveOrFirstPart);
+        string name = Path.GetFileName(full);
+        var m = Regex.Match(name, @"^(.+)\.part(\d{3,5})$", RegexOptions.IgnoreCase);
+        if (m.Success)
+        {
+            string baseName = m.Groups[1].Value;
+            int padWidth = m.Groups[2].Value.Length;
+            string dir = Path.GetDirectoryName(full) ?? ".";
+            var parts = new List<string>();
+            for (int idx = 1; idx <= MaxSplitParts; idx++)
+            {
+                string cand = Path.Combine(dir, $"{baseName}.part{idx.ToString($"D{padWidth}")}");
+                if (!File.Exists(cand))
+                    break;
+                parts.Add(cand);
+            }
+            if (parts.Count == 0)
+                throw new FileNotFoundException($"Split archive parts not found for {full}");
+            return parts;
         }
 
-        string? parityFile = null;
-        if (createParity)
-        {
-            parityFile = $"{outFull}.par";
-            GenerateParityFile(sealedBytes, parityFile);
-        }
+        if (File.Exists(full))
+            return [full];
 
-        return new ArchiveCreateResult(
-            parts,
-            sealedBytes.Length,
-            entries.Count,
-            rawBlob.Length,
-            compressed.Length,
-            effectiveCodec,
-            CryptoEngine.ComputeDualDigest(sealedBytes),
-            parityFile);
+        foreach (string p1 in new[] { $"{full}.part001", $"{full}.part0001", $"{full}.part00001" })
+        {
+            if (File.Exists(p1))
+                return ResolveSplitOrSingleParts(p1);
+        }
+        throw new FileNotFoundException($"Archive not found: {archiveOrFirstPart}");
+    }
+
+    public static Stream OpenContainerReadStream(string archiveOrFirstPart)
+    {
+        var parts = ResolveSplitOrSingleParts(archiveOrFirstPart);
+        if (parts.Count == 1)
+            return new FileStream(parts[0], FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.RandomAccess);
+        return new ConcatenatedReadStream(parts);
+    }
+
+    public static JsonObject InspectQZipHeaderSlots(string archiveOrFirstPart)
+    {
+        using var stream = OpenContainerReadStream(archiveOrFirstPart);
+        var hdr = CryptoEngine.InspectPqc7zPublicHeader(stream);
+        return hdr["slots"]?.AsObject() ?? new JsonObject();
     }
 
     public static byte[] LoadContainerAssemblingSplits(string archiveOrFirstPart)
     {
-        string full = Path.GetFullPath(archiveOrFirstPart);
-        string name = Path.GetFileName(full);
-        if (Regex.IsMatch(name, @"\.part\d{3}$", RegexOptions.IgnoreCase))
-        {
-            string baseName = name[..^8];
-            string dir = Path.GetDirectoryName(full) ?? ".";
-            using var ms = new MemoryStream();
-            for (int idx = 1; idx <= MaxSplitParts; idx++)
-            {
-                string cand = Path.Combine(dir, $"{baseName}.part{idx:D3}");
-                if (!File.Exists(cand))
-                    break;
-                byte[] chunk = File.ReadAllBytes(cand);
-                if (ms.Length + chunk.Length > MaxTotalExtractBytes)
-                    throw new InvalidDataException("Assembled split volumes exceed maximum container size cap.");
-                ms.Write(chunk);
-            }
-            if (ms.Length == 0)
-                throw new FileNotFoundException($"Split archive parts not found for {full}");
-            return ms.ToArray();
-        }
-
-        if (File.Exists(full))
-        {
-            var fi = new FileInfo(full);
-            if (fi.Length > MaxTotalExtractBytes)
-                throw new InvalidDataException("Archive file exceeds maximum container size cap.");
-            return File.ReadAllBytes(full);
-        }
-
-        string part1 = $"{full}.part001";
-        if (File.Exists(part1))
-            return LoadContainerAssemblingSplits(part1);
-        throw new FileNotFoundException($"Archive not found: {archiveOrFirstPart}");
+        using var s = OpenContainerReadStream(archiveOrFirstPart);
+        if (s.Length > int.MaxValue - 64)
+            throw new InvalidOperationException("Archive is larger than 2 GB; use streaming OpenContainerReadStream / UnsealPqc7zContainerStream instead of in-memory byte[].");
+        byte[] all = new byte[s.Length];
+        CryptoEngine.ReadExact(s, all);
+        return all;
     }
 
     public static ArchiveExtractResult ExtractPqc7zArchive(
@@ -581,44 +927,251 @@ public static class CodecsAndVolumes
         bool requireSignature = false,
         bool listOnly = false)
     {
-        byte[] container = LoadContainerAssemblingSplits(archivePath);
-        var (manifest, compressed, audit) = CryptoEngine.UnsealPqc7zContainer(
-            container, passphrase, recipientKemPriv, hardwareKemPriv, extraFactorSecret, trustedSignerPub, requireSignature);
-
         if (listOnly)
-            return new ArchiveExtractResult(manifest, audit, []);
-
-        string codec = manifest["codec"]?.GetValue<string>() ?? "ZSTD";
-        byte[] rawBlob = DecompressBytes(codec, compressed);
-        var blobDig = CryptoEngine.ComputeDualDigest(rawBlob);
-        var expDig = manifest["blob_digests"]?.AsObject();
-        if (blobDig.Sha384 != expDig?["sha384"]?.GetValue<string>() || blobDig.Blake3 != expDig?["blake3"]?.GetValue<string>())
-            throw new InvalidDataException("Inner uncompressed payload SHA-384/BLAKE3 digest mismatch!");
-
-        string destRoot = Path.GetFullPath(outputDir);
-        Directory.CreateDirectory(destRoot);
-        var extracted = new List<string>();
-        var filesArr = manifest["files"]?.AsArray() ?? [];
-
-        foreach (var node in filesArr)
         {
-            var f = node!.AsObject();
-            string rel = f["relpath"]!.GetValue<string>();
-            string target = SanitizeAndResolveExtractPath(destRoot, rel);
-            long off = JsonInt64(f["offset"]);
-            long sz = JsonInt64(f["size"]);
-            if (off < 0 || sz < 0 || off + sz > rawBlob.Length)
-                throw new InvalidDataException($"Out-of-bounds file slice in manifest: {rel}");
-            ReadOnlySpan<byte> slice = rawBlob.AsSpan((int)off, (int)sz);
-            var fDig = CryptoEngine.ComputeDualDigest(slice);
-            if (fDig.Sha384 != f["sha384"]?.GetValue<string>() || fDig.Blake3 != f["blake3"]?.GetValue<string>())
-                throw new InvalidDataException($"Per-file SHA-384/BLAKE3 integrity failure on {rel}");
-            AtomicWrite(target, slice);
-            RestoreSavedMtimeUtc(target, f["mtime_utc"]?.GetValue<string>());
-            extracted.Add(target);
+            using var listStream = OpenContainerReadStream(archivePath);
+            var (listManifest, listAudit) = CryptoEngine.UnsealPqc7zContainerStream(
+                listStream, null, passphrase, recipientKemPriv, hardwareKemPriv, extraFactorSecret, trustedSignerPub, requireSignature);
+            return new ArchiveExtractResult(listManifest, listAudit, []);
         }
 
-        return new ArchiveExtractResult(manifest, audit, extracted);
+        return ExtractArchiveCoreStreaming(
+            archivePath,
+            outputDir,
+            passphrase,
+            recipientKemPriv,
+            hardwareKemPriv,
+            extraFactorSecret,
+            ExtractPathMode.FullPathnames,
+            ExtractOverwriteMode.OverwriteExisting,
+            trustedSignerPub,
+            requireSignature);
+    }
+
+    private static ArchiveExtractResult ExtractArchiveCoreStreaming(
+        string archivePath,
+        string outputDir,
+        string? passphrase,
+        JsonObject? recipientKemPriv,
+        JsonObject? hardwareKemPriv,
+        byte[]? extraFactorSecret,
+        ExtractPathMode pathMode,
+        ExtractOverwriteMode overwriteMode,
+        JsonObject? trustedSignerPub,
+        bool requireSignature)
+    {
+        string destRoot = Path.GetFullPath(outputDir);
+        Directory.CreateDirectory(destRoot);
+
+        string tmpComp = CreateTempStagingPath(destRoot, "qz_ext_comp");
+        string tmpRaw = CreateTempStagingPath(destRoot, "qz_ext_raw");
+
+        try
+        {
+            JsonObject manifest;
+            JsonObject audit;
+            long compLen;
+
+            using (var containerStream = OpenContainerReadStream(archivePath))
+            using (var compFs = new FileStream(tmpComp, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, IoBufSize))
+            {
+                (manifest, audit) = CryptoEngine.UnsealPqc7zContainerStream(
+                    containerStream,
+                    compFs,
+                    passphrase,
+                    recipientKemPriv,
+                    hardwareKemPriv,
+                    extraFactorSecret,
+                    trustedSignerPub,
+                    requireSignature || trustedSignerPub is not null);
+                compLen = compFs.Length;
+            }
+
+            long declaredUncomp = JsonInt64(manifest["uncompressed_total_bytes"]);
+            EnsureSufficientDiskSpace(destRoot, declaredUncomp);
+
+            string codec = manifest["codec"]?.GetValue<string>() ?? "ZSTD";
+            var expDig = manifest["blob_digests"]?.AsObject();
+            var filesArr = manifest["files"]?.AsArray() ?? [];
+
+            // Fast single-pass direct streaming path when archive holds 1 file (zero intermediate tmpRaw copy & single hash pass!)
+            if (filesArr.Count == 1)
+            {
+                var f = filesArr[0]!.AsObject();
+                string rel = f["relpath"]!.GetValue<string>();
+                if (pathMode == ExtractPathMode.FlatNoPathnames)
+                    rel = Path.GetFileName(rel);
+                else if (pathMode == ExtractPathMode.CurrentPathnames)
+                {
+                    int slash = rel.IndexOf('/');
+                    if (slash > 0 && slash + 1 < rel.Length) rel = rel[(slash + 1)..];
+                }
+
+                string target = SanitizeAndResolveExtractPath(destRoot, rel);
+                if (File.Exists(target))
+                {
+                    if (overwriteMode == ExtractOverwriteMode.SkipExisting)
+                    {
+                        using var compSkip = new FileStream(tmpComp, FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.SequentialScan);
+                        using var hasherSkip = new DualDigestPassThroughStream(Stream.Null);
+                        DecompressStream(codec, compSkip, compLen, hasherSkip);
+                        var dSkip = hasherSkip.Finish();
+                        if (dSkip.Sha384 != expDig?["sha384"]?.GetValue<string>() || dSkip.Blake3 != expDig?["blake3"]?.GetValue<string>())
+                            throw new InvalidDataException("Inner uncompressed payload SHA-384/BLAKE3 digest mismatch!");
+                        return new ArchiveExtractResult(manifest, audit, []);
+                    }
+                    if (overwriteMode == ExtractOverwriteMode.AutoRename)
+                    {
+                        string dir = Path.GetDirectoryName(target)!;
+                        string stem = Path.GetFileNameWithoutExtension(target);
+                        string ext = Path.GetExtension(target);
+                        int n = 1;
+                        while (File.Exists(target))
+                            target = Path.Combine(dir, $"{stem}_{n++}{ext}");
+                    }
+                }
+
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                string tmpOut = CreateTempStagingPath(target, "qz_file");
+                try
+                {
+                    DualDigest singleDig;
+                    long writtenLen;
+                    using (var compRead = new FileStream(tmpComp, FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.SequentialScan))
+                    using (var outFs = new FileStream(tmpOut, FileMode.CreateNew, FileAccess.Write, FileShare.None, IoBufSize))
+                    using (var hasher = new DualDigestPassThroughStream(outFs))
+                    {
+                        writtenLen = DecompressStream(codec, compRead, compLen, hasher);
+                        outFs.Flush(flushToDisk: true);
+                        singleDig = hasher.Finish();
+                    }
+                    try { File.Delete(tmpComp); } catch { }
+
+                    if (writtenLen != JsonInt64(f["size"])
+                        || singleDig.Sha384 != expDig?["sha384"]?.GetValue<string>()
+                        || singleDig.Blake3 != expDig?["blake3"]?.GetValue<string>()
+                        || singleDig.Sha384 != f["sha384"]?.GetValue<string>()
+                        || singleDig.Blake3 != f["blake3"]?.GetValue<string>())
+                    {
+                        throw new InvalidDataException($"SHA-384/BLAKE3 integrity failure on {rel}");
+                    }
+
+                    File.Move(tmpOut, target, overwrite: true);
+                    RestoreSavedMtimeUtc(target, f["mtime_utc"]?.GetValue<string>());
+                    return new ArchiveExtractResult(manifest, audit, [target]);
+                }
+                catch
+                {
+                    try { if (File.Exists(tmpOut)) File.Delete(tmpOut); } catch { }
+                    throw;
+                }
+            }
+
+            long rawLen;
+            DualDigest blobDig;
+            using (var compRead = new FileStream(tmpComp, FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.SequentialScan))
+            using (var rawFs = new FileStream(tmpRaw, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, IoBufSize))
+            using (var hasher = new DualDigestPassThroughStream(rawFs))
+            {
+                rawLen = DecompressStream(codec, compRead, compLen, hasher);
+                rawFs.Flush();
+                blobDig = hasher.Finish();
+            }
+            try { File.Delete(tmpComp); } catch { }
+
+            if (blobDig.Sha384 != expDig?["sha384"]?.GetValue<string>() || blobDig.Blake3 != expDig?["blake3"]?.GetValue<string>())
+                throw new InvalidDataException("Inner uncompressed payload SHA-384/BLAKE3 digest mismatch!");
+
+            var extracted = new List<string>();
+
+            using (var rawRead = new FileStream(tmpRaw, FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.RandomAccess))
+            {
+                byte[] copyBuf = new byte[IoBufSize];
+                foreach (var node in filesArr)
+                {
+                    var f = node!.AsObject();
+                    string rel = f["relpath"]!.GetValue<string>();
+                    if (pathMode == ExtractPathMode.FlatNoPathnames)
+                        rel = Path.GetFileName(rel);
+                    else if (pathMode == ExtractPathMode.CurrentPathnames)
+                    {
+                        int slash = rel.IndexOf('/');
+                        if (slash > 0 && slash + 1 < rel.Length) rel = rel[(slash + 1)..];
+                    }
+
+                    string target = SanitizeAndResolveExtractPath(destRoot, rel);
+                    if (File.Exists(target))
+                    {
+                        if (overwriteMode == ExtractOverwriteMode.SkipExisting)
+                            continue;
+                        if (overwriteMode == ExtractOverwriteMode.AutoRename)
+                        {
+                            string dir = Path.GetDirectoryName(target)!;
+                            string stem = Path.GetFileNameWithoutExtension(target);
+                            string ext = Path.GetExtension(target);
+                            int n = 1;
+                            while (File.Exists(target))
+                                target = Path.Combine(dir, $"{stem}_{n++}{ext}");
+                        }
+                    }
+
+                    long off = JsonInt64(f["offset"]);
+                    long sz = JsonInt64(f["size"]);
+                    if (off < 0 || sz < 0 || off + sz > rawLen)
+                        throw new InvalidDataException($"Out-of-bounds file slice in manifest: {rel}");
+
+                    Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                    string tmpOut = CreateTempStagingPath(target, "qz_file");
+                    try
+                    {
+                        rawRead.Seek(off, SeekOrigin.Begin);
+                        using var fSha384 = IncrementalHash.CreateHash(HashAlgorithmName.SHA384);
+                        var fB3 = new Org.BouncyCastle.Crypto.Digests.Blake3Digest(256);
+
+                        using (var outFs = new FileStream(tmpOut, FileMode.CreateNew, FileAccess.Write, FileShare.None, IoBufSize))
+                        {
+                            long rem = sz;
+                            while (rem > 0)
+                            {
+                                int take = (int)Math.Min(copyBuf.Length, rem);
+                                int got = rawRead.Read(copyBuf, 0, take);
+                                if (got <= 0)
+                                    throw new EndOfStreamException($"Truncated blob slice while extracting {rel}");
+                                outFs.Write(copyBuf, 0, got);
+                                fSha384.AppendData(copyBuf.AsSpan(0, got));
+                                fB3.BlockUpdate(copyBuf, 0, got);
+                                rem -= got;
+                            }
+                            outFs.Flush(flushToDisk: true);
+                        }
+
+                        byte[] b3Out = new byte[32];
+                        fB3.DoFinal(b3Out, 0);
+                        string actSha384 = Convert.ToHexStringLower(fSha384.GetHashAndReset());
+                        string actB3 = Convert.ToHexStringLower(b3Out);
+                        if (actSha384 != f["sha384"]?.GetValue<string>() || actB3 != f["blake3"]?.GetValue<string>())
+                            throw new InvalidDataException($"Per-file SHA-384/BLAKE3 integrity failure on {rel}");
+
+                        File.Move(tmpOut, target, overwrite: true);
+                    }
+                    catch
+                    {
+                        try { if (File.Exists(tmpOut)) File.Delete(tmpOut); } catch { }
+                        throw;
+                    }
+
+                    RestoreSavedMtimeUtc(target, f["mtime_utc"]?.GetValue<string>());
+                    extracted.Add(target);
+                }
+            }
+
+            return new ArchiveExtractResult(manifest, audit, extracted);
+        }
+        finally
+        {
+            try { if (File.Exists(tmpComp)) File.Delete(tmpComp); } catch { }
+            try { if (File.Exists(tmpRaw)) File.Delete(tmpRaw); } catch { }
+        }
     }
 
     private static long JsonInt64(JsonNode? node) =>
@@ -639,23 +1192,33 @@ public static class CodecsAndVolumes
         string dest = Path.GetFullPath(outputDir);
         Directory.CreateDirectory(dest);
         var extracted = new List<string>();
-        long totalWritten = 0;
 
         if (src.EndsWith(".tar.zst", StringComparison.OrdinalIgnoreCase))
         {
-            byte[] tarRaw = DecompressBytes("ZSTD", File.ReadAllBytes(src));
-            using var ms = new MemoryStream(tarRaw, writable: false);
-            using var tr = new TarReader(ms);
+            using var srcFs = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.SequentialScan);
+            using var dec = new DecompressionStream(srcFs, 0, true);
+            using var tr = new TarReader(dec);
             while (tr.GetNextEntry() is { } te)
             {
                 if (te.EntryType is not (TarEntryType.RegularFile or TarEntryType.V7RegularFile))
                     continue;
                 string safeDest = SanitizeAndResolveExtractPath(dest, te.Name);
-                byte[] data = te.DataStream is not null
-                    ? ReadBoundedStream(te.DataStream, MaxTotalExtractBytes - totalWritten, "TAR-ZST")
-                    : [];
-                totalWritten += data.Length;
-                AtomicWrite(safeDest, data);
+                Directory.CreateDirectory(Path.GetDirectoryName(safeDest)!);
+                string tmp = CreateTempStagingPath(safeDest, "tarzst");
+                try
+                {
+                    using (var outFs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, IoBufSize))
+                    {
+                        te.DataStream?.CopyTo(outFs, IoBufSize);
+                        outFs.Flush(flushToDisk: true);
+                    }
+                    File.Move(tmp, safeDest, overwrite: true);
+                }
+                catch
+                {
+                    try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                    throw;
+                }
                 extracted.Add(safeDest);
             }
             return extracted;
@@ -666,10 +1229,23 @@ public static class CodecsAndVolumes
         {
             string key = entry.Key ?? throw new InvalidDataException("Empty legacy archive entry name.");
             string safeDest = SanitizeAndResolveExtractPath(dest, key);
-            using var entryStream = entry.OpenEntryStream();
-            byte[] data = ReadBoundedStream(entryStream, MaxTotalExtractBytes - totalWritten, "LEGACY-ARCHIVE");
-            totalWritten += data.Length;
-            AtomicWrite(safeDest, data);
+            Directory.CreateDirectory(Path.GetDirectoryName(safeDest)!);
+            string tmp = CreateTempStagingPath(safeDest, "legext");
+            try
+            {
+                using var entryStream = entry.OpenEntryStream();
+                using (var outFs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, IoBufSize))
+                {
+                    entryStream.CopyTo(outFs, IoBufSize);
+                    outFs.Flush(flushToDisk: true);
+                }
+                File.Move(tmp, safeDest, overwrite: true);
+            }
+            catch
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                throw;
+            }
             extracted.Add(safeDest);
         }
         return extracted;
@@ -681,7 +1257,7 @@ public static class CodecsAndVolumes
         string low = path.Trim().ToLowerInvariant();
         return low.EndsWith(".qz") ||
                low.EndsWith(".pqc7z") ||
-               Regex.IsMatch(low, @"\.(qz|pqc7z)\.part\d{3}$");
+               Regex.IsMatch(low, @"\.(qz|pqc7z)\.part\d{3,5}$");
     }
 
     public static string? FindNative7zBinaryPath()
@@ -751,24 +1327,27 @@ public static class CodecsAndVolumes
         }
         else if (fmt == "zip")
         {
-            var (entries, blob) = PackInputsToBlob(inputPaths);
-            string tmpZip = outFull + $".{Guid.NewGuid():N}.tmp";
+            var files = CollectInputFileList(inputPaths);
+            long uncompTotal = 0;
+            string tmpZip = CreateTempStagingPath(outFull, "zip");
             try
             {
-                using (var fs = new FileStream(tmpZip, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                using (var za = new ZipArchive(fs, ZipArchiveMode.Create, leaveOpen: false))
+                using (var fs = new FileStream(tmpZip, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, IoBufSize))
                 {
-                    var compLvl = level <= 0 ? CompressionLevel.NoCompression : (level >= 7 ? CompressionLevel.SmallestSize : CompressionLevel.Optimal);
-                    foreach (var n in entries)
+                    using (var za = new ZipArchive(fs, ZipArchiveMode.Create, leaveOpen: true))
                     {
-                        var fo = n!.AsObject();
-                        string rel = fo["relpath"]!.GetValue<string>();
-                        int off = (int)JsonInt64(fo["offset"]);
-                        int sz = (int)JsonInt64(fo["size"]);
-                        var ze = za.CreateEntry(rel, compLvl);
-                        using var es = ze.Open();
-                        es.Write(blob, off, sz);
+                        var compLvl = level <= 0 ? CompressionLevel.NoCompression : (level >= 7 ? CompressionLevel.SmallestSize : CompressionLevel.Optimal);
+                        foreach (var (rel, fi) in files)
+                        {
+                            var ze = za.CreateEntry(rel, compLvl);
+                            ze.LastWriteTime = fi.LastWriteTime;
+                            using var srcFs = new FileStream(fi.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, IoBufSize, FileOptions.SequentialScan);
+                            using var es = ze.Open();
+                            srcFs.CopyTo(es, IoBufSize);
+                            uncompTotal += fi.Length;
+                        }
                     }
+                    fs.Flush(flushToDisk: true);
                 }
                 File.Move(tmpZip, outFull, overwrite: true);
             }
@@ -777,44 +1356,92 @@ public static class CodecsAndVolumes
                 if (File.Exists(tmpZip)) File.Delete(tmpZip);
                 throw;
             }
-            byte[] finalBytes = File.ReadAllBytes(outFull);
+
+            DualDigest zipDig;
+            long finalLen;
+            using (var rFs = new FileStream(outFull, FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.SequentialScan))
+            {
+                finalLen = rFs.Length;
+                zipDig = CryptoEngine.ComputeDualDigestStream(rFs);
+            }
             string? par = null;
-            if (createParity && finalBytes.Length <= MaxParityArchiveBytes)
+            if (createParity)
             {
                 par = outFull + ".par";
-                GenerateParityFile(finalBytes, par);
+                GenerateParityFileFromDisk(outFull, par, zipDig);
             }
-            result = new ArchiveCreateResult([outFull], finalBytes.Length, entries.Count, blob.Length, finalBytes.Length, "ZIP-DEFLATE", CryptoEngine.ComputeDualDigest(finalBytes), par);
+            result = new ArchiveCreateResult([outFull], finalLen, files.Count, uncompTotal, finalLen, "ZIP-DEFLATE", zipDig, par);
         }
         else if (fmt is "tar" or "tar.zst")
         {
-            var (entries, blob) = PackInputsToBlob(inputPaths);
-            using var tarMs = new MemoryStream();
-            using (var tw = new TarWriter(tarMs, TarEntryFormat.Pax, leaveOpen: true))
+            var files = CollectInputFileList(inputPaths);
+            long uncompTotal = 0;
+            string tmpTar = CreateTempStagingPath(outFull, "tar");
+            try
             {
-                foreach (var n in entries)
+                using (var fs = new FileStream(tmpTar, FileMode.CreateNew, FileAccess.Write, FileShare.None, IoBufSize))
                 {
-                    var fo = n!.AsObject();
-                    string rel = fo["relpath"]!.GetValue<string>();
-                    int off = (int)JsonInt64(fo["offset"]);
-                    int sz = (int)JsonInt64(fo["size"]);
-                    var te = new PaxTarEntry(TarEntryType.RegularFile, rel)
+                    if (fmt == "tar.zst")
                     {
-                        DataStream = new MemoryStream(blob, off, sz, writable: false),
-                    };
-                    tw.WriteEntry(te);
+                        using var zstd = new CompressionStream(fs, Math.Clamp(Math.Max(1, level), 1, 22), 0, true);
+                        using var tw = new TarWriter(zstd, TarEntryFormat.Pax, leaveOpen: true);
+                        foreach (var (rel, fi) in files)
+                        {
+                            using var srcFs = new FileStream(fi.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, IoBufSize, FileOptions.SequentialScan);
+                            var te = new PaxTarEntry(TarEntryType.RegularFile, rel)
+                            {
+                                DataStream = srcFs,
+                                ModificationTime = fi.LastWriteTimeUtc,
+                            };
+                            tw.WriteEntry(te);
+                            uncompTotal += fi.Length;
+                        }
+                    }
+                    else
+                    {
+                        using var tw = new TarWriter(fs, TarEntryFormat.Pax, leaveOpen: true);
+                        foreach (var (rel, fi) in files)
+                        {
+                            using var srcFs = new FileStream(fi.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, IoBufSize, FileOptions.SequentialScan);
+                            var te = new PaxTarEntry(TarEntryType.RegularFile, rel)
+                            {
+                                DataStream = srcFs,
+                                ModificationTime = fi.LastWriteTimeUtc,
+                            };
+                            tw.WriteEntry(te);
+                            uncompTotal += fi.Length;
+                        }
+                    }
+                    fs.Flush(flushToDisk: true);
                 }
+                File.Move(tmpTar, outFull, overwrite: true);
             }
-            byte[] tarBytes = tarMs.ToArray();
-            byte[] outBytes = fmt == "tar.zst" ? CompressBytes("ZSTD", tarBytes, Math.Max(1, level)) : tarBytes;
-            AtomicWrite(outFull, outBytes);
-            result = new ArchiveCreateResult([outFull], outBytes.Length, entries.Count, blob.Length, outBytes.Length, fmt.ToUpperInvariant(), CryptoEngine.ComputeDualDigest(outBytes), null);
+            catch
+            {
+                try { if (File.Exists(tmpTar)) File.Delete(tmpTar); } catch { }
+                throw;
+            }
+
+            DualDigest tarDig;
+            long outLen;
+            using (var rFs = new FileStream(outFull, FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.SequentialScan))
+            {
+                outLen = rFs.Length;
+                tarDig = CryptoEngine.ComputeDualDigestStream(rFs);
+            }
+            string? par = null;
+            if (createParity)
+            {
+                par = outFull + ".par";
+                GenerateParityFileFromDisk(outFull, par, tarDig);
+            }
+            result = new ArchiveCreateResult([outFull], outLen, files.Count, uncompTotal, outLen, fmt.ToUpperInvariant(), tarDig, par);
         }
         else if (fmt == "7z")
         {
             string? szBin = FindNative7zBinaryPath();
             if (szBin is null)
-                throw new FileNotFoundException("Native 7z/7zz binary is required to write legacy .7z format (use default .pqc7z, .zip, or .tar.zst on systems without 7z installed).");
+                throw new FileNotFoundException("Native 7z/7zz binary is required to write legacy .7z format (use default .qz, .zip, or .tar.zst on systems without 7z installed).");
 
             string cmdVerb = opts7z.UpdateMode switch
             {
@@ -872,16 +1499,22 @@ public static class CodecsAndVolumes
 
             using var proc = Process.Start(psi)!;
             proc.StandardInput.Close();
-            string err = proc.StandardError.ReadToEnd();
-            string std = proc.StandardOutput.ReadToEnd();
-            proc.WaitForExit(300_000);
+            var stdTask = Task.Run(() => proc.StandardOutput.ReadToEnd());
+            var errTask = Task.Run(() => proc.StandardError.ReadToEnd());
+            proc.WaitForExit();
+            string std = stdTask.GetAwaiter().GetResult();
+            string err = errTask.GetAwaiter().GetResult();
             if (proc.ExitCode != 0)
                 throw new InvalidOperationException($"7-Zip engine error (code {proc.ExitCode}): {(string.IsNullOrWhiteSpace(err) ? std : err)}");
 
-            long len = File.Exists(outFull) ? new FileInfo(outFull).Length : 0L;
-            var dig = File.Exists(outFull) && len <= 128 * 1024 * 1024
-                ? CryptoEngine.ComputeDualDigest(File.ReadAllBytes(outFull))
-                : new DualDigest("streamed-7z", "streamed-7z");
+            long len = 0;
+            DualDigest dig = new("streamed-7z", "streamed-7z");
+            if (File.Exists(outFull))
+            {
+                using var rFs = new FileStream(outFull, FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.SequentialScan);
+                len = rFs.Length;
+                dig = CryptoEngine.ComputeDualDigestStream(rFs);
+            }
             result = new ArchiveCreateResult([outFull], len, inputPaths.Count, len, len, $"7Z-{m0}", dig, null);
         }
         else
@@ -918,24 +1551,24 @@ public static class CodecsAndVolumes
             return inputPaths;
 
         // Extract existing .qz / .pqc7z into isolated temp staging directory and merge according to 7-Zip Update Mode
-        string stage = Directory.CreateTempSubdirectory("pqc7z_upd_").FullName;
+        string stageDirParent = Path.GetDirectoryName(Path.GetFullPath(outputArchive)) ?? Path.GetTempPath();
+        string stage = Path.Combine(stageDirParent, $".pqc7z_upd_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(stage);
         tempMergeDir = stage;
         JsonObject? hwPriv = null;
         try { (_, hwPriv) = CrossPlatformAuth.LoadThisDeviceUnsealedKemPrivate(); } catch { /* optional */ }
         var oldExt = ExtractPqc7zArchive(outputArchive, stage, secOpts.Passphrase, hardwareKemPriv: hwPriv);
         effectiveSecOpts = PreserveExistingHardwareSlotIfPresent(secOpts, oldExt.SecurityAudit);
 
-        var (newEntries, newBlob) = PackInputsToBlob(inputPaths);
+        var incomingFiles = CollectInputFileList(inputPaths);
         var incomingSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var n in newEntries)
+        foreach (var (rel, srcFi) in incomingFiles)
         {
-            var fo = n!.AsObject();
-            string rel = fo["relpath"]!.GetValue<string>();
             incomingSet.Add(rel);
             string stagedTarget = SanitizeAndResolveExtractPath(stage, rel);
             bool existsInOld = File.Exists(stagedTarget);
-            DateTime newMtime = DateTime.Parse(fo["mtime_utc"]!.GetValue<string>()).ToUniversalTime();
+            DateTime newMtime = srcFi.LastWriteTimeUtc;
 
             bool shouldWrite = mode switch
             {
@@ -947,16 +1580,15 @@ public static class CodecsAndVolumes
 
             if (shouldWrite)
             {
-                int off = (int)JsonInt64(fo["offset"]);
-                int sz = (int)JsonInt64(fo["size"]);
-                AtomicWrite(stagedTarget, newBlob.AsSpan(off, sz));
+                Directory.CreateDirectory(Path.GetDirectoryName(stagedTarget)!);
+                File.Copy(srcFi.FullName, stagedTarget, overwrite: true);
                 try { File.SetLastWriteTimeUtc(stagedTarget, newMtime); } catch { /* ignore */ }
             }
         }
 
         if (mode == ArchiveUpdateMode.Synchronize)
         {
-            foreach (string oldFile in Directory.EnumerateFiles(stage, "*", SearchOption.AllDirectories).ToList())
+            foreach (string oldFile in Directory.EnumerateFiles(stage, "*", SafeRecursiveEnumOpts).ToList())
             {
                 string rel = Path.GetRelativePath(stage, oldFile).Replace('\\', '/');
                 if (!incomingSet.Contains(rel))
@@ -976,68 +1608,18 @@ public static class CodecsAndVolumes
         ExtractPathMode pathMode = ExtractPathMode.FullPathnames,
         ExtractOverwriteMode overwriteMode = ExtractOverwriteMode.OverwriteExisting,
         JsonObject? trustedSignerPub = null,
-        bool requireSignature = false)
-    {
-        byte[] container = LoadContainerAssemblingSplits(archivePath);
-        var (manifest, compressed, audit) = CryptoEngine.UnsealPqc7zContainer(
-            container, passphrase, recipientKemPriv, hardwareKemPriv,
-            trustedSignerPub: trustedSignerPub,
-            requireSignature: requireSignature || trustedSignerPub is not null);
-
-        string codec = manifest["codec"]?.GetValue<string>() ?? "ZSTD";
-        byte[] rawBlob = DecompressBytes(codec, compressed);
-        var blobDig = CryptoEngine.ComputeDualDigest(rawBlob);
-        var expDig = manifest["blob_digests"]?.AsObject();
-        if (blobDig.Sha384 != expDig?["sha384"]?.GetValue<string>() || blobDig.Blake3 != expDig?["blake3"]?.GetValue<string>())
-            throw new InvalidDataException("Inner uncompressed payload SHA-384/BLAKE3 digest mismatch!");
-
-        string destRoot = Path.GetFullPath(outputDir);
-        Directory.CreateDirectory(destRoot);
-        var extracted = new List<string>();
-
-        foreach (var node in manifest["files"]?.AsArray() ?? [])
-        {
-            var f = node!.AsObject();
-            string rel = f["relpath"]!.GetValue<string>();
-            if (pathMode == ExtractPathMode.FlatNoPathnames)
-                rel = Path.GetFileName(rel);
-            else if (pathMode == ExtractPathMode.CurrentPathnames)
-            {
-                int slash = rel.IndexOf('/');
-                if (slash > 0 && slash + 1 < rel.Length) rel = rel[(slash + 1)..];
-            }
-
-            string target = SanitizeAndResolveExtractPath(destRoot, rel);
-            if (File.Exists(target))
-            {
-                if (overwriteMode == ExtractOverwriteMode.SkipExisting)
-                    continue;
-                if (overwriteMode == ExtractOverwriteMode.AutoRename)
-                {
-                    string dir = Path.GetDirectoryName(target)!;
-                    string stem = Path.GetFileNameWithoutExtension(target);
-                    string ext = Path.GetExtension(target);
-                    int n = 1;
-                    while (File.Exists(target))
-                        target = Path.Combine(dir, $"{stem}_{n++}{ext}");
-                }
-            }
-
-            long off = JsonInt64(f["offset"]);
-            long sz = JsonInt64(f["size"]);
-            if (off < 0 || sz < 0 || off + sz > rawBlob.Length)
-                throw new InvalidDataException($"Out-of-bounds file slice in manifest: {rel}");
-            ReadOnlySpan<byte> slice = rawBlob.AsSpan((int)off, (int)sz);
-            var fDig = CryptoEngine.ComputeDualDigest(slice);
-            if (fDig.Sha384 != f["sha384"]?.GetValue<string>() || fDig.Blake3 != f["blake3"]?.GetValue<string>())
-                throw new InvalidDataException($"Per-file SHA-384/BLAKE3 integrity failure on {rel}");
-            AtomicWrite(target, slice);
-            RestoreSavedMtimeUtc(target, f["mtime_utc"]?.GetValue<string>());
-            extracted.Add(target);
-        }
-
-        return new ArchiveExtractResult(manifest, audit, extracted);
-    }
+        bool requireSignature = false) =>
+        ExtractArchiveCoreStreaming(
+            archivePath,
+            outputDir,
+            passphrase,
+            recipientKemPriv,
+            hardwareKemPriv,
+            null,
+            pathMode,
+            overwriteMode,
+            trustedSignerPub,
+            requireSignature);
 
     public static (int VerifiedFiles, long VerifiedBytes, string Summary) TestArchiveIntegrity(
         string archivePath,
@@ -1048,15 +1630,18 @@ public static class CodecsAndVolumes
     {
         if (archivePath.EndsWith(".tar.zst", StringComparison.OrdinalIgnoreCase))
         {
-            byte[] tarRaw = DecompressBytes("ZSTD", File.ReadAllBytes(Path.GetFullPath(archivePath)));
-            using var ms = new MemoryStream(tarRaw, writable: false);
-            using var tr = new TarReader(ms);
+            using var srcFs = new FileStream(Path.GetFullPath(archivePath), FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.SequentialScan);
+            using var dec = new DecompressionStream(srcFs, 0, true);
+            using var tr = new TarReader(dec);
             int cnt = 0; long total = 0;
             while (tr.GetNextEntry() is { } te)
             {
                 if (te.EntryType is TarEntryType.RegularFile or TarEntryType.V7RegularFile)
                 {
-                    total += te.Length;
+                    if (te.DataStream is not null)
+                        total += CopyBoundedStream(te.DataStream, Stream.Null, long.MaxValue, "TEST-TAR-ZST");
+                    else
+                        total += te.Length;
                     cnt++;
                 }
             }
@@ -1071,8 +1656,7 @@ public static class CodecsAndVolumes
             foreach (var e in archive.Entries.Where(x => !x.IsDirectory))
             {
                 using var s = e.OpenEntryStream();
-                byte[] b = ReadBoundedStream(s, MaxTotalExtractBytes - total, "TEST-ARCHIVE");
-                total += b.Length;
+                total += CopyBoundedStream(s, Stream.Null, long.MaxValue, "TEST-ARCHIVE");
                 cnt++;
             }
             return (cnt, total, $"Everything is Ok — Verified {cnt} archive entry stream(s) ({total:N0} B).");
@@ -1080,32 +1664,119 @@ public static class CodecsAndVolumes
 
         JsonObject? hwPriv = null;
         try { (_, hwPriv) = CrossPlatformAuth.LoadThisDeviceUnsealedKemPrivate(); } catch { /* optional */ }
-        byte[] container = LoadContainerAssemblingSplits(archivePath);
-        var (manifest, compressed, audit) = CryptoEngine.UnsealPqc7zContainer(
-            container, passphrase, recipientKemPriv, hwPriv,
-            trustedSignerPub: trustedSignerPub,
-            requireSignature: requireSignature || trustedSignerPub is not null);
-        byte[] rawBlob = DecompressBytes(manifest["codec"]?.GetValue<string>() ?? "ZSTD", compressed);
-        var blobDig = CryptoEngine.ComputeDualDigest(rawBlob);
-        var expDig = manifest["blob_digests"]?.AsObject();
-        if (blobDig.Sha384 != expDig?["sha384"]?.GetValue<string>() || blobDig.Blake3 != expDig?["blake3"]?.GetValue<string>())
-            throw new InvalidDataException("Payload SHA-384/BLAKE3 digest mismatch!");
 
-        int filesCount = 0;
-        foreach (var node in manifest["files"]?.AsArray() ?? [])
+        string tmpComp = CreateTempStagingPath(archivePath, "qz_tst_comp");
+        string tmpRaw = CreateTempStagingPath(archivePath, "qz_tst_raw");
+        try
         {
-            var f = node!.AsObject();
-            long off = JsonInt64(f["offset"]);
-            long sz = JsonInt64(f["size"]);
-            if (off < 0 || sz < 0 || off + sz > rawBlob.Length)
-                throw new InvalidDataException($"Out-of-bounds file slice in manifest: {f["relpath"]}");
-            var fDig = CryptoEngine.ComputeDualDigest(rawBlob.AsSpan((int)off, (int)sz));
-            if (fDig.Sha384 != f["sha384"]?.GetValue<string>() || fDig.Blake3 != f["blake3"]?.GetValue<string>())
-                throw new InvalidDataException($"File hash mismatch: {f["relpath"]}");
-            filesCount++;
+            JsonObject manifest;
+            JsonObject audit;
+            long compLen;
+
+            using (var containerStream = OpenContainerReadStream(archivePath))
+            using (var compFs = new FileStream(tmpComp, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, IoBufSize))
+            {
+                (manifest, audit) = CryptoEngine.UnsealPqc7zContainerStream(
+                    containerStream,
+                    compFs,
+                    passphrase,
+                    recipientKemPriv,
+                    hwPriv,
+                    null,
+                    trustedSignerPub,
+                    requireSignature || trustedSignerPub is not null);
+                compLen = compFs.Length;
+            }
+
+            var expDig = manifest["blob_digests"]?.AsObject();
+            var filesArr = manifest["files"]?.AsArray() ?? [];
+
+            // Zero-temp-raw single-pass integrity verification when archive contains 1 file!
+            if (filesArr.Count == 1)
+            {
+                var f = filesArr[0]!.AsObject();
+                long rawSingleLen;
+                DualDigest singleDig;
+                using (var compRead = new FileStream(tmpComp, FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.SequentialScan))
+                using (var hasher = new DualDigestPassThroughStream(Stream.Null))
+                {
+                    rawSingleLen = DecompressStream(manifest["codec"]?.GetValue<string>() ?? "ZSTD", compRead, compLen, hasher);
+                    singleDig = hasher.Finish();
+                }
+                try { File.Delete(tmpComp); } catch { }
+
+                if (rawSingleLen != JsonInt64(f["size"])
+                    || singleDig.Sha384 != expDig?["sha384"]?.GetValue<string>()
+                    || singleDig.Blake3 != expDig?["blake3"]?.GetValue<string>()
+                    || singleDig.Sha384 != f["sha384"]?.GetValue<string>()
+                    || singleDig.Blake3 != f["blake3"]?.GetValue<string>())
+                {
+                    throw new InvalidDataException($"Payload SHA-384/BLAKE3 digest mismatch on {f["relpath"]}!");
+                }
+                bool sigSingleOk = audit["signature_verified"]?.GetValue<bool>() == true;
+                return (1, rawSingleLen, $"Everything is Ok — 1 file(s) ({rawSingleLen:N0} B) verified via QZip AEAD + SHA-384 + BLAKE3{(sigSingleOk ? " + PQC Signature" : "")}.");
+            }
+
+            long rawLen;
+            DualDigest blobDig;
+            using (var compRead = new FileStream(tmpComp, FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.SequentialScan))
+            using (var rawFs = new FileStream(tmpRaw, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, IoBufSize))
+            using (var hasher = new DualDigestPassThroughStream(rawFs))
+            {
+                rawLen = DecompressStream(manifest["codec"]?.GetValue<string>() ?? "ZSTD", compRead, compLen, hasher);
+                rawFs.Flush();
+                blobDig = hasher.Finish();
+            }
+            try { File.Delete(tmpComp); } catch { }
+
+            if (blobDig.Sha384 != expDig?["sha384"]?.GetValue<string>() || blobDig.Blake3 != expDig?["blake3"]?.GetValue<string>())
+                throw new InvalidDataException("Payload SHA-384/BLAKE3 digest mismatch!");
+
+            int filesCount = 0;
+            using (var rawRead = new FileStream(tmpRaw, FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.RandomAccess))
+            {
+                byte[] buf = new byte[IoBufSize];
+                foreach (var node in filesArr)
+                {
+                    var f = node!.AsObject();
+                    long off = JsonInt64(f["offset"]);
+                    long sz = JsonInt64(f["size"]);
+                    if (off < 0 || sz < 0 || off + sz > rawLen)
+                        throw new InvalidDataException($"Out-of-bounds file slice in manifest: {f["relpath"]}");
+
+                    rawRead.Seek(off, SeekOrigin.Begin);
+                    using var fSha384 = IncrementalHash.CreateHash(HashAlgorithmName.SHA384);
+                    var fB3 = new Org.BouncyCastle.Crypto.Digests.Blake3Digest(256);
+                    long rem = sz;
+                    while (rem > 0)
+                    {
+                        int take = (int)Math.Min(buf.Length, rem);
+                        int got = rawRead.Read(buf, 0, take);
+                        if (got <= 0)
+                            throw new EndOfStreamException($"Truncated blob slice in {f["relpath"]}");
+                        fSha384.AppendData(buf.AsSpan(0, got));
+                        fB3.BlockUpdate(buf, 0, got);
+                        rem -= got;
+                    }
+                    byte[] b3Out = new byte[32];
+                    fB3.DoFinal(b3Out, 0);
+                    if (Convert.ToHexStringLower(fSha384.GetHashAndReset()) != f["sha384"]?.GetValue<string>()
+                        || Convert.ToHexStringLower(b3Out) != f["blake3"]?.GetValue<string>())
+                    {
+                        throw new InvalidDataException($"File hash mismatch: {f["relpath"]}");
+                    }
+                    filesCount++;
+                }
+            }
+
+            bool sigOk = audit["signature_verified"]?.GetValue<bool>() == true;
+            return (filesCount, rawLen, $"Everything is Ok — {filesCount} file(s) ({rawLen:N0} B) verified via QZip AEAD + SHA-384 + BLAKE3{(sigOk ? " + PQC Signature" : "")}.");
         }
-        bool sigOk = audit["signature_verified"]?.GetValue<bool>() == true;
-        return (filesCount, rawBlob.Length, $"Everything is Ok — {filesCount} file(s) ({rawBlob.Length:N0} B) verified via QZip AEAD + SHA-384 + BLAKE3{(sigOk ? " + PQC Signature" : "")}.");
+        finally
+        {
+            try { if (File.Exists(tmpComp)) File.Delete(tmpComp); } catch { }
+            try { if (File.Exists(tmpRaw)) File.Delete(tmpRaw); } catch { }
+        }
     }
 
     public static IReadOnlyList<ArchiveListingItem> ListArchiveEntriesUniversal(
@@ -1117,9 +1788,9 @@ public static class CodecsAndVolumes
         string full = Path.GetFullPath(archivePath);
         if (full.EndsWith(".tar.zst", StringComparison.OrdinalIgnoreCase))
         {
-            byte[] tarRaw = DecompressBytes("ZSTD", File.ReadAllBytes(full));
-            using var ms = new MemoryStream(tarRaw, writable: false);
-            using var tr = new TarReader(ms);
+            using var srcFs = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.SequentialScan);
+            using var dec = new DecompressionStream(srcFs, 0, true);
+            using var tr = new TarReader(dec);
             var list = new List<ArchiveListingItem>();
             while (tr.GetNextEntry() is { } te)
             {
@@ -1508,43 +2179,72 @@ internal static class ReedSolomonGf256
 
     public static byte[] EncodeBlocks(byte[] data, int nsym)
     {
+        using var inMs = new MemoryStream(data, writable: false);
+        using var outMs = new MemoryStream();
+        EncodeStream(inMs, outMs, nsym);
+        return outMs.ToArray();
+    }
+
+    public static void EncodeStream(Stream dataIn, Stream encodedOut, int nsym)
+    {
         int k = 255 - nsym;
         byte[] gen = GeneratorPoly(nsym);
-        using var ms = new MemoryStream();
-        for (int off = 0; off < data.Length; off += k)
+        byte[] inBuf = new byte[k * 256];
+        byte[] cw = new byte[255];
+
+        while (true)
         {
-            int take = Math.Min(k, data.Length - off);
-            byte[] buf = new byte[take + nsym];
-            Buffer.BlockCopy(data, off, buf, 0, take);
-            for (int i = 0; i < take; i++)
+            int got = 0;
+            while (got < inBuf.Length)
             {
-                byte coef = buf[i];
-                if (coef != 0)
-                    for (int j = 1; j < gen.Length; j++)
-                        buf[i + j] ^= Mul(gen[j], coef);
+                int n = dataIn.Read(inBuf, got, inBuf.Length - got);
+                if (n <= 0) break;
+                got += n;
             }
-            Buffer.BlockCopy(data, off, buf, 0, take);
-            ms.Write(buf);
+            if (got == 0) break;
+
+            for (int off = 0; off < got; off += k)
+            {
+                int take = Math.Min(k, got - off);
+                Array.Clear(cw, 0, take + nsym);
+                Buffer.BlockCopy(inBuf, off, cw, 0, take);
+                for (int i = 0; i < take; i++)
+                {
+                    byte coef = cw[i];
+                    if (coef != 0)
+                        for (int j = 1; j < gen.Length; j++)
+                            cw[i + j] ^= Mul(gen[j], coef);
+                }
+                Buffer.BlockCopy(inBuf, off, cw, 0, take);
+                encodedOut.Write(cw, 0, take + nsym);
+            }
         }
-        return ms.ToArray();
     }
 
     public static byte[] DecodeBlocks(byte[] encoded, int origLen, int nsym)
     {
-        int k = 255 - nsym;
+        using var encMs = new MemoryStream(encoded, writable: false);
         using var outMs = new MemoryStream(origLen);
-        int codeOff = 0, remOrig = origLen;
+        DecodeStream(encMs, null, outMs, origLen, nsym);
+        return outMs.ToArray();
+    }
+
+    public static void DecodeStream(Stream encodedIn, Stream? overlayDataIn, Stream plainOut, long origLen, int nsym)
+    {
+        int k = 255 - nsym;
+        long remOrig = origLen;
         while (remOrig > 0)
         {
-            int take = Math.Min(k, remOrig);
+            int take = (int)Math.Min(k, remOrig);
             int cLen = take + nsym;
-            byte[] cw = encoded.AsSpan(codeOff, cLen).ToArray();
+            byte[] cw = new byte[cLen];
+            CryptoEngine.ReadExact(encodedIn, cw);
+            if (overlayDataIn is not null)
+                CryptoEngine.ReadExact(overlayDataIn, cw.AsSpan(0, take));
             CorrectBlockInPlace(cw, nsym);
-            outMs.Write(cw, 0, take);
-            codeOff += cLen;
+            plainOut.Write(cw, 0, take);
             remOrig -= take;
         }
-        return outMs.ToArray();
     }
 
     private static void CorrectBlockInPlace(byte[] msg, int nsym)
@@ -1649,5 +2349,193 @@ internal static class ReedSolomonGf256
         for (int i = 0; i < nsym; i++)
             if (PolyEval(msg, Exp[i]) != 0)
                 throw new InvalidDataException("Residual syndrome non-zero after Reed-Solomon decode.");
+    }
+}
+
+internal sealed class DualDigestPassThroughStream(Stream inner) : Stream
+{
+    private readonly IncrementalHash _sha384 = IncrementalHash.CreateHash(HashAlgorithmName.SHA384);
+    private readonly Org.BouncyCastle.Crypto.Digests.Blake3Digest _b3 = new(256);
+
+    public override bool CanRead => false;
+    public override bool CanSeek => false;
+    public override bool CanWrite => true;
+    public override long Length => inner.Length;
+    public override long Position { get => inner.Position; set => throw new NotSupportedException(); }
+    public override void Flush() => inner.Flush();
+
+    public override void Write(byte[] buffer, int offset, int count)
+    {
+        if (count <= 0) return;
+        inner.Write(buffer, offset, count);
+        _sha384.AppendData(buffer.AsSpan(offset, count));
+        _b3.BlockUpdate(buffer, offset, count);
+    }
+
+    public override void Write(ReadOnlySpan<byte> buffer)
+    {
+        if (buffer.IsEmpty) return;
+        inner.Write(buffer);
+        _sha384.AppendData(buffer);
+        byte[] tmp = buffer.ToArray();
+        _b3.BlockUpdate(tmp, 0, tmp.Length);
+    }
+
+    public DualDigest Finish()
+    {
+        byte[] b3Out = new byte[32];
+        _b3.DoFinal(b3Out, 0);
+        return new DualDigest(
+            Convert.ToHexStringLower(_sha384.GetHashAndReset()),
+            Convert.ToHexStringLower(b3Out));
+    }
+
+    public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) _sha384.Dispose();
+        base.Dispose(disposing);
+    }
+}
+
+/// <summary>
+/// Prevents third-party compression wrappers without a leaveOpen parameter (e.g. LzmaStream / XZStream)
+/// from closing the underlying disk staging FileStream on Dispose().
+/// </summary>
+internal sealed class NonClosingStreamWrapper(Stream inner) : Stream
+{
+    public override bool CanRead => inner.CanRead;
+    public override bool CanSeek => inner.CanSeek;
+    public override bool CanWrite => inner.CanWrite;
+    public override long Length => inner.Length;
+    public override long Position { get => inner.Position; set => inner.Position = value; }
+    public override void Flush() => inner.Flush();
+    public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
+    public override int Read(Span<byte> buffer) => inner.Read(buffer);
+    public override long Seek(long offset, SeekOrigin origin) => inner.Seek(offset, origin);
+    public override void SetLength(long value) => inner.SetLength(value);
+    public override void Write(byte[] buffer, int offset, int count) => inner.Write(buffer, offset, count);
+    public override void Write(ReadOnlySpan<byte> buffer) => inner.Write(buffer);
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing && inner.CanWrite) inner.Flush();
+        base.Dispose(disposing);
+    }
+}
+
+/// <summary>
+/// Zero-RAM seekable concatenated stream across 64-bit multi-volume split archive parts (.qz.part001..N).
+/// </summary>
+internal sealed class ConcatenatedReadStream : Stream
+{
+    private readonly string[] _paths;
+    private readonly long[] _partStarts;
+    private readonly long[] _partLengths;
+    private readonly long _totalLength;
+    private long _position;
+    private int _openPartIdx = -1;
+    private FileStream? _openFs;
+
+    public ConcatenatedReadStream(IReadOnlyList<string> partPaths)
+    {
+        _paths = partPaths.ToArray();
+        _partStarts = new long[_paths.Length];
+        _partLengths = new long[_paths.Length];
+        long acc = 0;
+        for (int i = 0; i < _paths.Length; i++)
+        {
+            _partStarts[i] = acc;
+            long len = new FileInfo(_paths[i]).Length;
+            _partLengths[i] = len;
+            acc += len;
+        }
+        _totalLength = acc;
+    }
+
+    public override bool CanRead => true;
+    public override bool CanSeek => true;
+    public override bool CanWrite => false;
+    public override long Length => _totalLength;
+
+    public override long Position
+    {
+        get => _position;
+        set => Seek(value, SeekOrigin.Begin);
+    }
+
+    public override long Seek(long offset, SeekOrigin origin)
+    {
+        long target = origin switch
+        {
+            SeekOrigin.Begin => offset,
+            SeekOrigin.Current => _position + offset,
+            SeekOrigin.End => _totalLength + offset,
+            _ => throw new ArgumentOutOfRangeException(nameof(origin)),
+        };
+        if (target < 0 || target > _totalLength)
+            throw new IOException("Attempted to seek outside concatenated archive stream bounds.");
+        _position = target;
+        return _position;
+    }
+
+    public override int Read(byte[] buffer, int offset, int count) =>
+        Read(buffer.AsSpan(offset, count));
+
+    public override int Read(Span<byte> buffer)
+    {
+        int totalRead = 0;
+        while (totalRead < buffer.Length && _position < _totalLength)
+        {
+            int idx = FindPartIndex(_position);
+            if (_openPartIdx != idx || _openFs is null)
+            {
+                _openFs?.Dispose();
+                _openFs = new FileStream(_paths[idx], FileMode.Open, FileAccess.Read, FileShare.Read, 262144, FileOptions.RandomAccess);
+                _openPartIdx = idx;
+            }
+            long localOff = _position - _partStarts[idx];
+            if (_openFs.Position != localOff)
+                _openFs.Seek(localOff, SeekOrigin.Begin);
+
+            int maxFromPart = (int)Math.Min(buffer.Length - totalRead, _partLengths[idx] - localOff);
+            int got = _openFs.Read(buffer.Slice(totalRead, maxFromPart));
+            if (got <= 0) break;
+            totalRead += got;
+            _position += got;
+        }
+        return totalRead;
+    }
+
+    private int FindPartIndex(long globalPos)
+    {
+        int lo = 0, hi = _paths.Length - 1;
+        while (lo <= hi)
+        {
+            int mid = (lo + hi) >> 1;
+            long start = _partStarts[mid];
+            long end = start + _partLengths[mid];
+            if (globalPos < start) hi = mid - 1;
+            else if (globalPos >= end) lo = mid + 1;
+            else return mid;
+        }
+        return Math.Clamp(lo, 0, _paths.Length - 1);
+    }
+
+    public override void Flush() { }
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _openFs?.Dispose();
+            _openFs = null;
+            _openPartIdx = -1;
+        }
+        base.Dispose(disposing);
     }
 }

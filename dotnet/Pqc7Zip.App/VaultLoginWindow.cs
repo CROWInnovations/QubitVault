@@ -338,15 +338,23 @@ public sealed class VaultLoginWindow : Window
         }
     }
 
-    private void OnAddFileToVault(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    private async void OnAddFileToVault(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
     {
         if (_unlockedDek is null || string.IsNullOrWhiteSpace(_addPathBox.Text)) return;
         try
         {
-            int count = UsbVaultEngine.VaultStoreFiles(_vaultRoot, _unlockedDek, [_addPathBox.Text.Trim()]);
-            RenderFilesList(UsbVaultEngine.VaultListFiles(_vaultRoot, _unlockedDek));
-            _expStatusTxt.Text = $"Stored encrypted blocks across vault ({count} total file(s)).";
+            string target = _addPathBox.Text.Trim();
+            byte[] dekSnap = _unlockedDek;
+            _expStatusTxt.Text = "Streaming & striping encrypted blocks across vault…";
             _expStatusTxt.IsVisible = true;
+            var (count, listed) = await Task.Run(() =>
+            {
+                int c = UsbVaultEngine.VaultStoreFiles(_vaultRoot, dekSnap, [target]);
+                var fl = UsbVaultEngine.VaultListFiles(_vaultRoot, dekSnap);
+                return (c, fl);
+            });
+            RenderFilesList(listed);
+            _expStatusTxt.Text = $"Stored encrypted blocks across vault ({count} total file(s)).";
         }
         catch (Exception ex)
         {
@@ -355,15 +363,17 @@ public sealed class VaultLoginWindow : Window
         }
     }
 
-    private void OnExtractAllFromVault(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    private async void OnExtractAllFromVault(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
     {
         if (_unlockedDek is null || string.IsNullOrWhiteSpace(_extractDirBox.Text)) return;
         try
         {
             string outD = UsbVaultEngine.ValidateSafeExtractionDestination(_extractDirBox.Text.Trim());
-            var list = UsbVaultEngine.VaultExtractFiles(_vaultRoot, _unlockedDek, outD);
-            _expStatusTxt.Text = $"Decrypted & verified {list.Count} file(s) -> {outD}";
+            byte[] dekSnap = _unlockedDek;
+            _expStatusTxt.Text = "Reassembling & verifying encrypted stripes…";
             _expStatusTxt.IsVisible = true;
+            var list = await Task.Run(() => UsbVaultEngine.VaultExtractFiles(_vaultRoot, dekSnap, outD));
+            _expStatusTxt.Text = $"Decrypted & verified {list.Count} file(s) -> {outD}";
         }
         catch (Exception ex)
         {
