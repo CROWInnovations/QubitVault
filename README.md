@@ -3,7 +3,7 @@
 
   <p>
     <a href="https://crowinnovations.com"><img src="https://img.shields.io/badge/Engineered_by-CROW_Innovations-683AD7?style=flat-square" alt="CROW Innovations" /></a>
-    <img src="https://img.shields.io/badge/Version-2.4.1-5324B4?style=flat-square" alt="Version 2.4.1" />
+    <img src="https://img.shields.io/badge/Version-2.4.2-5324B4?style=flat-square" alt="Version 2.4.2" />
     <img src="https://img.shields.io/badge/NIST_PQC-FIPS_203_%7C_204_%7C_205-0F766E?style=flat-square" alt="NIST FIPS 203 204 205" />
     <img src="https://img.shields.io/badge/Platform-Windows_x64_%7C_Linux_x64-1D4ED8?style=flat-square" alt="Windows and Linux" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-334155?style=flat-square" alt="Apache-2.0 License" /></a>
@@ -22,7 +22,7 @@
 
 QUBIT VAULT opens cleanly with **no pre-loaded default directory**—pick any directory or file(s) via the top action buttons (or drag-and-drop) to inspect them in the structured bottom target table (`Drive`, `Directory Location`, `Selected Folder / File Name(s)`, `Files / Type`, `Total Size`, `Modified`), while right-clicking any file in Explorer or Linux opens an instant standalone **PQC Hash Popup Window**:
 
-![Qubit Vault 2.4.1 Create Archive with Selected Targets](docs/images/ui_main_light.png)
+![Qubit Vault 2.4.2 Create Archive with Selected Targets](docs/images/ui_main_light.png)
 
 | Right-Click Standalone PQC Hash Popup (`BLAKE3` / `SHA-384` / `CRC-32`) | Local User vs Everyone Installer Prompt (`QubitVault-Setup.exe`) |
 | --- | --- |
@@ -32,15 +32,15 @@ QUBIT VAULT opens cleanly with **no pre-loaded default directory**—pick any di
 <summary><b>View Clean Startup, Dark Mode, Settings Scope &amp; About Popup Screenshots</b></summary>
 <br />
 
-![Qubit Vault 2.4.1 Clean Startup](docs/images/ui_clean_startup.png)
+![Qubit Vault 2.4.2 Clean Startup](docs/images/ui_clean_startup.png)
 
-![Qubit Vault 2.4.1 Dark Mode](docs/images/ui_main_dark.png)
+![Qubit Vault 2.4.2 Dark Mode](docs/images/ui_main_dark.png)
 
-![Qubit Vault 2.4.1 Counter-Forensic Cleaner Page](docs/images/ui_cleaner_page.png)
+![Qubit Vault 2.4.2 Counter-Forensic Cleaner Page](docs/images/ui_cleaner_page.png)
 
 ![USER vs SYSTEM Integration Scope](docs/images/ui_settings_scope.png)
 
-![About Qubit Vault 2.4.1](docs/images/ui_about_popup.png)
+![About Qubit Vault 2.4.2](docs/images/ui_about_popup.png)
 </details>
 
 ---
@@ -177,7 +177,10 @@ dotnet run --project dotnet/Pqc7Zip.Packager/Pqc7Zip.Packager.csproj -c Release
 
 ---
 
-## License
+## License, Attribution & Commercial / Government Use
 
-Licensed under the **[Apache License, Version 2.0](LICENSE)** · Copyright © 2026 **[CROW Innovations](https://crowinnovations.com)**.  
-Original **7-Zip** created by **Igor Pavlov** ([7-zip.org](https://www.7-zip.org/)).
+Licensed under the **[Apache License, Version 2.0](LICENSE)** (`SPDX-License-Identifier: Apache-2.0`) · Copyright © 2026–2027 **[CROW Innovations](https://crowinnovations.com)**.
+
+- **Free for Personal, Enterprise & Government Use**: Individuals, corporations, commercial products, and government/defense agencies worldwide may freely use, deploy, integrate, and redistribute QUBIT VAULT with an explicit royalty-free patent grant (**Apache-2.0 Section 3**).
+- **Mandatory Creator Credit (`NOTICE` — Section 4(d)) & Brand Protection (Section 6)**: Any redistribution or derivative work (in source or compiled binary form) must retain the accompanying **[NOTICE](NOTICE)** attribution crediting **[CROW Innovations](https://crowinnovations.com)** as the creator of **QUBIT VAULT (`QZip` · `qz`)** alongside original **7-Zip** creator **Igor Pavlov** ([7-zip.org](https://www.7-zip.org/)). Trade names and marks (`CROW Innovations`, `QUBIT VAULT`, `QZip`) remain reserved under Section 6.
+- **Citation**: Researchers, whitepapers, and government technical reports can cite this software directly via GitHub's **"Cite this repository"** button ([CITATION.cff](CITATION.cff)).

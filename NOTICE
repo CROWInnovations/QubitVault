@@ -1,20 +1,30 @@
-QUBIT VAULT (QZip · qz)
-Copyright (c) 2026 CROW Innovations (https://crowinnovations.com)
+QUBIT VAULT (QZip · qz) — Post-Quantum Cryptography Archiver, Multi-USB Quantum RAID-0 & Counter-Forensic Suite
+Copyright (c) 2026-2027 CROW Innovations (https://crowinnovations.com)
 
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this software except in compliance with the License.
-You may obtain a copy of the License in the accompanying LICENSE file or at:
-    http://www.apache.org/licenses/LICENSE-2.0
+This product includes software originally created and engineered by:
+    CROW Innovations (https://crowinnovations.com)
+    Repository: https://github.com/CROWInnovations/QubitVault
+
+Mandatory Redistribution Attribution Notice (Apache License, Version 2.0 — Section 4(d)):
+    Any redistribution or Derivative Work of QUBIT VAULT (in Source or Object/binary
+    form, commercial products, enterprise deployments, or government systems) MUST
+    retain a readable copy of this NOTICE file (or display these attribution notices
+    in documentation and user-facing About/attribution displays wherever third-party
+    notices appear) crediting CROW Innovations (https://crowinnovations.com) as the
+    original creator of QUBIT VAULT (QZip · qz).
+
+Trademark Notice (Apache License, Version 2.0 — Section 6):
+    "CROW Innovations", "QUBIT VAULT", and "QZip" are trade names and product marks
+    of CROW Innovations. The Apache License 2.0 grants full worldwide rights to use,
+    modify, and redistribute the software for personal, commercial, and government
+    use, while reserving brand and trademark rights except as required to credit
+    CROW Innovations as the origin of the Work.
 
 -------------------------------------------------------------------------------
-Apache-2.0 Attribution & Original Creator Shoutout
+Original 7-Zip Creator Attribution & Shoutout
 -------------------------------------------------------------------------------
 Special credit, attribution, and thanks go to Igor Pavlov, original creator of
 7-Zip (https://www.7-zip.org/), licensed under the Apache-2.0 / LGPL licenses.
-
 QUBIT VAULT is an independent cross-platform Post-Quantum Cryptography (.qz)
-archiver and self-contained 1-to-32 drive Multi-USB Quantum RAID-0 encryption
-suite engineered by CROW Innovations, implementing NIST FIPS 203 (ML-KEM),
-FIPS 204 (ML-DSA), FIPS 205 (SLH-DSA), NIST SP 800-90A conditioned DRBG seeding,
-Argon2id, Cascade AES-256-GCM + ChaCha20-Poly1305, SHA-384 + BLAKE3 dual digests,
-and GF(2^8) Reed-Solomon parity recovery.
+archiver, 1-to-32 drive Multi-USB Quantum RAID-0 vault, and counter-forensic
+sanitization suite engineered by CROW Innovations.

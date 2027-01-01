@@ -2,6 +2,10 @@
 
 All notable changes to **QUBIT VAULT (`QZip` · `qz`)** are documented in this file.
 
+## [2.4.2] - 2027-01-01
+### Improved (Public Open-Source Release, Corporate/Government Compliance & Attribution)
+- **Canonical SPDX `Apache-2.0` License Recognition, Mandatory Section 4(d) `NOTICE` Attribution & `CITATION.cff`**: Restored the verbatim standard `Apache License, Version 2.0` text and appendix in `LICENSE` (enabling automatic GitHub, corporate SBOM, and government procurement `Apache-2.0` classification), strengthened `NOTICE` for legally required Section 4(d) redistribution credit to **CROW Innovations** (`https://crowinnovations.com`) and Section 6 trademark protection, bundled the updated `LICENSE` and `NOTICE` inside `QubitVault-Setup.exe`, and added `CITATION.cff` for 1-click repository citation.
+
 ## [2.4.1] - 2027-01-01
 ### Added & Improved
 - **Passwordless Space-Saving `.qz` Archives (7-Zip Parity — GUI, Right-Click & CLI)**:

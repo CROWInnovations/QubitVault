@@ -1413,7 +1413,7 @@ public sealed class Pqc7ZipCrossPlatformTests
         var fvi = FileVersionInfo.GetVersionInfo(setupExe);
         Assert.Contains("CROW Innovations", fvi.CompanyName ?? "");
         Assert.Contains("QUBIT VAULT", fvi.ProductName ?? "");
-        Assert.Equal("2.4.1.0", fvi.FileVersion);
+        Assert.Equal("2.4.2.0", fvi.FileVersion);
 
         // 2. Verify embedded Win32 RT_MANIFEST (Windows 10/11 GUID + PerMonitorV2 + asInvoker) is present in PE resources
         string setupAscii = Encoding.UTF8.GetString(File.ReadAllBytes(setupExe), 0, (int)Math.Min(1024 * 1024, new FileInfo(setupExe).Length));
@@ -1436,8 +1436,13 @@ public sealed class Pqc7ZipCrossPlatformTests
             Assert.True(File.Exists(Path.Combine(instDir, "Uninstall.exe")));
             Assert.True(File.Exists(Path.Combine(instDir, "LICENSE")));
             Assert.True(File.Exists(Path.Combine(instDir, "NOTICE")));
-            Assert.Contains("Igor Pavlov", File.ReadAllText(Path.Combine(instDir, "NOTICE")));
-            Assert.Equal("2.4.1.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
+            string installedLicense = File.ReadAllText(Path.Combine(instDir, "LICENSE"));
+            string installedNotice = File.ReadAllText(Path.Combine(instDir, "NOTICE"));
+            Assert.Contains("APPENDIX: How to apply the Apache License to your work.", installedLicense);
+            Assert.Contains("CROW Innovations", installedNotice);
+            Assert.Contains("Section 4(d)", installedNotice);
+            Assert.Contains("Igor Pavlov", installedNotice);
+            Assert.Equal("2.4.2.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
 
             // 4. NEGATIVE CORRUPTION TEST: Flip 1 bit in the embedded payload of a copied QubitVault-Setup.exe!
             //    Must fail SHA-384 verification (exit code != 0) AND leave the existing installed QubitVault.exe 100% untouched!
