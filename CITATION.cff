@@ -8,7 +8,7 @@ authors:
 repository-code: "https://github.com/CROWInnovations/QubitVault"
 url: "https://crowinnovations.com"
 license: Apache-2.0
-version: 2.5.0
+version: 2.5.1
 date-released: "2027-01-01"
 keywords:
   - post-quantum-cryptography

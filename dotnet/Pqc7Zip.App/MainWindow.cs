@@ -15,7 +15,7 @@ using AvPath = Avalonia.Controls.Shapes.Path;
 namespace Pqc7Zip.App;
 
 /// <summary>
-/// Qubit Vault 2.5.0 Native Cross-Platform Desktop Interface (Windows & Linux).
+/// Qubit Vault 2.5.1 Native Cross-Platform Desktop Interface (Windows & Linux).
 /// - Full-width spacious pages with flush hairline sections (NO cramped 400 px right sidebar, NO bulky boxes).
 /// - ZERO default directory pre-loaded on startup; targets are chosen explicitly via "Select Directory..."
 ///   or "Select File(s)..." buttons (or drag-and-drop / Explorer right-click) and displayed in a structured
@@ -357,7 +357,7 @@ public sealed class MainWindow : Window
         Icon = BrandAssets.GetWindowIcon();
         Title = $"Qubit Vault {Program.VersionString} — 7-Zip with Post-Quantum Encryption & 3D Multi-USB RAID-0";
         Width = 1440;
-        Height = 965;
+        Height = 995;
         MinWidth = 980;
         MinHeight = 680;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
@@ -1263,7 +1263,7 @@ public sealed class MainWindow : Window
     // ===================== PAGE 1: ADD (CREATE ARCHIVE) ======================
     private Control BuildFullAddPage()
     {
-        var root = new StackPanel { Spacing = 8 };
+        var root = new StackPanel { Spacing = 5 };
         root.Children.Add(BuildTargetPickerHeaderStrip(
             "Create Post-Quantum Archive",
             "Choose a directory or file(s) using the buttons on the right — selected targets appear in the table at the bottom."));
@@ -1275,7 +1275,7 @@ public sealed class MainWindow : Window
         };
 
         // Left Column: Output Archive & Classic 7-Zip Compression Parameters
-        var left = new StackPanel { Spacing = 6 };
+        var left = new StackPanel { Spacing = 4 };
         left.Children.Add(FlushSectionHeader("ARCHIVE OUTPUT & 7-ZIP COMPRESSION OPTIONS"));
 
         bool separateBatchActive = _draftSeparateArchivePerTarget && _selectedTargets.Count > 1;
@@ -1385,10 +1385,10 @@ public sealed class MainWindow : Window
         updCombo.SelectionChanged += (_, _) => { if (updCombo.SelectedItem is ComboOption c) _draftUpdate = c.Value; };
         left.Children.Add(LabeledField("Update mode", updCombo));
 
-        var chkRow = new WrapPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 0) };
-        var c1 = MakeCheckRow("Recovery parity (.par)", _draftParity, v => _draftParity = v); c1.Margin = new Thickness(0, 4, 22, 4);
-        var c2 = MakeCheckRow("Test archive after creation", _draftTestAfterCreate, v => _draftTestAfterCreate = v); c2.Margin = new Thickness(0, 4, 22, 4);
-        var c3 = MakeCheckRow("Delete source after compression", _draftDeleteSource, v => _draftDeleteSource = v); c3.Margin = new Thickness(0, 4, 18, 4);
+        var chkRow = new WrapPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 1, 0, 0) };
+        var c1 = MakeCheckRow("Recovery parity (.par)", _draftParity, v => _draftParity = v); c1.Margin = new Thickness(0, 2, 22, 2);
+        var c2 = MakeCheckRow("Test archive after creation", _draftTestAfterCreate, v => _draftTestAfterCreate = v); c2.Margin = new Thickness(0, 2, 22, 2);
+        var c3 = MakeCheckRow("Delete source after compression", _draftDeleteSource, v => _draftDeleteSource = v); c3.Margin = new Thickness(0, 2, 18, 2);
         chkRow.Children.Add(c1);
         chkRow.Children.Add(c2);
         chkRow.Children.Add(c3);

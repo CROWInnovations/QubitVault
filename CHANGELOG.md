@@ -2,6 +2,10 @@
 
 All notable changes to **QUBIT VAULT (`QZip` · `qz`)** are documented in this file.
 
+## [2.5.1] - 2027-01-01
+### Improved
+- **`Add` Page Vertical Rhythm & Bottom Checkbox Clearance**: Tuned vertical spacing on the `Add` page and window height (`995 px`) so the new `Create separate archive per selected folder/file` checkbox and the bottom `Recovery parity` / `Test archive` / `Delete source` row sit with generous unclipped breathing room above the `Selected Archive / Operation Targets` table.
+
 ## [2.5.0] - 2027-01-01
 ### Major Performance Upgrade (Direct-DMA NVMe Bus Engine & Multi-Core Parallel Pipeline Across All Subsystems)
 - **Zero-Copy Direct-DMA M.2 NVMe / USB4 Drive Wiper (`FILE_FLAG_NO_BUFFERING` + `Queue Depth 8` Pinned `8 MiB` Transfers)**:
