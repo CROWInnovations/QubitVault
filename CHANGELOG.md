@@ -2,6 +2,12 @@
 
 All notable changes to **QUBIT VAULT (`QZip` · `qz`)** are documented in this file.
 
+## [2.3.4] - 2026-12-31
+### Upgraded (Full Commercial Windows Installer & Uninstaller Standards)
+- **Win32 File Version Metadata & Windows 10/11 Compatibility/DPI Manifest**: Embedded full Win32 `VS_VERSION_INFO` Details properties (`Company`, `Product`, `Copyright`, `FileVersion 2.3.4.0`) and a native `amd64` Win32 manifest (`asInvoker`, Windows 10/11 compatibility GUIDs, `PerMonitorV2` High-DPI, and `longPathAware`) in `QubitVault-Setup.exe` and `Uninstall.exe` to eliminate false Windows Program Compatibility Assistant warnings.
+- **Pre-Install `SHA-384` Payload Integrity Verification & `.bak` Upgrade Rollback**: Sealed the installer payload with a 48-byte `SHA-384` digest (`QVSETUP3` footer) verified in constant time *before* stopping or touching any existing installation, paired with transactional `.qv_prev.bak` rollback and a single-instance interactive setup mutex.
+- **Bundled `LICENSE` / `NOTICE` Viewer, Optional Keyring Purge Toggle & `WM_SETTINGCHANGE`**: Bundled Apache-2.0 `LICENSE` and 7-Zip attribution `NOTICE` inside both the installer UI (`View Apache-2.0 License & 7-Zip Attribution` modal) and the installed folder, added an opt-in (*unchecked by default*) `"Also remove saved settings & local PQC keyring"` uninstaller option, added `WM_SETTINGCHANGE` instant `PATH` broadcasts, and populated full Windows **Installed apps** metadata (`InstallDate`, `URLInfoAbout`, `HelpLink`, `URLUpdateInfo`).
+
 ## [2.3.3] - 2026-12-31
 ### Upgraded (Full Standard Windows Installer & Uninstaller UX)
 - **Live `0%–100%` Progress Bar, Disk-Space Check & Non-Blocking Worker Threads**: `QubitVault-Setup.exe` and `Uninstall.exe` now display a continuous `0%–100%` progress bar with live percentage readout, step-by-step extraction/registration status, and real target-drive free disk space (`Required: ~215 MB · Free on C:\ ... · New Install / Upgrade`) without freezing the installer window.

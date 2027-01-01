@@ -1388,4 +1388,81 @@ public sealed class Pqc7ZipCrossPlatformTests
             try { Directory.Delete(td, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void Test18_CommercialWindowsInstaller_VersionInfo_Win32Manifest_Sha384CorruptionRejection_And_LicenseNoticeExtraction()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        string setupExe = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "dist", "QubitVault-Setup.exe"));
+        if (!File.Exists(setupExe)) return;
+
+        // 1. Verify Windows Explorer Properties -> Details (VS_VERSION_INFO) metadata is populated
+        var fvi = FileVersionInfo.GetVersionInfo(setupExe);
+        Assert.Contains("CROW Innovations", fvi.CompanyName ?? "");
+        Assert.Contains("QUBIT VAULT", fvi.ProductName ?? "");
+        Assert.Equal("2.3.4.0", fvi.FileVersion);
+
+        // 2. Verify embedded Win32 RT_MANIFEST (Windows 10/11 GUID + PerMonitorV2 + asInvoker) is present in PE resources
+        string setupAscii = Encoding.UTF8.GetString(File.ReadAllBytes(setupExe), 0, (int)Math.Min(1024 * 1024, new FileInfo(setupExe).Length));
+        Assert.Contains("8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a", setupAscii);
+        Assert.Contains("PerMonitorV2", setupAscii);
+        Assert.Contains("asInvoker", setupAscii);
+
+        string td = Directory.CreateTempSubdirectory("qv_inst18_").FullName;
+        try
+        {
+            // 3. Install cleanly into isolated sandbox -> verify LICENSE, NOTICE, Uninstall.exe (with matching VersionInfo!)
+            string instDir = Path.Combine(td, "target_app");
+            using (var pOk = Process.Start(new ProcessStartInfo(setupExe, $"--silent --no-registry --no-shortcuts --no-watcher --install-dir \"{instDir}\"") { UseShellExecute = false, CreateNoWindow = true })!)
+            {
+                pOk.WaitForExit(30000);
+                Assert.Equal(0, pOk.ExitCode);
+            }
+            Assert.True(File.Exists(Path.Combine(instDir, "QubitVault.exe")));
+            Assert.True(File.Exists(Path.Combine(instDir, "qz.exe")));
+            Assert.True(File.Exists(Path.Combine(instDir, "Uninstall.exe")));
+            Assert.True(File.Exists(Path.Combine(instDir, "LICENSE")));
+            Assert.True(File.Exists(Path.Combine(instDir, "NOTICE")));
+            Assert.Contains("Igor Pavlov", File.ReadAllText(Path.Combine(instDir, "NOTICE")));
+            Assert.Equal("2.3.4.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
+
+            // 4. NEGATIVE CORRUPTION TEST: Flip 1 bit in the embedded payload of a copied QubitVault-Setup.exe!
+            //    Must fail SHA-384 verification (exit code != 0) AND leave the existing installed QubitVault.exe 100% untouched!
+            string corruptSetup = Path.Combine(td, "Corrupted-Setup.exe");
+            File.Copy(setupExe, corruptSetup, overwrite: true);
+            using (var cfs = new FileStream(corruptSetup, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                cfs.Seek(-1024, SeekOrigin.End); // Inside payload ZIP bytes right before the 64-byte QVSETUP3 footer
+                int b = cfs.ReadByte();
+                cfs.Seek(-1, SeekOrigin.Current);
+                cfs.WriteByte((byte)(b ^ 0xFF));
+            }
+
+            DateTime existingExeMtime = File.GetLastWriteTimeUtc(Path.Combine(instDir, "QubitVault.exe"));
+            long existingExeLen = new FileInfo(Path.Combine(instDir, "QubitVault.exe")).Length;
+
+            var psiBad = new ProcessStartInfo(corruptSetup, $"--silent --no-registry --no-shortcuts --no-watcher --install-dir \"{instDir}\"")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardError = true,
+            };
+            using (var pBad = Process.Start(psiBad)!)
+            {
+                _ = pBad.StandardError.ReadToEnd();
+                pBad.WaitForExit(30000);
+                Assert.NotEqual(0, pBad.ExitCode);
+            }
+
+            // Existing install was NOT killed, deleted, or overwritten by the corrupted installer!
+            Assert.True(File.Exists(Path.Combine(instDir, "QubitVault.exe")));
+            Assert.Equal(existingExeLen, new FileInfo(Path.Combine(instDir, "QubitVault.exe")).Length);
+            Assert.Equal(existingExeMtime, File.GetLastWriteTimeUtc(Path.Combine(instDir, "QubitVault.exe")));
+        }
+        finally
+        {
+            try { Directory.Delete(td, recursive: true); } catch { }
+        }
+    }
 }

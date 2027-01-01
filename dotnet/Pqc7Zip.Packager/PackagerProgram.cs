@@ -1,17 +1,47 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.IO.Compression;
+using System.Security.Cryptography;
 using System.Text;
 
 /// <summary>
-/// Pure C# Packager for QUBIT VAULT v2.0.2 (zero .ps1, .bat, .sh, or .py scripts).
+/// Pure C# Packager for QUBIT VAULT v2.3.4 (zero .ps1, .bat, .sh, or .py scripts).
 /// Produces ONLY clean standalone & installer binaries inside dist\:
 ///   - dist\QubitVault.exe        (Windows Single-File Standalone GUI + CLI + Self-Embedding USB Vault)
-///   - dist\QubitVault-Setup.exe  (Windows Single-File Graphical & Silent Installer)
+///   - dist\QubitVault-Setup.exe  (Windows Single-File Graphical & Silent Installer + Uninstaller)
 ///   - dist\qz-linux-x64          (Linux Single-File Standalone GUI + CLI + Self-Installer)
 /// </summary>
 internal static class PackagerProgram
 {
+    private const string Win32ManifestXml =
+@"<?xml version=""1.0"" encoding=""utf-8""?>
+<assembly manifestVersion=""1.0"" xmlns=""urn:schemas-microsoft-com:asm.v1"">
+  <assemblyIdentity version=""2.3.4.0"" processorArchitecture=""amd64"" name=""CROWInnovations.QubitVault.Setup"" type=""win32""/>
+  <description>QUBIT VAULT (QZip) Post-Quantum 7-Zip &amp; Multi-USB Vault Setup</description>
+  <trustInfo xmlns=""urn:schemas-microsoft-com:asm.v3"">
+    <security>
+      <requestedPrivileges xmlns=""urn:schemas-microsoft-com:asm.v3"">
+        <requestedExecutionLevel level=""asInvoker"" uiAccess=""false"" />
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns=""urn:schemas-microsoft-com:compatibility.v1"">
+    <application>
+      <supportedOS Id=""{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"" />
+      <supportedOS Id=""{1f676c76-80e1-4239-95bb-83d0f6d0da78}"" />
+      <supportedOS Id=""{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}"" />
+      <supportedOS Id=""{35138b9a-5d96-4fbd-8e2d-a2440225f93a}"" />
+    </application>
+  </compatibility>
+  <application xmlns=""urn:schemas-microsoft-com:asm.v3"">
+    <windowsSettings>
+      <dpiAware xmlns=""http://schemas.microsoft.com/SMI/2005/WindowsSettings"">true/pm</dpiAware>
+      <dpiAwareness xmlns=""http://schemas.microsoft.com/SMI/2016/WindowsSettings"">PerMonitorV2, PerMonitor</dpiAwareness>
+      <longPathAware xmlns=""http://schemas.microsoft.com/SMI/2016/WindowsSettings"">true</longPathAware>
+    </windowsSettings>
+  </application>
+</assembly>";
+
     public static int Main(string[] args)
     {
         string packagerDir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", ".."));
@@ -24,6 +54,8 @@ internal static class PackagerProgram
         string assetsDir = Path.Combine(dotnetDir, "Pqc7Zip.App", "Assets");
         string icoPath = Path.Combine(assetsDir, "qubit_vault.ico");
         string bannerPath = Path.Combine(assetsDir, "qubit_vault_banner.png");
+        string licensePath = Path.Combine(rootDir, "LICENSE");
+        string noticePath = Path.Combine(rootDir, "NOTICE");
         string appProj = Path.Combine(dotnetDir, "Pqc7Zip.App", "Pqc7Zip.App.csproj");
         string localDotnet = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
@@ -69,46 +101,63 @@ internal static class PackagerProgram
             string standaloneLinBin = Path.Combine(distDir, "qz-linux-x64");
             File.Copy(Path.Combine(linStage, "qz-linux-x64"), standaloneLinBin, overwrite: true);
 
-            // 4. Compile Windows Setup stub via built-in Windows csc.exe & append compressed payload ZIP
+            // 4. Compile Windows Setup stub with Win32 OS/DPI manifest, VS_VERSION_INFO attributes, icon, banner & license resources
             string cscExe = @"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe";
             string stubSrcCs = Path.Combine(tempOut, "QubitVaultSetup.cs");
+            string manifestPath = Path.Combine(tempOut, "app.manifest");
             File.Copy(Path.Combine(packagerDir, "SetupStubSource.txt"), stubSrcCs, overwrite: true);
+            File.WriteAllText(manifestPath, Win32ManifestXml, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
             string stubExe = Path.Combine(tempOut, "_setup_stub.exe");
 
-            RunProcess(cscExe, [
+            var cscArgs = new List<string>
+            {
                 "/nologo", "/optimize+", "/debug-", "/platform:x64", "/target:winexe",
                 $"/win32icon:{icoPath}",
+                $"/win32manifest:{manifestPath}",
                 $"/resource:{bannerPath},qubit_vault_banner.png",
                 $"/out:{stubExe}",
                 "/r:System.Windows.Forms.dll",
                 "/r:System.Drawing.dll",
                 "/r:System.IO.Compression.dll",
                 "/r:Microsoft.CSharp.dll",
-                stubSrcCs,
-            ]);
+            };
+            if (File.Exists(licensePath))
+                cscArgs.Add($"/resource:{licensePath},LICENSE.txt");
+            if (File.Exists(noticePath))
+                cscArgs.Add($"/resource:{noticePath},NOTICE.txt");
+            cscArgs.Add(stubSrcCs);
+            RunProcess(cscExe, cscArgs);
 
             string payloadZip = Path.Combine(tempOut, "_payload.zip");
             using (var fsZip = new FileStream(payloadZip, FileMode.Create, FileAccess.Write, FileShare.None))
             using (var za = new ZipArchive(fsZip, ZipArchiveMode.Create))
             {
                 za.CreateEntryFromFile(standaloneWinExe, "QubitVault.exe", CompressionLevel.Optimal);
+                if (File.Exists(licensePath))
+                    za.CreateEntryFromFile(licensePath, "LICENSE", CompressionLevel.Optimal);
+                if (File.Exists(noticePath))
+                    za.CreateEntryFromFile(noticePath, "NOTICE", CompressionLevel.Optimal);
             }
 
             byte[] stubBytes = File.ReadAllBytes(stubExe);
             byte[] zipBytes = File.ReadAllBytes(payloadZip);
+            byte[] zipSha384 = SHA384.HashData(zipBytes); // 48-byte NIST PQC-baseline payload integrity digest
+
+            // QVSETUP3 64-byte footer: [8B zipLen LE] + [48B SHA-384(zipBytes)] + [8B "QVSETUP3"]
             string setupOutExe = Path.Combine(distDir, "QubitVault-Setup.exe");
             using (var outFs = new FileStream(setupOutExe, FileMode.Create, FileAccess.Write, FileShare.None))
             {
                 outFs.Write(stubBytes);
                 outFs.Write(zipBytes);
-                Span<byte> footer = stackalloc byte[16];
-                BinaryPrimitives.WriteInt64LittleEndian(footer[..8], zipBytes.Length);
-                Encoding.ASCII.GetBytes("QVSETUP2").CopyTo(footer[8..16]);
+                Span<byte> footer = stackalloc byte[64];
+                BinaryPrimitives.WriteInt64LittleEndian(footer[..8], zipBytes.LongLength);
+                zipSha384.CopyTo(footer[8..56]);
+                Encoding.ASCII.GetBytes("QVSETUP3").CopyTo(footer[56..64]);
                 outFs.Write(footer);
             }
 
             Console.WriteLine($"Packaged Standalone Windows EXE : {standaloneWinExe} ({new FileInfo(standaloneWinExe).Length:N0} B)");
-            Console.WriteLine($"Packaged Windows Installer EXE  : {setupOutExe} ({new FileInfo(setupOutExe).Length:N0} B)");
+            Console.WriteLine($"Packaged Windows Installer EXE  : {setupOutExe} ({new FileInfo(setupOutExe).Length:N0} B · SHA-384 sealed)");
             Console.WriteLine($"Packaged Standalone Linux Binary: {standaloneLinBin} ({new FileInfo(standaloneLinBin).Length:N0} B)");
             return 0;
         }
