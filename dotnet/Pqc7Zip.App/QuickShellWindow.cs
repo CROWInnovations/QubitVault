@@ -496,9 +496,7 @@ public sealed class QuickShellWindow : Window
     {
         bool isQzip = CodecsAndVolumes.IsQZipContainerPath(_targetPath);
         string parentDir = Path.GetDirectoryName(_targetPath) ?? ".";
-        string stem = Path.GetFileNameWithoutExtension(_targetPath);
-        if (stem.EndsWith(".tar", StringComparison.OrdinalIgnoreCase))
-            stem = Path.GetFileNameWithoutExtension(stem);
+        string stem = CodecsAndVolumes.GetCleanArchiveStemName(_targetPath);
 
         string destDir = _action == QuickShellAction.ExtractToSubfolder
             ? Path.Combine(parentDir, stem)

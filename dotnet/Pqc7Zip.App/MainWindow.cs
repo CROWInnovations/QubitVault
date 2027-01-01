@@ -15,7 +15,7 @@ using AvPath = Avalonia.Controls.Shapes.Path;
 namespace Pqc7Zip.App;
 
 /// <summary>
-/// Qubit Vault 2.3.1 Native Cross-Platform Desktop Interface (Windows & Linux).
+/// Qubit Vault 2.3.2 Native Cross-Platform Desktop Interface (Windows & Linux).
 /// - Full-width spacious pages with flush hairline sections (NO cramped 400 px right sidebar, NO bulky boxes).
 /// - ZERO default directory pre-loaded on startup; targets are chosen explicitly via "Select Directory..."
 ///   or "Select File(s)..." buttons (or drag-and-drop / Explorer right-click) and displayed in a structured
@@ -1312,7 +1312,7 @@ public sealed class MainWindow : Window
             ?? (File.Exists(_draftTargetArchive) ? _draftTargetArchive : null);
 
         if (selArc is not null && string.IsNullOrWhiteSpace(_draftExtractDest))
-            _draftExtractDest = Path.Combine(Path.GetDirectoryName(selArc) ?? ".", Path.GetFileNameWithoutExtension(selArc));
+            _draftExtractDest = Path.Combine(Path.GetDirectoryName(selArc) ?? ".", CodecsAndVolumes.GetCleanArchiveStemName(selArc));
 
         var cols = new SpacedGrid { ColumnDefinitions = new ColumnDefinitions("*,*"), ColumnSpacing = 32 };
 
@@ -1360,7 +1360,7 @@ public sealed class MainWindow : Window
             try
             {
                 string dest = string.IsNullOrWhiteSpace(_draftExtractDest)
-                    ? Path.Combine(Path.GetDirectoryName(selArc) ?? ".", Path.GetFileNameWithoutExtension(selArc))
+                    ? Path.Combine(Path.GetDirectoryName(selArc) ?? ".", CodecsAndVolumes.GetCleanArchiveStemName(selArc))
                     : _draftExtractDest.Trim();
 
                 string? pw = await PromptPassphraseIfNeededAsync(selArc, "Unlock archive to extract");
@@ -1491,12 +1491,25 @@ public sealed class MainWindow : Window
             if (pw == "__CANCELLED__") return;
             try
             {
-                TryLoadArchiveEntries(p, pw);
+                pickBtn.IsEnabled = false;
+                SetFooterStatus($"Loading entries from {Path.GetFileName(p)}…");
+                var recKey = FindMatchingRecipientPrivateKey();
+                var loaded = await Task.Run(() => CodecsAndVolumes.ListArchiveEntriesUniversal(p, pw, recKey).ToList());
+                _browsedArchiveEntries = loaded;
+                _browsingArchivePath = p;
+                _browsingArchivePassphraseInMem = pw;
+                _selectedArchiveEntryPaths.Clear();
+                SetFooterStatus($"Loaded {_browsedArchiveEntries.Count} entries from {Path.GetFileName(p)}.");
                 RebuildUi();
             }
             catch (Exception ex)
             {
+                SetFooterStatus($"Browse error: {ex.Message}");
                 await StepDialogs.ConfirmAsync(this, _preset, _settings, "Cannot browse archive", ex.Message, "Close");
+            }
+            finally
+            {
+                pickBtn.IsEnabled = true;
             }
         };
 
@@ -1582,36 +1595,85 @@ public sealed class MainWindow : Window
             renBtn.Width = 195;
             renBtn.Click += async (_, _) =>
             {
-                if (_selectedArchiveEntryPaths.Count != 1) return;
+                if (_selectedArchiveEntryPaths.Count != 1)
+                {
+                    await StepDialogs.ConfirmAsync(this, _preset, _settings, "Select one entry to rename",
+                        "Check exactly one archive entry in the list above before clicking Rename.", "OK");
+                    return;
+                }
                 string oldRel = _selectedArchiveEntryPaths.First();
                 string? newRel = await StepDialogs.PromptTextAsync(this, _preset, _settings, "Rename entry", "New path inside archive", oldRel, "Rename");
                 if (string.IsNullOrWhiteSpace(newRel) || newRel == oldRel) return;
                 try
                 {
-                    CodecsAndVolumes.RenameEntriesInArchive(_browsingArchivePath, [(oldRel, newRel)],
-                        new ArchiveSecurityOptions { Passphrase = _browsingArchivePassphraseInMem }, FindMatchingRecipientPrivateKey());
-                    TryLoadArchiveEntries(_browsingArchivePath, _browsingArchivePassphraseInMem);
+                    renBtn.IsEnabled = false;
+                    string arcSnap = _browsingArchivePath;
+                    string? pwSnap = _browsingArchivePassphraseInMem;
+                    var recKey = FindMatchingRecipientPrivateKey();
+                    SetFooterStatus($"Renaming '{oldRel}' -> '{newRel}'…");
+                    var updated = await Task.Run(() =>
+                    {
+                        CodecsAndVolumes.RenameEntriesInArchive(arcSnap, [(oldRel, newRel)],
+                            new ArchiveSecurityOptions { Passphrase = pwSnap }, recKey);
+                        return CodecsAndVolumes.ListArchiveEntriesUniversal(arcSnap, pwSnap, recKey).ToList();
+                    });
+                    _browsedArchiveEntries = updated;
+                    _selectedArchiveEntryPaths.Clear();
+                    SetFooterStatus($"Renamed '{oldRel}' -> '{newRel}'.");
                     RebuildUi();
                 }
-                catch (Exception ex) { SetFooterStatus(ex.Message); }
+                catch (Exception ex)
+                {
+                    SetFooterStatus(ex.Message);
+                    await StepDialogs.ConfirmAsync(this, _preset, _settings, "Rename failed", ex.Message, "Close");
+                }
+                finally
+                {
+                    renBtn.IsEnabled = true;
+                }
             };
 
             var delBtn = MakeOutlineButton("Delete Selected Entries…", danger: true);
             delBtn.Width = 195;
             delBtn.Click += async (_, _) =>
             {
-                if (_selectedArchiveEntryPaths.Count == 0) return;
+                if (_selectedArchiveEntryPaths.Count == 0)
+                {
+                    await StepDialogs.ConfirmAsync(this, _preset, _settings, "No entries selected",
+                        "Check one or more archive entries in the list above before clicking Delete.", "OK");
+                    return;
+                }
                 bool ok = await StepDialogs.ConfirmAsync(this, _preset, _settings, "Delete entries?",
                     $"Delete {_selectedArchiveEntryPaths.Count} selected entry/entries from {Path.GetFileName(_browsingArchivePath)}?", "Delete", destructive: true);
                 if (!ok) return;
                 try
                 {
-                    CodecsAndVolumes.DeleteEntriesFromArchive(_browsingArchivePath, _selectedArchiveEntryPaths.ToList(),
-                        new ArchiveSecurityOptions { Passphrase = _browsingArchivePassphraseInMem }, FindMatchingRecipientPrivateKey());
-                    TryLoadArchiveEntries(_browsingArchivePath, _browsingArchivePassphraseInMem);
+                    delBtn.IsEnabled = false;
+                    string arcSnap = _browsingArchivePath;
+                    string? pwSnap = _browsingArchivePassphraseInMem;
+                    var toDelete = _selectedArchiveEntryPaths.ToList();
+                    var recKey = FindMatchingRecipientPrivateKey();
+                    SetFooterStatus($"Removing {toDelete.Count} entry/entries from {Path.GetFileName(arcSnap)}…");
+                    var updated = await Task.Run(() =>
+                    {
+                        CodecsAndVolumes.DeleteEntriesFromArchive(arcSnap, toDelete,
+                            new ArchiveSecurityOptions { Passphrase = pwSnap }, recKey);
+                        return CodecsAndVolumes.ListArchiveEntriesUniversal(arcSnap, pwSnap, recKey).ToList();
+                    });
+                    _browsedArchiveEntries = updated;
+                    _selectedArchiveEntryPaths.Clear();
+                    SetFooterStatus($"Deleted {toDelete.Count} entry/entries from {Path.GetFileName(arcSnap)}.");
                     RebuildUi();
                 }
-                catch (Exception ex) { SetFooterStatus(ex.Message); }
+                catch (Exception ex)
+                {
+                    SetFooterStatus(ex.Message);
+                    await StepDialogs.ConfirmAsync(this, _preset, _settings, "Delete failed", ex.Message, "Close");
+                }
+                finally
+                {
+                    delBtn.IsEnabled = true;
+                }
             };
             actBar.Children.Add(renBtn);
             actBar.Children.Add(delBtn);
@@ -3111,11 +3173,29 @@ public sealed class MainWindow : Window
         try
         {
             if (OperatingSystem.IsWindows())
+            {
                 Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+            }
             else if (OperatingSystem.IsMacOS())
-                Process.Start("open", url);
+            {
+                var psi = new ProcessStartInfo("open") { UseShellExecute = false, CreateNoWindow = true };
+                psi.ArgumentList.Add(url);
+                Process.Start(psi);
+            }
             else
-                Process.Start("xdg-open", url);
+            {
+                foreach (string opener in new[] { "xdg-open", "gio", "sensible-browser" })
+                {
+                    try
+                    {
+                        var psi = new ProcessStartInfo(opener) { UseShellExecute = false, CreateNoWindow = true };
+                        if (opener == "gio") psi.ArgumentList.Add("open");
+                        psi.ArgumentList.Add(url);
+                        if (Process.Start(psi) is not null) break;
+                    }
+                    catch { /* try next Linux opener */ }
+                }
+            }
         }
         catch { }
     }

@@ -46,10 +46,15 @@ public static class ShellIntegration
     public static bool IsSupportedArchiveExtension(string path)
     {
         if (string.IsNullOrWhiteSpace(path)) return false;
-        string low = path.ToLowerInvariant();
-        return low.EndsWith(".qz") || low.EndsWith(".pqc7z") || low.EndsWith(".7z") ||
-               low.EndsWith(".zip") || low.EndsWith(".tar.zst") || low.EndsWith(".tar") ||
-               low.EndsWith(".gz") || low.EndsWith(".bz2") || low.EndsWith(".xz");
+        if (CodecsAndVolumes.IsQZipContainerPath(path)) return true;
+        string low = path.Trim().ToLowerInvariant();
+        return low.EndsWith(".7z") || low.EndsWith(".zip") || low.EndsWith(".rar") ||
+               low.EndsWith(".tar.zst") || low.EndsWith(".tzst") ||
+               low.EndsWith(".tar.gz") || low.EndsWith(".tgz") ||
+               low.EndsWith(".tar.bz2") || low.EndsWith(".tbz2") ||
+               low.EndsWith(".tar.xz") || low.EndsWith(".txz") ||
+               low.EndsWith(".tar") || low.EndsWith(".gz") ||
+               low.EndsWith(".bz2") || low.EndsWith(".xz");
     }
 
     public static (string GuiExe, string CliExe, string IconPath) ResolveAppBinaries(string? installDirOverride = null)

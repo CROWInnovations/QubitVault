@@ -2,6 +2,13 @@
 
 All notable changes to **QUBIT VAULT (`QZip` · `qz`)** are documented in this file.
 
+## [2.3.2] - 2026-12-31
+### Fixed & Hardened (Full System, UI, Binary & Cross-System Compatibility Audit)
+- **Zero-PowerShell Native Win32 USB Bus Detection (`IOCTL_STORAGE_QUERY_PROPERTY`)**: `UsbVaultEngine` now queries Windows storage bus descriptors directly via non-elevated Win32 `DeviceIoControl` (`< 1 ms`), eliminating PowerShell cold-start latency on `Scan USBs` and ensuring full USB detection on hardened corporate Windows PCs where `powershell.exe` or WMI is restricted.
+- **Cross-OS USB Binary Bundling & Headless CLI USB Operations**: Portable USB Vault initialization automatically embeds companion OS standalone binaries (`QubitVault.exe` + `Autorun.inf` for Windows and `QubitVault` for Linux) whenever available and space permits; added `qz usb-list`, `qz usb-store`, and `qz usb-extract` CLI commands (`--vault-root` / `--drives`), plus graceful headless Linux SSH detection when `$DISPLAY`/`$WAYLAND_DISPLAY` are unset.
+- **Expanded Archive Compatibility (`.qz.part001`, `.tar.gz`/`.tgz`, `.gz`, `.bz2`, `.xz`, `.rar`)**: Enabled `Extract` and `Test` UI buttons on multi-volume split `.qz.partNNN` parts and compound compressed tar streams, added streaming `.tar.gz`/`.tgz`/`.gz`/`.tar.bz2`/`.tar.xz` support across `Browse`, `Test`, and `Extract`, and normalized compound extension folder stems (`backup.tar.zst` -> `backup`).
+- **UI Responsiveness, True Console `qz.exe` CLI, High-DPI Setup & Error Handling**: Configured installed `qz.exe` on Windows with native `WINDOWS_CUI` console subsystem + UTF-8 output (for synchronous PowerShell/CMD piping, exit codes, and hidden password prompts like `7z.exe`) while keeping `QubitVault.exe` zero-console-flash `WINDOWS_GUI`; moved `Browse` archive loading/rename/delete and 3D `VaultLoginWindow` `Unseal Vault` onto non-blocking `Task.Run` background workers with modal error reporting and `Enter`-key submission; added `SetProcessDPIAware()` + antivirus file-lock retry backoff in `QubitVault-Setup.exe`; and hardened state-directory & hardware-ID fallbacks for minimal/containerized OS environments.
+
 ## [2.3.1] - 2026-12-31
 ### Added & Hardened
 - **Instant Auto-Lock on USB Unplug & Arbitrary-Port Re-Anchoring**: Active 2-second USB quorum watch across both the 3D Login Gate and the `USB vault` page immediately zeroizes the session master key in RAM and auto-locks the UI if any RAID-0 member USB drive is unplugged while open (waiting safely for any in-flight I/O call to unwind), and automatically re-anchors the array when the unplugged drive (even Drive `#1`!) is plugged back into **any** USB port or hub under a different drive letter.

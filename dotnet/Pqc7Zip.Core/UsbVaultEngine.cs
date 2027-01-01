@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.Win32.SafeHandles;
 using Org.BouncyCastle.Crypto.Digests;
 
 namespace Pqc7Zip.Core;
@@ -350,6 +351,80 @@ public static class UsbVaultEngine
         return new UsbScanReport(results, unmountedHints);
     }
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        IntPtr lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool DeviceIoControl(
+        SafeFileHandle hDevice,
+        uint dwIoControlCode,
+        byte[] lpInBuffer,
+        uint nInBufferSize,
+        byte[] lpOutBuffer,
+        uint nOutBufferSize,
+        out uint lpBytesReturned,
+        IntPtr lpOverlapped);
+
+    /// <summary>
+    /// Direct native Win32 IOCTL_STORAGE_QUERY_PROPERTY bus probe (zero PowerShell / WMI dependency, &lt; 1 ms).
+    /// Works for standard non-admin users via metadata-only access (dwDesiredAccess = 0) even on hardened
+    /// corporate Windows machines where powershell.exe or WMI is blocked by AppLocker / WDAC.
+    /// </summary>
+    public static bool TryProbeWindowsVolumeBusType(string driveRoot, out int storageBusType, out bool removableMedia)
+    {
+        storageBusType = 0;
+        removableMedia = false;
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(driveRoot))
+            return false;
+
+        string trimmed = driveRoot.Trim().TrimEnd('\\', '/');
+        if (trimmed.Length != 2 || trimmed[1] != ':')
+            return false;
+
+        const uint FILE_SHARE_READ = 0x00000001;
+        const uint FILE_SHARE_WRITE = 0x00000002;
+        const uint OPEN_EXISTING = 3;
+        const uint IOCTL_STORAGE_QUERY_PROPERTY = 0x002D1400; // StorageDeviceProperty (0), PropertyStandardQuery (0)
+
+        try
+        {
+            using SafeFileHandle hVol = CreateFileW(
+                @"\\.\" + trimmed,
+                0, // Metadata-only access: works without Administrator elevation!
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                0,
+                IntPtr.Zero);
+
+            if (hVol.IsInvalid)
+                return false;
+
+            byte[] query = new byte[12]; // PropertyId = 0 (StorageDeviceProperty), QueryType = 0 (PropertyStandardQuery)
+            byte[] desc = new byte[1024];
+            if (!DeviceIoControl(hVol, IOCTL_STORAGE_QUERY_PROPERTY, query, (uint)query.Length, desc, (uint)desc.Length, out uint returned, IntPtr.Zero)
+                || returned < 32)
+            {
+                return false;
+            }
+
+            removableMedia = desc[10] != 0;
+            storageBusType = BinaryPrimitives.ReadInt32LittleEndian(desc.AsSpan(28, 4));
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static HashSet<string> QueryOsUsbBusDriveRoots(List<string> unmountedHints)
     {
         var cmp = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
@@ -357,58 +432,89 @@ public static class UsbVaultEngine
 
         if (OperatingSystem.IsWindows())
         {
-            const string psScript =
-                "$ErrorActionPreference='SilentlyContinue'; " +
-                "$letters = New-Object System.Collections.Generic.List[string]; " +
-                "$unmounted = New-Object System.Collections.Generic.List[string]; " +
-                "$usbDisks = @(Get-Disk | Where-Object { ($_.BusType -eq 'USB' -or $_.FriendlyName -match 'USB') -and -not $_.IsSystem -and -not $_.IsBoot }); " +
-                "foreach ($dk in $usbDisks) { " +
-                "  $parts = @(Get-Partition -DiskNumber $dk.Number | Where-Object { $_.DriveLetter }); " +
-                "  if ($parts.Count -gt 0) { foreach ($pt in $parts) { $letters.Add(([string]$pt.DriveLetter) + ':') } } " +
-                "  else { $unmounted.Add(('Disk #' + $dk.Number + ' (' + $dk.FriendlyName + ', ' + [math]::Round($dk.Size/1GB,1) + ' GB) has no drive letter')) } " +
-                "} " +
-                "$wmiUsb = @(Get-CimInstance Win32_DiskDrive | Where-Object { $_.InterfaceType -eq 'USB' -or $_.PNPDeviceID -like 'USB*' }); " +
-                "foreach ($wd in $wmiUsb) { " +
-                "  $parts = @(Get-CimAssociatedInstance -InputObject $wd -ResultClassName Win32_DiskPartition); " +
-                "  foreach ($wp in $parts) { " +
-                "    $lds = @(Get-CimAssociatedInstance -InputObject $wp -ResultClassName Win32_LogicalDisk); " +
-                "    foreach ($ld in $lds) { if ($ld.DeviceID) { $letters.Add([string]$ld.DeviceID) } } " +
-                "  } " +
-                "} " +
-                "[PSCustomObject]@{ letters = @($letters | Select-Object -Unique); unmounted = @($unmounted | Select-Object -Unique) } | ConvertTo-Json -Compress";
-
+            string sysRoot = (Environment.GetEnvironmentVariable("SystemDrive") ?? "C:").TrimEnd('\\');
+            bool nativeProbeSucceeded = false;
             try
             {
-                var psi = new ProcessStartInfo("powershell.exe")
+                foreach (var di in DriveInfo.GetDrives())
                 {
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                };
-                psi.ArgumentList.Add("-NoProfile");
-                psi.ArgumentList.Add("-NonInteractive");
-                psi.ArgumentList.Add("-Command");
-                psi.ArgumentList.Add(psScript);
-                using var proc = Process.Start(psi);
-                string stdout = proc?.StandardOutput.ReadToEnd() ?? "";
-                proc?.WaitForExit(5000);
-                if (!string.IsNullOrWhiteSpace(stdout))
-                {
-                    var obj = JsonNode.Parse(stdout)?.AsObject();
-                    foreach (var l in obj?["letters"]?.AsArray() ?? [])
+                    try
                     {
-                        string? s = l?.GetValue<string>()?.Trim().TrimEnd('\\');
-                        if (!string.IsNullOrEmpty(s)) roots.Add(s);
+                        string letterColon = di.RootDirectory.FullName.TrimEnd('\\');
+                        if (string.Equals(letterColon, sysRoot, StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        if (TryProbeWindowsVolumeBusType(letterColon, out int busType, out _))
+                        {
+                            nativeProbeSucceeded = true;
+                            // STORAGE_BUS_TYPE: BusTypeUsb = 0x07, BusTypeSd = 0x0C, BusTypeMmc = 0x0D
+                            if (busType is 0x07 or 0x0C or 0x0D)
+                                roots.Add(letterColon);
+                        }
                     }
-                    foreach (var u in obj?["unmounted"]?.AsArray() ?? [])
-                    {
-                        string? s = u?.GetValue<string>()?.Trim();
-                        if (!string.IsNullOrEmpty(s)) unmountedHints.Add(s);
-                    }
+                    catch { /* skip inaccessible volume */ }
                 }
             }
-            catch { /* fallback to DriveInfo */ }
+            catch { /* fallback */ }
+
+            // Only invoke PowerShell WMI fallback when native probe found 0 mounted USB volumes (to surface unmounted USB disk hints if PowerShell is available)
+            if (roots.Count == 0 || !nativeProbeSucceeded)
+            {
+                const string psScript =
+                    "$ErrorActionPreference='SilentlyContinue'; " +
+                    "$letters = New-Object System.Collections.Generic.List[string]; " +
+                    "$unmounted = New-Object System.Collections.Generic.List[string]; " +
+                    "$usbDisks = @(Get-Disk | Where-Object { ($_.BusType -eq 'USB' -or $_.FriendlyName -match 'USB') -and -not $_.IsSystem -and -not $_.IsBoot }); " +
+                    "foreach ($dk in $usbDisks) { " +
+                    "  $parts = @(Get-Partition -DiskNumber $dk.Number | Where-Object { $_.DriveLetter }); " +
+                    "  if ($parts.Count -gt 0) { foreach ($pt in $parts) { $letters.Add(([string]$pt.DriveLetter) + ':') } } " +
+                    "  else { $unmounted.Add(('Disk #' + $dk.Number + ' (' + $dk.FriendlyName + ', ' + [math]::Round($dk.Size/1GB,1) + ' GB) has no drive letter')) } " +
+                    "} " +
+                    "[PSCustomObject]@{ letters = @($letters | Select-Object -Unique); unmounted = @($unmounted | Select-Object -Unique) } | ConvertTo-Json -Compress";
+
+                try
+                {
+                    var psi = new ProcessStartInfo("powershell.exe")
+                    {
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                    };
+                    psi.ArgumentList.Add("-NoProfile");
+                    psi.ArgumentList.Add("-NonInteractive");
+                    psi.ArgumentList.Add("-Command");
+                    psi.ArgumentList.Add(psScript);
+                    using var proc = Process.Start(psi);
+                    if (proc is not null)
+                    {
+                        var outTask = Task.Run(() => proc.StandardOutput.ReadToEnd());
+                        if (proc.WaitForExit(2500))
+                        {
+                            string stdout = outTask.GetAwaiter().GetResult();
+                            if (!string.IsNullOrWhiteSpace(stdout))
+                            {
+                                var obj = JsonNode.Parse(stdout)?.AsObject();
+                                foreach (var l in obj?["letters"]?.AsArray() ?? [])
+                                {
+                                    string? s = l?.GetValue<string>()?.Trim().TrimEnd('\\');
+                                    if (!string.IsNullOrEmpty(s)) roots.Add(s);
+                                }
+                                foreach (var u in obj?["unmounted"]?.AsArray() ?? [])
+                                {
+                                    string? s = u?.GetValue<string>()?.Trim();
+                                    if (!string.IsNullOrEmpty(s)) unmountedHints.Add(s);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            try { proc.Kill(); } catch { }
+                        }
+                    }
+                }
+                catch { /* PowerShell blocked or absent — native Win32 & DriveInfo still work */ }
+            }
         }
         else if (OperatingSystem.IsLinux())
         {
@@ -1005,6 +1111,7 @@ public static class UsbVaultEngine
         VaultDirName,
         "QubitVault.exe",
         "QubitVault",
+        "qz-linux-x64",
         "qz",
         "qz.exe",
         "Autorun.inf",
@@ -1016,6 +1123,41 @@ public static class UsbVaultEngine
         ".fseventsd",
         ".TemporaryItems",
     };
+
+    private static string? LocateCompanionOtherOsPortableBinary(string primaryBinPath)
+    {
+        string targetCompanion = OperatingSystem.IsWindows() ? "qz-linux-x64" : "QubitVault.exe";
+        string? primaryDir = Path.GetDirectoryName(Path.GetFullPath(primaryBinPath));
+        if (!string.IsNullOrEmpty(primaryDir))
+        {
+            string sibling = Path.Combine(primaryDir, targetCompanion);
+            if (File.Exists(sibling)) return sibling;
+        }
+
+        string? cur = AppContext.BaseDirectory;
+        for (int depth = 0; depth < 7 && !string.IsNullOrEmpty(cur); depth++)
+        {
+            string distCand = Path.Combine(cur, "dist", targetCompanion);
+            if (File.Exists(distCand)) return distCand;
+            cur = Directory.GetParent(cur)?.FullName;
+        }
+        return null;
+    }
+
+    private static long TryGetVolumeAvailableFreeBytes(string path)
+    {
+        try
+        {
+            string root = Path.GetPathRoot(Path.GetFullPath(path)) ?? "";
+            if (!string.IsNullOrEmpty(root))
+            {
+                var di = new DriveInfo(root);
+                if (di.IsReady) return di.AvailableFreeSpace;
+            }
+        }
+        catch { /* network/virtual mount fallback */ }
+        return long.MaxValue;
+    }
 
     public static string? LocateStandalonePortableBinary(string? explicitOverride = null)
     {
@@ -1063,72 +1205,116 @@ public static class UsbVaultEngine
         return null;
     }
 
+    private static void WriteWindowsAutorunInf(string memberRoot, string? vaultLabel)
+    {
+        string autorunPath = Path.Combine(memberRoot, "Autorun.inf");
+        try
+        {
+            if (File.Exists(autorunPath))
+                File.SetAttributes(autorunPath, FileAttributes.Normal);
+        }
+        catch { }
+
+        string safeLabel = new string((vaultLabel ?? "QUBIT VAULT").Where(c => c >= 32 && c != '"' && c != '\r' && c != '\n').Take(32).ToArray());
+        string autorun =
+            "[Autorun]\r\n" +
+            "open=QubitVault.exe\r\n" +
+            "action=Unlock QUBIT VAULT (Post-Quantum Encrypted USB)\r\n" +
+            "icon=QubitVault.exe,0\r\n" +
+            $"label={safeLabel} (Locked)\r\n" +
+            "shell\\unlock=Unlock QUBIT VAULT\r\n" +
+            "shell\\unlock\\command=QubitVault.exe\r\n" +
+            "shell=unlock\r\n";
+        CodecsAndVolumes.AtomicWrite(autorunPath, Encoding.ASCII.GetBytes(autorun));
+        try { if (OperatingSystem.IsWindows()) File.SetAttributes(autorunPath, FileAttributes.Hidden); } catch { }
+    }
+
+    private static void AtomicEmbedBinaryFile(string srcPath, string dstPath, bool markUnixExecutable)
+    {
+        if (string.Equals(Path.GetFullPath(srcPath), Path.GetFullPath(dstPath),
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+            return;
+
+        string dir = Path.GetDirectoryName(dstPath)!;
+        string tmpPath = Path.Combine(dir, $".qv_embed_{Guid.NewGuid():N}.tmp");
+        try
+        {
+            File.Copy(srcPath, tmpPath, overwrite: true);
+            File.Move(tmpPath, dstPath, overwrite: true);
+            if (markUnixExecutable && !OperatingSystem.IsWindows())
+            {
+                try
+                {
+                    File.SetUnixFileMode(dstPath,
+                        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                        UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                        UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+                }
+                catch { /* FAT32/exFAT without POSIX mode bits */ }
+            }
+        }
+        catch
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            throw;
+        }
+    }
+
     private static string? EmbedStandaloneVaultExecutableOnUsb(string memberRoot, string vaultLabel, string? explicitBinaryPath)
     {
         string? srcBin = LocateStandalonePortableBinary(explicitBinaryPath);
         if (srcBin is null || !File.Exists(srcBin))
             return null;
 
+        long primaryLen = new FileInfo(srcBin).Length;
+        if (TryGetVolumeAvailableFreeBytes(memberRoot) < primaryLen + 8L * 1024 * 1024)
+            return null;
+
+        string primaryResult;
         if (OperatingSystem.IsWindows())
         {
             string dstExe = Path.Combine(memberRoot, "QubitVault.exe");
-            if (!string.Equals(Path.GetFullPath(srcBin), Path.GetFullPath(dstExe), StringComparison.OrdinalIgnoreCase))
-            {
-                string tmpExe = Path.Combine(memberRoot, $".qv_embed_{Guid.NewGuid():N}.tmp");
-                try
-                {
-                    File.Copy(srcBin, tmpExe, overwrite: true);
-                    File.Move(tmpExe, dstExe, overwrite: true);
-                }
-                catch
-                {
-                    try { if (File.Exists(tmpExe)) File.Delete(tmpExe); } catch { }
-                    throw;
-                }
-            }
-
-            // Write clean Windows Autorun.inf pointing directly to the built-in QubitVault.exe (zero .bat/.ps1 scripts!)
-            string autorunPath = Path.Combine(memberRoot, "Autorun.inf");
-            try
-            {
-                if (File.Exists(autorunPath))
-                    File.SetAttributes(autorunPath, FileAttributes.Normal);
-            }
-            catch { }
-
-            string safeLabel = new string((vaultLabel ?? "QUBIT VAULT").Where(c => c >= 32 && c != '"' && c != '\r' && c != '\n').Take(32).ToArray());
-            string autorun =
-                "[Autorun]\r\n" +
-                "open=QubitVault.exe\r\n" +
-                "action=Unlock QUBIT VAULT (Post-Quantum Encrypted USB)\r\n" +
-                "icon=QubitVault.exe,0\r\n" +
-                $"label={safeLabel} (Locked)\r\n" +
-                "shell\\unlock=Unlock QUBIT VAULT\r\n" +
-                "shell\\unlock\\command=QubitVault.exe\r\n" +
-                "shell=unlock\r\n";
-            CodecsAndVolumes.AtomicWrite(autorunPath, Encoding.ASCII.GetBytes(autorun));
-            try { File.SetAttributes(autorunPath, FileAttributes.Hidden); } catch { }
-            return dstExe;
+            AtomicEmbedBinaryFile(srcBin, dstExe, markUnixExecutable: false);
+            WriteWindowsAutorunInf(memberRoot, vaultLabel);
+            primaryResult = dstExe;
         }
         else
         {
             string dstBin = Path.Combine(memberRoot, "QubitVault");
-            if (!string.Equals(Path.GetFullPath(srcBin), Path.GetFullPath(dstBin), StringComparison.Ordinal))
-            {
-                string tmpBin = Path.Combine(memberRoot, $".qv_embed_{Guid.NewGuid():N}.tmp");
-                File.Copy(srcBin, tmpBin, overwrite: true);
-                File.Move(tmpBin, dstBin, overwrite: true);
-            }
+            AtomicEmbedBinaryFile(srcBin, dstBin, markUnixExecutable: true);
+            primaryResult = dstBin;
+        }
+
+        // Cross-OS USB Portability: when companion OS standalone binary is available alongside primary (and USB has >= 64 MB extra headroom),
+        // embed both Windows (QubitVault.exe + Autorun.inf) and Linux (QubitVault) binaries so the USB unlocks natively on either OS!
+        if (string.IsNullOrWhiteSpace(explicitBinaryPath) ||
+            File.Exists(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(explicitBinaryPath)) ?? "",
+                OperatingSystem.IsWindows() ? "qz-linux-x64" : "QubitVault.exe")))
+        {
             try
             {
-                File.SetUnixFileMode(dstBin,
-                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
-                    UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
-                    UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+                string? companion = LocateCompanionOtherOsPortableBinary(srcBin);
+                if (!string.IsNullOrEmpty(companion) && File.Exists(companion))
+                {
+                    long compLen = new FileInfo(companion).Length;
+                    if (TryGetVolumeAvailableFreeBytes(memberRoot) >= compLen + 64L * 1024 * 1024)
+                    {
+                        if (OperatingSystem.IsWindows())
+                        {
+                            AtomicEmbedBinaryFile(companion, Path.Combine(memberRoot, "QubitVault"), markUnixExecutable: true);
+                        }
+                        else
+                        {
+                            AtomicEmbedBinaryFile(companion, Path.Combine(memberRoot, "QubitVault.exe"), markUnixExecutable: false);
+                            WriteWindowsAutorunInf(memberRoot, vaultLabel);
+                        }
+                    }
+                }
             }
-            catch { /* FAT32 without POSIX mode bits */ }
-            return dstBin;
+            catch { /* optional cross-OS companion copy is best-effort */ }
         }
+
+        return primaryResult;
     }
 
     private static List<string> CollectLooseUnencryptedEntries(string memberRoot)

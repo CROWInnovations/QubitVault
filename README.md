@@ -3,7 +3,7 @@
 
   <p>
     <a href="https://crowinnovations.com"><img src="https://img.shields.io/badge/Engineered_by-CROW_Innovations-683AD7?style=flat-square" alt="CROW Innovations" /></a>
-    <img src="https://img.shields.io/badge/Version-2.3.1-5324B4?style=flat-square" alt="Version 2.3.1" />
+    <img src="https://img.shields.io/badge/Version-2.3.2-5324B4?style=flat-square" alt="Version 2.3.2" />
     <img src="https://img.shields.io/badge/NIST_PQC-FIPS_203_%7C_204_%7C_205-0F766E?style=flat-square" alt="NIST FIPS 203 204 205" />
     <img src="https://img.shields.io/badge/Platform-Windows_x64_%7C_Linux_x64-1D4ED8?style=flat-square" alt="Windows and Linux" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-334155?style=flat-square" alt="Apache-2.0 License" /></a>
@@ -22,7 +22,7 @@
 
 QUBIT VAULT opens cleanly with **no pre-loaded default directory**—pick any directory or file(s) via the top action buttons (or drag-and-drop) to inspect them in the structured bottom target table (`Drive`, `Directory Location`, `Selected Folder / File Name(s)`, `Files / Type`, `Total Size`, `Modified`), while right-clicking any file in Explorer or Linux opens an instant standalone **PQC Hash Popup Window**:
 
-![Qubit Vault 2.3.1 Create Archive with Selected Targets](docs/images/ui_main_light.png)
+![Qubit Vault 2.3.2 Create Archive with Selected Targets](docs/images/ui_main_light.png)
 
 | Right-Click Standalone PQC Hash Popup (`BLAKE3` / `SHA-384` / `CRC-32`) | Local User vs Everyone Installer Prompt (`QubitVault-Setup.exe`) |
 | --- | --- |
@@ -32,13 +32,13 @@ QUBIT VAULT opens cleanly with **no pre-loaded default directory**—pick any di
 <summary><b>View Clean Startup, Dark Mode, Settings Scope &amp; About Popup Screenshots</b></summary>
 <br />
 
-![Qubit Vault 2.3.1 Clean Startup](docs/images/ui_clean_startup.png)
+![Qubit Vault 2.3.2 Clean Startup](docs/images/ui_clean_startup.png)
 
-![Qubit Vault 2.3.1 Dark Mode](docs/images/ui_main_dark.png)
+![Qubit Vault 2.3.2 Dark Mode](docs/images/ui_main_dark.png)
 
 ![USER vs SYSTEM Integration Scope](docs/images/ui_settings_scope.png)
 
-![About Qubit Vault 2.3.1](docs/images/ui_about_popup.png)
+![About Qubit Vault 2.3.2](docs/images/ui_about_popup.png)
 </details>
 
 ---
@@ -123,9 +123,12 @@ qz d  --passphrase-env QZ_PW backup.qz Documents/obsolete.txt
 qz h -scrc* ./Report.pdf
 qz b
 
-# Scan removable USB drives & initialize a 3-of-3 Multi-USB Quantum RAID-0 Vault from CLI:
+# Scan removable USB drives & initialize / store / list / extract a 3-of-3 Multi-USB Quantum RAID-0 Vault from CLI:
 qz usb-scan
-qz usb-init --drives E:\ F:\ G:\ --label "FIELD-RAID0" --passphrase-env QZ_PW --hardware-lock
+qz usb-init --drives E:\ F:\ G:\ --label "FIELD-RAID0" --passphrase-env QZ_PW
+qz usb-store --vault-root E:\ --passphrase-env QZ_PW -i ./Documents ./Report.pdf
+qz usb-list --vault-root E:\ --passphrase-env QZ_PW
+qz usb-extract --vault-root E:\ --passphrase-env QZ_PW -o ./RestoredVault
 Remove-Item Env:\QZ_PW
 ```
 

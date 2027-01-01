@@ -1260,4 +1260,123 @@ public sealed class Pqc7ZipCrossPlatformTests
             try { Directory.Delete(td, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void Test17_FullCompatibilityAudit_SplitVolumeDetection_TarGzStreaming_NativeUsbBusProbe_CrossOsUsbEmbed_And_HeadlessUsbCli()
+    {
+        string td = Directory.CreateTempSubdirectory("qv_compat_audit_").FullName;
+        try
+        {
+            // 1. Split-volume & compound archive extension recognition + clean folder stem stripping
+            Assert.True(ShellIntegration.IsSupportedArchiveExtension(@"D:\Vault\backup.qz.part001"));
+            Assert.True(ShellIntegration.IsSupportedArchiveExtension(@"D:\Vault\archive.tar.gz"));
+            Assert.True(ShellIntegration.IsSupportedArchiveExtension(@"D:\Vault\archive.tgz"));
+            Assert.True(ShellIntegration.IsSupportedArchiveExtension(@"D:\Vault\bundle.rar"));
+            Assert.Equal("backup", CodecsAndVolumes.GetCleanArchiveStemName(@"D:\Vault\backup.tar.zst"));
+            Assert.Equal("backup", CodecsAndVolumes.GetCleanArchiveStemName(@"D:\Vault\backup.tar.gz"));
+            Assert.Equal("dataset", CodecsAndVolumes.GetCleanArchiveStemName(@"D:\Vault\dataset.qz.part001"));
+
+            // 2. Streaming .tar.gz (.tgz) & single .gz List / Test / Extract compatibility
+            string tgzPath = Path.Combine(td, "sample.tar.gz");
+            using (var fs = new FileStream(tgzPath, FileMode.Create, FileAccess.Write))
+            using (var gz = new System.IO.Compression.GZipStream(fs, System.IO.Compression.CompressionLevel.Optimal))
+            using (var tw = new System.Formats.Tar.TarWriter(gz, System.Formats.Tar.TarEntryFormat.Pax))
+            {
+                byte[] payload = System.Text.Encoding.UTF8.GetBytes("Cross-Platform TarGz Streaming Payload 2026");
+                using var ms = new MemoryStream(payload);
+                tw.WriteEntry(new System.Formats.Tar.PaxTarEntry(System.Formats.Tar.TarEntryType.RegularFile, "sub/hello.txt")
+                {
+                    DataStream = ms,
+                    ModificationTime = DateTimeOffset.UtcNow,
+                });
+            }
+
+            var tgzEntries = CodecsAndVolumes.ListArchiveEntriesUniversal(tgzPath);
+            Assert.Single(tgzEntries);
+            Assert.Equal("sub/hello.txt", tgzEntries[0].RelPath);
+
+            var (vFiles, vBytes, vSummary) = CodecsAndVolumes.TestArchiveIntegrity(tgzPath);
+            Assert.Equal(1, vFiles);
+            Assert.True(vBytes > 10);
+            Assert.Contains("Everything is Ok", vSummary);
+
+            string tgzOut = Path.Combine(td, "tgz_out");
+            var tgzExt = CodecsAndVolumes.ExtractLegacyArchiveCrossPlatform(tgzPath, tgzOut);
+            Assert.Single(tgzExt);
+            Assert.Equal("Cross-Platform TarGz Streaming Payload 2026", File.ReadAllText(Path.Combine(tgzOut, "sub", "hello.txt")));
+
+            string gzPath = Path.Combine(td, "readme.txt.gz");
+            using (var gfs = new FileStream(gzPath, FileMode.Create, FileAccess.Write))
+            using (var gzs = new System.IO.Compression.GZipStream(gfs, System.IO.Compression.CompressionLevel.Fastest))
+            {
+                byte[] b = System.Text.Encoding.UTF8.GetBytes("Single GZip Stream Test");
+                gzs.Write(b, 0, b.Length);
+            }
+            Assert.Single(CodecsAndVolumes.ListArchiveEntriesUniversal(gzPath));
+            Assert.Equal(1, CodecsAndVolumes.TestArchiveIntegrity(gzPath).VerifiedFiles);
+            string gzOut = Path.Combine(td, "gz_out");
+            CodecsAndVolumes.ExtractLegacyArchiveCrossPlatform(gzPath, gzOut);
+            Assert.Equal("Single GZip Stream Test", File.ReadAllText(Path.Combine(gzOut, "readme.txt")));
+
+            // 3. Direct non-elevated native Win32 storage bus probe (zero PowerShell required)
+            if (OperatingSystem.IsWindows())
+            {
+                string sysDrive = (Environment.GetEnvironmentVariable("SystemDrive") ?? "C:").TrimEnd('\\');
+                bool probed = UsbVaultEngine.TryProbeWindowsVolumeBusType(sysDrive, out int busType, out _);
+                Assert.True(probed);
+                Assert.True(busType > 0);
+            }
+
+            // 4. Cross-OS USB portable executable bundling + CLI --drives & usb-store / usb-list / usb-extract
+            string fakeBinDir = Path.Combine(td, "fake_bins");
+            Directory.CreateDirectory(fakeBinDir);
+            string fakeWin = Path.Combine(fakeBinDir, "QubitVault.exe");
+            string fakeLin = Path.Combine(fakeBinDir, "qz-linux-x64");
+            File.WriteAllBytes(fakeWin, "MZ-WIN-PORTABLE-STUB"u8.ToArray());
+            File.WriteAllBytes(fakeLin, "\x7fELF-LIN-PORTABLE-STUB"u8.ToArray());
+
+            string usb1 = Path.Combine(td, "UsbA");
+            string usb2 = Path.Combine(td, "UsbB");
+            Directory.CreateDirectory(usb1);
+            Directory.CreateDirectory(usb2);
+
+            const string envVar = "QV_TEST17_CLI_PW";
+            Environment.SetEnvironmentVariable(envVar, "CrossSystem-CLI-2026!");
+            try
+            {
+                var initRes = UsbVaultEngine.InitializeUsbPqcVault([usb1, usb2], new VaultSetupConfig
+                {
+                    VaultLabel = "CROSS-OS-2USB",
+                    Passphrase = Environment.GetEnvironmentVariable(envVar)!,
+                    BundlePortableAppOnUsb = true,
+                    PortableExecutableSourcePath = OperatingSystem.IsWindows() ? fakeWin : fakeLin,
+                });
+                Assert.Equal(2, initRes["member_count"]!.GetValue<int>());
+                // Both Windows (QubitVault.exe + Autorun.inf) and Linux (QubitVault) binaries embedded on every USB!
+                Assert.True(File.Exists(Path.Combine(usb1, "QubitVault.exe")));
+                Assert.True(File.Exists(Path.Combine(usb1, "QubitVault")));
+                Assert.True(File.Exists(Path.Combine(usb1, "Autorun.inf")));
+                Assert.True(File.Exists(Path.Combine(usb2, "QubitVault.exe")));
+                Assert.True(File.Exists(Path.Combine(usb2, "QubitVault")));
+
+                string cliDoc = Path.Combine(td, "cli_doc.txt");
+                File.WriteAllText(cliDoc, "Headless CLI Multi-USB RAID-0 Round-Trip Verified!");
+
+                Assert.Equal(0, Program.RunCli(["usb-store", "--vault-root", usb1, "--passphrase-env", envVar, "-i", cliDoc]));
+                Assert.Equal(0, Program.RunCli(["usb-list", "--drive", usb2, "--passphrase-env", envVar]));
+
+                string cliOut = Path.Combine(td, "cli_extracted");
+                Assert.Equal(0, Program.RunCli(["usb-extract", "--vault-root", usb2, "--passphrase-env", envVar, "-o", cliOut]));
+                Assert.Equal("Headless CLI Multi-USB RAID-0 Round-Trip Verified!", File.ReadAllText(Path.Combine(cliOut, "cli_doc.txt")));
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable(envVar, null);
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(td, recursive: true); } catch { }
+        }
+    }
 }

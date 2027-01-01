@@ -19,6 +19,9 @@ internal static class QubitVaultSetupProgram
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool CreateHardLink(string lpFileName, string lpExistingFileName, IntPtr lpSecurityAttributes);
 
+    [DllImport("user32.dll")]
+    private static extern bool SetProcessDPIAware();
+
     internal static bool IsAdministrator()
     {
         try
@@ -163,6 +166,7 @@ internal static class QubitVaultSetupProgram
             return 0;
         }
 
+        try { SetProcessDPIAware(); } catch { }
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         Application.Run(new SetupWizardForm(installDir, systemScope, uninstall));
@@ -256,8 +260,20 @@ internal static class QubitVaultSetupProgram
                     {
                         es.CopyTo(outFs);
                     }
-                    if (File.Exists(outPath)) File.Delete(outPath);
-                    File.Move(tmpPath, outPath);
+                    for (int retry = 0; retry < 4; retry++)
+                    {
+                        try
+                        {
+                            if (File.Exists(outPath)) File.Delete(outPath);
+                            File.Move(tmpPath, outPath);
+                            break;
+                        }
+                        catch (IOException)
+                        {
+                            if (retry == 3) throw;
+                            System.Threading.Thread.Sleep(150);
+                        }
+                    }
                 }
             }
         }
@@ -270,8 +286,8 @@ internal static class QubitVaultSetupProgram
         try
         {
             if (File.Exists(qzAlias)) File.Delete(qzAlias);
-            if (!CreateHardLink(qzAlias, mainExe, IntPtr.Zero))
-                File.Copy(mainExe, qzAlias, overwrite: true);
+            File.Copy(mainExe, qzAlias, overwrite: true);
+            SetWindowsPeConsoleSubsystem(qzAlias);
         }
         catch { }
 
@@ -300,7 +316,7 @@ internal static class QubitVaultSetupProgram
             using (var uk = hive.CreateSubKey(UninstallRegKey))
             {
                 uk.SetValue("DisplayName", "QUBIT VAULT (QZip Post-Quantum 7-Zip & Multi-USB Vault)");
-                uk.SetValue("DisplayVersion", "2.3.1");
+                uk.SetValue("DisplayVersion", "2.3.2");
                 uk.SetValue("Publisher", "CROW Innovations (https://crowinnovations.com)");
                 uk.SetValue("InstallLocation", fullDir);
                 uk.SetValue("InstallScope", systemScope ? "System" : "User");
@@ -374,7 +390,7 @@ internal static class QubitVaultSetupProgram
         }
 
         string selfExe = Path.GetFullPath(Process.GetCurrentProcess().MainModule.FileName);
-        string[] ownedFiles = { "QubitVault.exe", "qz.exe", "qubit_vault.ico", "LICENSE", "NOTICE", "Uninstall-QubitVault.cmd" };
+        string[] ownedFiles = { "QubitVault.exe", "qz.exe", "qz-linux-x64", "qubit_vault.ico", "LICENSE", "NOTICE", "Uninstall-QubitVault.cmd" };
         foreach (string fn in ownedFiles)
         {
             string fp = Path.Combine(fullDir, fn);
@@ -389,6 +405,33 @@ internal static class QubitVaultSetupProgram
                 Directory.Delete(fullDir, false);
         }
         catch { }
+    }
+
+    private static void SetWindowsPeConsoleSubsystem(string pePath)
+    {
+        using (var fs = new FileStream(pePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            if (fs.Length < 512) return;
+            byte[] mz = new byte[2];
+            if (fs.Read(mz, 0, 2) != 2 || mz[0] != (byte)'M' || mz[1] != (byte)'Z') return;
+            fs.Seek(0x3C, SeekOrigin.Begin);
+            byte[] b4 = new byte[4];
+            if (fs.Read(b4, 0, 4) != 4) return;
+            int peOff = BitConverter.ToInt32(b4, 0);
+            if (peOff < 64 || peOff > fs.Length - 160) return;
+            fs.Seek(peOff, SeekOrigin.Begin);
+            if (fs.Read(b4, 0, 4) != 4 || BitConverter.ToUInt32(b4, 0) != 0x00004550u) return; // "PE\0\0"
+            fs.Seek(peOff + 0x18, SeekOrigin.Begin);
+            byte[] b2 = new byte[2];
+            if (fs.Read(b2, 0, 2) != 2) return;
+            ushort optMagic = BitConverter.ToUInt16(b2, 0);
+            if (optMagic != 0x020B && optMagic != 0x010B) return;
+            fs.Seek(peOff + 0x58, SeekOrigin.Begin);
+            fs.Write(new byte[4], 0, 4); // Clear OptionalHeader CheckSum to 0 (valid for user-mode PE)
+            fs.Seek(peOff + 0x5C, SeekOrigin.Begin);
+            fs.Write(BitConverter.GetBytes((ushort)3), 0, 2); // IMAGE_SUBSYSTEM_WINDOWS_CUI = 3
+            fs.Flush();
+        }
     }
 
     private static void CreateShortcut(string lnkPath, string targetExe, string workDir, string iconExe, string desc)
@@ -423,7 +466,7 @@ internal sealed class SetupWizardForm : Form
 
     public SetupWizardForm(string defaultDir, bool initialSystemScope, bool startInUninstall)
     {
-        Text = "QUBIT VAULT v2.3.1 Setup — QZip Post-Quantum 7-Zip (CROW Innovations)";
+        Text = "QUBIT VAULT v2.3.2 Setup — QZip Post-Quantum 7-Zip (CROW Innovations)";
         ClientSize = new Size(660, 530);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;

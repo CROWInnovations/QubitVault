@@ -117,6 +117,18 @@ public sealed class VaultLoginWindow : Window
         _unlockBtn.HorizontalContentAlignment = HorizontalAlignment.Center;
         _unlockBtn.Click += OnUnlockClicked;
 
+        void SubmitUnlockOnEnter(object? s, Avalonia.Input.KeyEventArgs ke)
+        {
+            if (ke.Key == Avalonia.Input.Key.Enter && _unlockBtn.IsEnabled)
+            {
+                ke.Handled = true;
+                OnUnlockClicked(s, ke);
+            }
+        }
+        _passBox.KeyDown += SubmitUnlockOnEnter;
+        _totpBox.KeyDown += SubmitUnlockOnEnter;
+        _ssoSubjectBox.KeyDown += SubmitUnlockOnEnter;
+
         var titleTxt = MakeText("QUBIT VAULT · USB GATE", 16.5, FontWeight.Bold, _preset.TxtPrimary);
         var subTxt = MakeText("Enter required credentials in sequence to unseal session keys.", 12, FontWeight.Normal, _preset.TxtMuted);
         var hwBadge = MakeMetaChip("Hardware Locked");
@@ -343,15 +355,27 @@ public sealed class VaultLoginWindow : Window
         }
     }
 
-    private void OnUnlockClicked(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    private async void OnUnlockClicked(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
     {
+        if (!_unlockBtn.IsEnabled) return;
+        string prevLabel = _unlockBtn.Content?.ToString() ?? "Unseal Vault";
+        _unlockBtn.IsEnabled = false;
+        _unlockBtn.Content = "Unsealing…";
+        Interlocked.Increment(ref _activeVaultIoCount);
         try
         {
-            var (dek, info) = UsbVaultEngine.AuthenticateUsbVault(
-                _vaultRoot,
-                _passBox.Text ?? "",
-                _totpBox.Text ?? "",
-                _ssoSubjectBox.Text ?? "");
+            string rootSnap = _vaultRoot;
+            string pwSnap = _passBox.Text ?? "";
+            string totpSnap = _totpBox.Text ?? "";
+            string ssoSnap = _ssoSubjectBox.Text ?? "";
+
+            var (dek, info, listed) = await Task.Run(() =>
+            {
+                var (d, inf) = UsbVaultEngine.AuthenticateUsbVault(rootSnap, pwSnap, totpSnap, ssoSnap);
+                var fl = UsbVaultEngine.VaultListFiles(rootSnap, d);
+                return (d, inf, fl);
+            });
+
             _unlockedDek = dek;
             _lattice.IsDeniedState = false;
             _errorTxt.IsVisible = false;
@@ -364,7 +388,7 @@ public sealed class VaultLoginWindow : Window
             int epoch = info["pfs_ratchet_epoch"]?.GetValue<int>() ?? 2;
             _expTitle.Text = info["vault_label"]?.GetValue<string>() ?? "Unlocked PQC USB Vault";
             _expEpoch.Text = $"PFS Ratchet Epoch: #{epoch} · {(mCnt > 1 ? $"{mCnt}-Drive RAID-0" : "Single USB")}";
-            RenderFilesList(UsbVaultEngine.VaultListFiles(_vaultRoot, _unlockedDek));
+            RenderFilesList(listed);
         }
         catch (Exception ex)
         {
@@ -373,6 +397,15 @@ public sealed class VaultLoginWindow : Window
                 ? ex.Message
                 : "Authentication denied.";
             _errorTxt.IsVisible = true;
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _activeVaultIoCount);
+            if (_unlockedDek is null)
+            {
+                _unlockBtn.Content = prevLabel;
+                _unlockBtn.IsEnabled = true;
+            }
         }
     }
 

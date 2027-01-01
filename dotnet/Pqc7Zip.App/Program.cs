@@ -65,8 +65,8 @@ public sealed class FortressAvaloniaApp : Application
 
 public static class Program
 {
-    public const string VersionString = "2.3.1";
-    public const string BannerLine = "QUBIT VAULT v2.3.1 · QZip (qz) Post-Quantum 7-Zip & Multi-USB Vault (CROW Innovations · https://crowinnovations.com)";
+    public const string VersionString = "2.3.2";
+    public const string BannerLine = "QUBIT VAULT v2.3.2 · QZip (qz) Post-Quantum 7-Zip & Multi-USB Vault (CROW Innovations · https://crowinnovations.com)";
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool AttachConsole(int dwProcessId);
@@ -119,6 +119,11 @@ public static class Program
         catch { /* headless / non-console parent */ }
     }
 
+    private static bool IsHeadlessLinuxWithoutDisplay() =>
+        OperatingSystem.IsLinux() &&
+        string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("DISPLAY")) &&
+        string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("WAYLAND_DISPLAY"));
+
     [STAThread]
     public static int Main(string[] args)
     {
@@ -127,6 +132,12 @@ public static class Program
 
         if (args.Length == 0)
         {
+            if (IsHeadlessLinuxWithoutDisplay())
+            {
+                Console.Error.WriteLine(BannerLine);
+                Console.Error.WriteLine("No X11 or Wayland display detected. Run 'qz --help' for full CLI & Multi-USB Vault commands.");
+                return 1;
+            }
             var (autoMode, autoVault) = DetectStartupModeForDirectory(ResolveSelfExecutableDirectory(), args);
             FortressAvaloniaApp.LaunchMode = autoMode;
             FortressAvaloniaApp.TargetVaultPath = autoVault;
@@ -137,6 +148,11 @@ public static class Program
 
         if (args[0].Equals("gui", StringComparison.OrdinalIgnoreCase))
         {
+            if (IsHeadlessLinuxWithoutDisplay())
+            {
+                Console.Error.WriteLine("Cannot launch desktop GUI: no X11 or Wayland display detected. Use 'qz --help' for CLI mode.");
+                return 1;
+            }
             ParseGuiArgs(args);
             return BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
         }
@@ -257,6 +273,7 @@ public static class Program
 
     public static int RunCli(string[] args)
     {
+        try { Console.OutputEncoding = Encoding.UTF8; } catch { }
         string cmd = args[0].ToLowerInvariant();
 
         if (cmd is "--version" or "-v" or "version")
@@ -297,7 +314,33 @@ public static class Program
             if (!string.IsNullOrEmpty(selfPath) && File.Exists(selfPath) && !string.Equals(Path.GetFullPath(selfPath), Path.GetFullPath(dstBin), StringComparison.OrdinalIgnoreCase))
             {
                 File.Copy(selfPath, dstBin, overwrite: true);
-                if (!OperatingSystem.IsWindows())
+                if (OperatingSystem.IsWindows())
+                {
+                    string qzAlias = Path.Combine(installDir, "qz.exe");
+                    try
+                    {
+                        File.Copy(dstBin, qzAlias, overwrite: true);
+                        using var fs = new FileStream(qzAlias, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                        if (fs.Length >= 512)
+                        {
+                            Span<byte> b4 = stackalloc byte[4];
+                            fs.Seek(0x3C, SeekOrigin.Begin);
+                            if (fs.Read(b4) == 4)
+                            {
+                                int peOff = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(b4);
+                                if (peOff >= 64 && peOff <= fs.Length - 160)
+                                {
+                                    fs.Seek(peOff + 0x58, SeekOrigin.Begin);
+                                    fs.Write([0, 0, 0, 0]);
+                                    fs.Seek(peOff + 0x5C, SeekOrigin.Begin);
+                                    fs.Write([3, 0]); // IMAGE_SUBSYSTEM_WINDOWS_CUI = 3
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+                else
                 {
                     try
                     {
@@ -453,7 +496,7 @@ public static class Program
 
         if (cmd == "usb-init")
         {
-            var roots = GetMultiOpt(args, "--vault-root").Select(x => ValidateCliPath(x, "--vault-root")).ToList();
+            var roots = GetMultiOpt(args, "--vault-root", "--drives").Select(x => ValidateCliPath(x, "--vault-root")).ToList();
             string label = GetOpt(args, "--label", "QUBIT-VAULT-USB");
             string pwEnv = GetOpt(args, "--passphrase-env", "");
             string pw = string.IsNullOrEmpty(pwEnv) ? "" : (Environment.GetEnvironmentVariable(pwEnv) ?? "");
@@ -477,6 +520,59 @@ public static class Program
             });
             Console.WriteLine(res.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
             return 0;
+        }
+
+        if (cmd is "usb-list" or "usb-store" or "usb-extract")
+        {
+            string vaultRoot = ValidateCliPath(GetRequiredOpt(args, "--vault-root", "--drive"), "--vault-root");
+            string pwEnv = GetOpt(args, "--passphrase-env", "");
+            string? pw = string.IsNullOrEmpty(pwEnv) ? null : Environment.GetEnvironmentVariable(pwEnv);
+            if (string.IsNullOrEmpty(pw) && HasFlag(args, "-p"))
+                pw = ReadHiddenConsolePassword("Enter USB Vault passphrase: ");
+            string totp = GetOpt(args, "--totp", "");
+            string sso = GetOpt(args, "--sso-subject", "");
+
+            var (dek, info) = UsbVaultEngine.AuthenticateUsbVault(vaultRoot, pw ?? "", totp, sso);
+            try
+            {
+                if (cmd == "usb-list")
+                {
+                    var listed = UsbVaultEngine.VaultListFiles(vaultRoot, dek);
+                    Console.WriteLine(JsonSerializer.Serialize(new
+                    {
+                        vault = info,
+                        files = listed,
+                    }, new JsonSerializerOptions { WriteIndented = true }));
+                }
+                else if (cmd == "usb-store")
+                {
+                    var inputs = GetMultiOpt(args, "-i", "--inputs").Select(x => ValidateCliPath(x, "--inputs")).ToList();
+                    int stored = UsbVaultEngine.VaultStoreFiles(vaultRoot, dek, inputs);
+                    Console.WriteLine(new JsonObject
+                    {
+                        ["stored_total_files"] = stored,
+                        ["array_uuid"] = info["array_uuid"]?.DeepClone(),
+                        ["pfs_ratchet_epoch"] = info["pfs_ratchet_epoch"]?.DeepClone(),
+                    }.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+                }
+                else
+                {
+                    string outDir = UsbVaultEngine.ValidateSafeExtractionDestination(
+                        ValidateCliPath(GetRequiredOpt(args, "-o", "--output"), "--output"));
+                    var extracted = UsbVaultEngine.VaultExtractFiles(vaultRoot, dek, outDir);
+                    Console.WriteLine(JsonSerializer.Serialize(new
+                    {
+                        extracted_count = extracted.Count,
+                        output_dir = outDir,
+                        files = extracted,
+                    }, new JsonSerializerOptions { WriteIndented = true }));
+                }
+                return 0;
+            }
+            finally
+            {
+                CryptoEngine.Zeroize(dek);
+            }
         }
 
         throw new ArgumentException($"Unknown command '{cmd}'. Run 'qz --help'.");
@@ -938,6 +1034,8 @@ public static class Program
         Console.WriteLine("  context-menu           : --install | --uninstall | --status (Windows Explorer & Linux right-click)");
         Console.WriteLine("  keygen                 : Generate NIST PQC Hybrid KEM or Signature keypair");
         Console.WriteLine("  usb-scan / usb-init    : Scan USB bus or provision 1..32-drive Quantum RAID-0 USB Vault");
+        Console.WriteLine("  usb-list / usb-store   : Unlock & list or stripe files into a 1..32-drive Quantum RAID-0 USB Vault");
+        Console.WriteLine("  usb-extract            : Unlock & decrypt files from a 1..32-drive Quantum RAID-0 USB Vault");
         Console.WriteLine("  repair-parity          : Heal damaged archive bytes via Reed-Solomon .par file");
     }
 

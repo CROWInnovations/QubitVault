@@ -15,12 +15,41 @@ public static class CrossPlatformAuth
     {
         get
         {
-            string qvDir = OperatingSystem.IsWindows()
-                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "QubitVault")
-                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "share", "QubitVault");
-            string legacyDir = OperatingSystem.IsWindows()
-                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PQC-7Zip")
-                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "share", "PQC-7Zip");
+            string baseDir;
+            if (OperatingSystem.IsWindows())
+            {
+                baseDir = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (string.IsNullOrWhiteSpace(baseDir))
+                    baseDir = Environment.GetEnvironmentVariable("LOCALAPPDATA") ?? "";
+                if (string.IsNullOrWhiteSpace(baseDir))
+                {
+                    string prof = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                    if (!string.IsNullOrWhiteSpace(prof))
+                        baseDir = Path.Combine(prof, "AppData", "Local");
+                }
+                if (string.IsNullOrWhiteSpace(baseDir))
+                    baseDir = Path.Combine(Path.GetTempPath(), "QubitVault-LocalState");
+            }
+            else
+            {
+                string? xdg = Environment.GetEnvironmentVariable("XDG_DATA_HOME");
+                if (!string.IsNullOrWhiteSpace(xdg))
+                {
+                    baseDir = xdg;
+                }
+                else
+                {
+                    string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                    if (string.IsNullOrWhiteSpace(home))
+                        home = Environment.GetEnvironmentVariable("HOME") ?? "";
+                    baseDir = !string.IsNullOrWhiteSpace(home)
+                        ? Path.Combine(home, ".local", "share")
+                        : Path.Combine(Path.GetTempPath(), "qubit-vault-state");
+                }
+            }
+
+            string qvDir = Path.Combine(baseDir, "QubitVault");
+            string legacyDir = Path.Combine(baseDir, "PQC-7Zip");
             if (!Directory.Exists(qvDir) && Directory.Exists(legacyDir))
             {
                 try { Directory.Move(legacyDir, qvDir); } catch { return legacyDir; }
@@ -36,7 +65,8 @@ public static class CrossPlatformAuth
     public static (string DisplayHardwareId, byte[] Entropy48) ComputeHardwareDeviceId()
     {
         string traitA = "UNAVAILABLE";
-        string traitB = Environment.MachineName.ToUpperInvariant();
+        string traitB = "HOST";
+        try { traitB = Environment.MachineName.ToUpperInvariant(); } catch { /* minimal container fallback */ }
 
         if (OperatingSystem.IsWindows())
         {
@@ -52,11 +82,19 @@ public static class CrossPlatformAuth
         {
             foreach (string p in new[] { "/etc/machine-id", "/var/lib/dbus/machine-id" })
             {
-                if (File.Exists(p))
+                try
                 {
-                    traitA = File.ReadAllText(p).Trim();
-                    break;
+                    if (File.Exists(p))
+                    {
+                        string id = File.ReadAllText(p).Trim();
+                        if (!string.IsNullOrEmpty(id))
+                        {
+                            traitA = id;
+                            break;
+                        }
+                    }
                 }
+                catch { /* restricted sandbox fallback */ }
             }
             try
             {

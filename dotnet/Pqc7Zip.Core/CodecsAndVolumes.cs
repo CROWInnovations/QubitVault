@@ -12,6 +12,7 @@ using K4os.Compression.LZ4.Streams;
 using SharpCompress.Archives;
 using SharpCompress.Common;
 using SharpCompress.Compressors.LZMA;
+using SharpCompress.Readers;
 using ZstdSharp;
 
 namespace Pqc7Zip.Core;
@@ -1186,6 +1187,74 @@ public static class CodecsAndVolumes
         }
     }
 
+    public static string GetCleanArchiveStemName(string archivePath)
+    {
+        if (string.IsNullOrWhiteSpace(archivePath)) return "extracted";
+        string fn = Path.GetFileName(archivePath.Trim());
+        fn = Regex.Replace(fn, @"\.part\d{3,5}$", "", RegexOptions.IgnoreCase);
+        string[] compoundExts =
+        [
+            ".tar.zst", ".tzst", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2",
+            ".tar.xz", ".txz", ".qz", ".pqc7z", ".7z", ".zip", ".rar",
+            ".tar", ".gz", ".bz2", ".xz",
+        ];
+        foreach (string ext in compoundExts)
+        {
+            if (fn.Length > ext.Length && fn.EndsWith(ext, StringComparison.OrdinalIgnoreCase))
+                return fn[..^ext.Length];
+        }
+        string stem = Path.GetFileNameWithoutExtension(fn);
+        return string.IsNullOrWhiteSpace(stem) ? "extracted" : stem;
+    }
+
+    private static bool IsTarZstPath(string p) =>
+        p.EndsWith(".tar.zst", StringComparison.OrdinalIgnoreCase) ||
+        p.EndsWith(".tzst", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsTarGzPath(string p) =>
+        p.EndsWith(".tar.gz", StringComparison.OrdinalIgnoreCase) ||
+        p.EndsWith(".tgz", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsCompoundOrSingleStreamArchivePath(string p)
+    {
+        if (IsQZipContainerPath(p)) return false;
+        string low = p.ToLowerInvariant();
+        return low.EndsWith(".tar.bz2") || low.EndsWith(".tbz2") ||
+               low.EndsWith(".tar.xz") || low.EndsWith(".txz") ||
+               (low.EndsWith(".gz") && !IsTarGzPath(low)) ||
+               low.EndsWith(".bz2") || low.EndsWith(".xz");
+    }
+
+    private static IReadOnlyList<string> ExtractTarEntriesFromStream(Stream tarByteStream, string dest)
+    {
+        var extracted = new List<string>();
+        using var tr = new TarReader(tarByteStream);
+        while (tr.GetNextEntry() is { } te)
+        {
+            if (te.EntryType is not (TarEntryType.RegularFile or TarEntryType.V7RegularFile))
+                continue;
+            string safeDest = SanitizeAndResolveExtractPath(dest, te.Name);
+            Directory.CreateDirectory(Path.GetDirectoryName(safeDest)!);
+            string tmp = CreateTempStagingPath(safeDest, "tarext");
+            try
+            {
+                using (var outFs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, IoBufSize))
+                {
+                    te.DataStream?.CopyTo(outFs, IoBufSize);
+                    outFs.Flush(flushToDisk: true);
+                }
+                File.Move(tmp, safeDest, overwrite: true);
+            }
+            catch
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                throw;
+            }
+            extracted.Add(safeDest);
+        }
+        return extracted;
+    }
+
     public static IReadOnlyList<string> ExtractLegacyArchiveCrossPlatform(string archivePath, string outputDir)
     {
         string src = Path.GetFullPath(archivePath);
@@ -1193,23 +1262,63 @@ public static class CodecsAndVolumes
         Directory.CreateDirectory(dest);
         var extracted = new List<string>();
 
-        if (src.EndsWith(".tar.zst", StringComparison.OrdinalIgnoreCase))
+        if (IsTarZstPath(src))
         {
             using var srcFs = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.SequentialScan);
             using var dec = new DecompressionStream(srcFs, 0, true);
-            using var tr = new TarReader(dec);
-            while (tr.GetNextEntry() is { } te)
+            return ExtractTarEntriesFromStream(dec, dest);
+        }
+
+        if (IsTarGzPath(src))
+        {
+            using var srcFs = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.SequentialScan);
+            using var gz = new GZipStream(srcFs, CompressionMode.Decompress);
+            return ExtractTarEntriesFromStream(gz, dest);
+        }
+
+        if (src.EndsWith(".gz", StringComparison.OrdinalIgnoreCase) && !IsTarGzPath(src))
+        {
+            string outName = GetCleanArchiveStemName(src);
+            string safeDest = SanitizeAndResolveExtractPath(dest, outName);
+            Directory.CreateDirectory(Path.GetDirectoryName(safeDest)!);
+            string tmp = CreateTempStagingPath(safeDest, "gzext");
+            try
             {
-                if (te.EntryType is not (TarEntryType.RegularFile or TarEntryType.V7RegularFile))
-                    continue;
-                string safeDest = SanitizeAndResolveExtractPath(dest, te.Name);
+                using var srcFs = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.SequentialScan);
+                using var gz = new GZipStream(srcFs, CompressionMode.Decompress);
+                using (var outFs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, IoBufSize))
+                {
+                    gz.CopyTo(outFs, IoBufSize);
+                    outFs.Flush(flushToDisk: true);
+                }
+                File.Move(tmp, safeDest, overwrite: true);
+            }
+            catch
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                throw;
+            }
+            extracted.Add(safeDest);
+            return extracted;
+        }
+
+        if (IsCompoundOrSingleStreamArchivePath(src))
+        {
+            using var srcFs = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.SequentialScan);
+            using var reader = ReaderFactory.OpenReader(srcFs);
+            while (reader.MoveToNextEntry())
+            {
+                if (reader.Entry.IsDirectory) continue;
+                string key = string.IsNullOrWhiteSpace(reader.Entry.Key) ? GetCleanArchiveStemName(src) : reader.Entry.Key!;
+                string safeDest = SanitizeAndResolveExtractPath(dest, key);
                 Directory.CreateDirectory(Path.GetDirectoryName(safeDest)!);
-                string tmp = CreateTempStagingPath(safeDest, "tarzst");
+                string tmp = CreateTempStagingPath(safeDest, "strmext");
                 try
                 {
+                    using var entryStream = reader.OpenEntryStream();
                     using (var outFs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, IoBufSize))
                     {
-                        te.DataStream?.CopyTo(outFs, IoBufSize);
+                        entryStream.CopyTo(outFs, IoBufSize);
                         outFs.Flush(flushToDisk: true);
                     }
                     File.Move(tmp, safeDest, overwrite: true);
@@ -1628,7 +1737,7 @@ public static class CodecsAndVolumes
         JsonObject? trustedSignerPub = null,
         bool requireSignature = false)
     {
-        if (archivePath.EndsWith(".tar.zst", StringComparison.OrdinalIgnoreCase))
+        if (IsTarZstPath(archivePath))
         {
             using var srcFs = new FileStream(Path.GetFullPath(archivePath), FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.SequentialScan);
             using var dec = new DecompressionStream(srcFs, 0, true);
@@ -1646,6 +1755,49 @@ public static class CodecsAndVolumes
                 }
             }
             return (cnt, total, $"Everything is Ok — Verified {cnt} .tar.zst entry stream(s) ({total:N0} B).");
+        }
+
+        if (IsTarGzPath(archivePath))
+        {
+            using var srcFs = new FileStream(Path.GetFullPath(archivePath), FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.SequentialScan);
+            using var gz = new GZipStream(srcFs, CompressionMode.Decompress);
+            using var tr = new TarReader(gz);
+            int cnt = 0; long total = 0;
+            while (tr.GetNextEntry() is { } te)
+            {
+                if (te.EntryType is TarEntryType.RegularFile or TarEntryType.V7RegularFile)
+                {
+                    if (te.DataStream is not null)
+                        total += CopyBoundedStream(te.DataStream, Stream.Null, long.MaxValue, "TEST-TAR-GZ");
+                    else
+                        total += te.Length;
+                    cnt++;
+                }
+            }
+            return (cnt, total, $"Everything is Ok — Verified {cnt} .tar.gz entry stream(s) ({total:N0} B).");
+        }
+
+        if (archivePath.EndsWith(".gz", StringComparison.OrdinalIgnoreCase) && !IsTarGzPath(archivePath))
+        {
+            using var srcFs = new FileStream(Path.GetFullPath(archivePath), FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.SequentialScan);
+            using var gz = new GZipStream(srcFs, CompressionMode.Decompress);
+            long total = CopyBoundedStream(gz, Stream.Null, long.MaxValue, "TEST-GZ");
+            return (1, total, $"Everything is Ok — Verified 1 .gz stream ({total:N0} B).");
+        }
+
+        if (IsCompoundOrSingleStreamArchivePath(archivePath))
+        {
+            using var srcFs = new FileStream(Path.GetFullPath(archivePath), FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.SequentialScan);
+            using var reader = ReaderFactory.OpenReader(srcFs);
+            int cnt = 0; long total = 0;
+            while (reader.MoveToNextEntry())
+            {
+                if (reader.Entry.IsDirectory) continue;
+                using var s = reader.OpenEntryStream();
+                total += CopyBoundedStream(s, Stream.Null, long.MaxValue, "TEST-STREAM-ARCHIVE");
+                cnt++;
+            }
+            return (cnt, total, $"Everything is Ok — Verified {cnt} compressed stream(s) ({total:N0} B).");
         }
 
         string extLow = Path.GetExtension(archivePath).ToLowerInvariant();
@@ -1786,7 +1938,7 @@ public static class CodecsAndVolumes
         JsonObject? trustedSignerPub = null)
     {
         string full = Path.GetFullPath(archivePath);
-        if (full.EndsWith(".tar.zst", StringComparison.OrdinalIgnoreCase))
+        if (IsTarZstPath(full))
         {
             using var srcFs = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.SequentialScan);
             using var dec = new DecompressionStream(srcFs, 0, true);
@@ -1803,6 +1955,61 @@ public static class CodecsAndVolumes
                         "TAR-ZST",
                         false));
                 }
+            }
+            return list;
+        }
+
+        if (IsTarGzPath(full))
+        {
+            using var srcFs = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.SequentialScan);
+            using var gz = new GZipStream(srcFs, CompressionMode.Decompress);
+            using var tr = new TarReader(gz);
+            var list = new List<ArchiveListingItem>();
+            while (tr.GetNextEntry() is { } te)
+            {
+                if (te.EntryType is TarEntryType.RegularFile or TarEntryType.V7RegularFile)
+                {
+                    list.Add(new ArchiveListingItem(
+                        te.Name,
+                        te.Length,
+                        te.ModificationTime.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss"),
+                        "TAR-GZ",
+                        false));
+                }
+            }
+            return list;
+        }
+
+        if (full.EndsWith(".gz", StringComparison.OrdinalIgnoreCase) && !IsTarGzPath(full))
+        {
+            var fi = new FileInfo(full);
+            return
+            [
+                new ArchiveListingItem(
+                    GetCleanArchiveStemName(full),
+                    fi.Length,
+                    fi.LastWriteTimeUtc.ToString("yyyy-MM-dd HH:mm:ss"),
+                    "GZIP",
+                    false),
+            ];
+        }
+
+        if (IsCompoundOrSingleStreamArchivePath(full))
+        {
+            var fi = new FileInfo(full);
+            using var srcFs = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.SequentialScan);
+            using var reader = ReaderFactory.OpenReader(srcFs);
+            var list = new List<ArchiveListingItem>();
+            while (reader.MoveToNextEntry())
+            {
+                if (reader.Entry.IsDirectory) continue;
+                string key = string.IsNullOrWhiteSpace(reader.Entry.Key) ? GetCleanArchiveStemName(full) : reader.Entry.Key!;
+                list.Add(new ArchiveListingItem(
+                    key,
+                    reader.Entry.Size > 0 ? reader.Entry.Size : fi.Length,
+                    (reader.Entry.LastModifiedTime ?? fi.LastWriteTimeUtc).ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss"),
+                    "STREAM",
+                    reader.Entry.IsEncrypted));
             }
             return list;
         }
