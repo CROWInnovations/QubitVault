@@ -1161,4 +1161,103 @@ public sealed class Pqc7ZipCrossPlatformTests
         var slhSig = CryptoEngine.SignComposite(msg, slhPriv);
         Assert.True(CryptoEngine.VerifyComposite(msg, slhSig, slhPub));
     }
+
+    [Fact]
+    public void Test16_FourUsbRaid0_YankAutoLockQuorum_ArbitraryPortReinsert_CopyOnWrite_And_JournalHealing()
+    {
+        string td = Directory.CreateTempSubdirectory("qv_yank_4usb_").FullName;
+        try
+        {
+            string hub = Path.Combine(td, "UsbPorts");
+            string p1 = Path.Combine(hub, "Port1_DriveE");
+            string p2 = Path.Combine(hub, "Port2_DriveF");
+            string p3 = Path.Combine(hub, "Port3_DriveG");
+            string p4 = Path.Combine(hub, "Port4_DriveH");
+            foreach (string p in new[] { p1, p2, p3, p4 }) Directory.CreateDirectory(p);
+
+            const string pw = "Four-USB-YankProof-2026!";
+            var init = UsbVaultEngine.InitializeUsbPqcVault([p1, p2, p3, p4], new VaultSetupConfig
+            {
+                VaultLabel = "YANK-PROOF-4USB",
+                Passphrase = pw,
+                ChaffPreallocMb = 1, // 1 MB decoy chaff block per drive MUST survive orphan cleanup!
+                BundlePortableAppOnUsb = false,
+            });
+            string arrayUuid = init["array_uuid"]!.GetValue<string>();
+
+            var (dek1, _) = UsbVaultEngine.AuthenticateUsbVault(p1, pw);
+            string reportFile = Path.Combine(td, "report.txt");
+            File.WriteAllText(reportFile, "Version 1 — Protected By Copy-On-Write!");
+            UsbVaultEngine.VaultStoreFiles(p1, dek1, [reportFile]);
+
+            // Snapshot chaff + real block count on Drive 2 before simulating an interrupted yank transaction
+            string p2BlocksDir = Path.Combine(p2, ".pqc_usb_vault", "blocks");
+            int baselineP2Blocks = Directory.GetFiles(p2BlocksDir, "*.blk").Length;
+            Assert.True(baselineP2Blocks >= 1);
+
+            // Snapshot v1 index.vault from Drive 4 to simulate Drive 4 getting yanked right before a v2 index sync!
+            byte[] staleV1Index = File.ReadAllBytes(Path.Combine(p4, ".pqc_usb_vault", "index.vault"));
+
+            // Store a second file ("notes.txt") so index_seq advances to v2 across all 4 drives
+            string notesFile = Path.Combine(td, "notes.txt");
+            File.WriteAllText(notesFile, "Second committed file across 4 USBs");
+            UsbVaultEngine.VaultStoreFiles(p1, dek1, [notesFile]);
+
+            // 1. Simulate a kid yanking Drive #1 (the seed drive itself!) while the vault is open & unlocked!
+            string yankedDrive1 = Path.Combine(td, "Kid_Unplugged_Drive1");
+            Directory.Move(p1, yankedDrive1);
+
+            var quorumMissing = UsbVaultEngine.CheckUnlockedVaultQuorum(arrayUuid, p1, knownRequiredCount: 4, extraSearchRoots: [p2, p3, p4]);
+            Assert.False(quorumMissing.QuorumIntact);
+            Assert.Equal(3, quorumMissing.AttachedCount);
+            Assert.Equal(4, quorumMissing.RequiredCount);
+            Assert.NotNull(quorumMissing.ActiveSeedRoot); // Re-anchored automatically to one of the 3 surviving drives!
+
+            // 2. Also simulate an interrupted mid-write orphan .blk + encrypted tx_pending.vault + stale index on Drive #4!
+            string orphanBlkId = "0123456789abcdef0123456789abcdef";
+            string orphanPath = Path.Combine(p2BlocksDir, $"{orphanBlkId}.blk");
+            File.WriteAllBytes(orphanPath, new byte[4096]);
+            byte[] jPt = CryptoEngine.CanonicalJsonBytes(new System.Text.Json.Nodes.JsonObject
+            {
+                ["pending_blocks"] = new System.Text.Json.Nodes.JsonArray(
+                    new System.Text.Json.Nodes.JsonObject { ["m"] = 1, ["b"] = orphanBlkId }),
+            });
+            byte[] jNonce = CryptoEngine.GenerateConditionedSeed(12, "TEST-TX-NONCE");
+            byte[] jCt = CryptoEngine.AeadEncrypt("CASCADE-AES256GCM-CHACHA20", dek1, jNonce, jPt, "PQC7Z-RAID0-TX-JOURNAL-V1"u8.ToArray());
+            File.WriteAllBytes(Path.Combine(p2, ".pqc_usb_vault", "tx_pending.vault"), CryptoEngine.CombineBytes(jNonce, jCt));
+            File.WriteAllBytes(Path.Combine(p4, ".pqc_usb_vault", "index.vault"), staleV1Index);
+
+            // 3. Plug Drive #1 back into a COMPLETELY DIFFERENT USB PORT / DRIVE NAME ("RearHub_Port9_DriveZ")!
+            string newPortZ = Path.Combine(hub, "RearHub_Port9_DriveZ");
+            Directory.Move(yankedDrive1, newPortZ);
+
+            var quorumRestored = UsbVaultEngine.CheckUnlockedVaultQuorum(arrayUuid, p1, knownRequiredCount: 4);
+            Assert.True(quorumRestored.QuorumIntact);
+            Assert.Equal(4, quorumRestored.AttachedCount);
+
+            // 4. Re-unlock from ANY drive -> auto-heals stale Drive #4 index.vault, deletes orphan .blk, preserves decoy chaff, & restores both files!
+            var (dek2, _) = UsbVaultEngine.AuthenticateUsbVault(p3, pw);
+            Assert.False(File.Exists(orphanPath));
+            Assert.False(File.Exists(Path.Combine(p2, ".pqc_usb_vault", "tx_pending.vault")));
+
+            // Decoy chaff .blk blocks on Drive #2 are 100% preserved!
+            Assert.True(Directory.GetFiles(p2BlocksDir, "*.blk").Length >= baselineP2Blocks);
+
+            var listed = UsbVaultEngine.VaultListFiles(newPortZ, dek2);
+            Assert.Equal(2, listed.Count);
+
+            // Overwrite report.txt cleanly via Copy-on-Write and verify Version 2 commits cleanly
+            File.WriteAllText(reportFile, "Version 2 — Clean Copy-On-Write Commit!");
+            UsbVaultEngine.VaultStoreFiles(newPortZ, dek2, [reportFile]);
+
+            string restoreDir = Path.Combine(td, "restored");
+            UsbVaultEngine.VaultExtractFiles(p4, dek2, restoreDir);
+            Assert.Equal("Version 2 — Clean Copy-On-Write Commit!", File.ReadAllText(Path.Combine(restoreDir, "report.txt")));
+            Assert.Equal("Second committed file across 4 USBs", File.ReadAllText(Path.Combine(restoreDir, "notes.txt")));
+        }
+        finally
+        {
+            try { Directory.Delete(td, recursive: true); } catch { }
+        }
+    }
 }

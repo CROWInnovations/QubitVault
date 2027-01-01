@@ -14,7 +14,10 @@ namespace Pqc7Zip.App;
 /// </summary>
 public sealed class VaultLoginWindow : Window
 {
-    private readonly string _vaultRoot;
+    private string _vaultRoot;
+    private string? _activeArrayUuid;
+    private int _requiredMemberCount = 1;
+    private int _activeVaultIoCount;
     private readonly FortressUiSettings _settings;
     private readonly FortressThemePreset _preset;
     private readonly Lattice3DControl _lattice;
@@ -255,10 +258,43 @@ public sealed class VaultLoginWindow : Window
 
     private void RefreshLoginMetadata(TextBlock titleTxt, Control hwBadge)
     {
-        if (_unlockedDek is not null) return;
+        if (_unlockedDek is not null)
+        {
+            // Live Yank Failsafe: while unlocked (and no active I/O call is mid-flight), verify all RAID-0 USBs remain plugged in!
+            if (Volatile.Read(ref _activeVaultIoCount) > 0)
+                return;
+
+            var q = UsbVaultEngine.CheckUnlockedVaultQuorum(_activeArrayUuid, _vaultRoot, _requiredMemberCount);
+            if (!q.QuorumIntact)
+            {
+                LockVaultSession();
+                if (!string.IsNullOrEmpty(q.ActiveSeedRoot))
+                    _vaultRoot = q.ActiveSeedRoot;
+                _errorTxt.Text = $"Auto-locked for security: USB drive disconnected ({q.AttachedCount} of {q.RequiredCount} attached). Re-insert into ANY USB port to unlock.";
+                _errorTxt.IsVisible = true;
+                // Continue below to refresh the Login Gate drive badges immediately!
+            }
+            else
+            {
+                if (!string.IsNullOrEmpty(q.ActiveSeedRoot))
+                    _vaultRoot = q.ActiveSeedRoot;
+                return;
+            }
+        }
+
         try
         {
+            if (!File.Exists(Path.Combine(_vaultRoot, UsbVaultEngine.VaultDirName, "vault_header.json"))
+                && !string.IsNullOrEmpty(_activeArrayUuid))
+            {
+                string? reanchored = UsbVaultEngine.FindAnyAttachedMemberRootByArrayUuid(_activeArrayUuid, _vaultRoot);
+                if (!string.IsNullOrEmpty(reanchored))
+                    _vaultRoot = reanchored;
+            }
+
             var meta = UsbVaultEngine.InspectVaultLoginMetadata(_vaultRoot);
+            _activeArrayUuid = meta.ArrayUuid;
+            _requiredMemberCount = meta.MemberCount;
             titleTxt.Text = meta.VaultLabel;
             hwBadge.IsVisible = meta.HardwareLocked;
             _totpGroup.IsVisible = meta.TotpRequired;
@@ -323,6 +359,8 @@ public sealed class VaultLoginWindow : Window
             _explorerCard.IsVisible = true;
 
             int mCnt = info["member_count"]?.GetValue<int>() ?? 1;
+            _requiredMemberCount = mCnt;
+            _activeArrayUuid = info["array_uuid"]?.GetValue<string>() ?? _activeArrayUuid;
             int epoch = info["pfs_ratchet_epoch"]?.GetValue<int>() ?? 2;
             _expTitle.Text = info["vault_label"]?.GetValue<string>() ?? "Unlocked PQC USB Vault";
             _expEpoch.Text = $"PFS Ratchet Epoch: #{epoch} · {(mCnt > 1 ? $"{mCnt}-Drive RAID-0" : "Single USB")}";
@@ -341,16 +379,18 @@ public sealed class VaultLoginWindow : Window
     private async void OnAddFileToVault(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
     {
         if (_unlockedDek is null || string.IsNullOrWhiteSpace(_addPathBox.Text)) return;
+        Interlocked.Increment(ref _activeVaultIoCount);
         try
         {
             string target = _addPathBox.Text.Trim();
+            string rootSnap = _vaultRoot;
             byte[] dekSnap = _unlockedDek;
             _expStatusTxt.Text = "Streaming & striping encrypted blocks across vault…";
             _expStatusTxt.IsVisible = true;
             var (count, listed) = await Task.Run(() =>
             {
-                int c = UsbVaultEngine.VaultStoreFiles(_vaultRoot, dekSnap, [target]);
-                var fl = UsbVaultEngine.VaultListFiles(_vaultRoot, dekSnap);
+                int c = UsbVaultEngine.VaultStoreFiles(rootSnap, dekSnap, [target]);
+                var fl = UsbVaultEngine.VaultListFiles(rootSnap, dekSnap);
                 return (c, fl);
             });
             RenderFilesList(listed);
@@ -361,24 +401,34 @@ public sealed class VaultLoginWindow : Window
             _expStatusTxt.Text = $"Error: {ex.Message}";
             _expStatusTxt.IsVisible = true;
         }
+        finally
+        {
+            Interlocked.Decrement(ref _activeVaultIoCount);
+        }
     }
 
     private async void OnExtractAllFromVault(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
     {
         if (_unlockedDek is null || string.IsNullOrWhiteSpace(_extractDirBox.Text)) return;
+        Interlocked.Increment(ref _activeVaultIoCount);
         try
         {
             string outD = UsbVaultEngine.ValidateSafeExtractionDestination(_extractDirBox.Text.Trim());
+            string rootSnap = _vaultRoot;
             byte[] dekSnap = _unlockedDek;
             _expStatusTxt.Text = "Reassembling & verifying encrypted stripes…";
             _expStatusTxt.IsVisible = true;
-            var list = await Task.Run(() => UsbVaultEngine.VaultExtractFiles(_vaultRoot, dekSnap, outD));
+            var list = await Task.Run(() => UsbVaultEngine.VaultExtractFiles(rootSnap, dekSnap, outD));
             _expStatusTxt.Text = $"Decrypted & verified {list.Count} file(s) -> {outD}";
         }
         catch (Exception ex)
         {
             _expStatusTxt.Text = $"Error: {ex.Message}";
             _expStatusTxt.IsVisible = true;
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _activeVaultIoCount);
         }
     }
 

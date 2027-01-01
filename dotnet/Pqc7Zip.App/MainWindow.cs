@@ -15,7 +15,7 @@ using AvPath = Avalonia.Controls.Shapes.Path;
 namespace Pqc7Zip.App;
 
 /// <summary>
-/// Qubit Vault 2.3.0 Native Cross-Platform Desktop Interface (Windows & Linux).
+/// Qubit Vault 2.3.1 Native Cross-Platform Desktop Interface (Windows & Linux).
 /// - Full-width spacious pages with flush hairline sections (NO cramped 400 px right sidebar, NO bulky boxes).
 /// - ZERO default directory pre-loaded on startup; targets are chosen explicitly via "Select Directory..."
 ///   or "Select File(s)..." buttons (or drag-and-drop / Explorer right-click) and displayed in a structured
@@ -274,11 +274,15 @@ public sealed class MainWindow : Window
     private readonly List<(string Root, string Label, string UniqueId, long TotalBytes)> _mountedUsbFolders = [];
     private readonly HashSet<string> _selectedUsbRoots = new(StringComparer.OrdinalIgnoreCase);
 
-    // Live open USB vault session (zeroized on Lock / window close)
+    // Live open USB vault session (zeroized on Lock / USB unplug / window close)
     private string? _openUsbVaultSeedRoot;
+    private string? _openUsbVaultArrayUuid;
+    private int _openUsbVaultMemberCount = 1;
+    private int _activeMainVaultIoCount;
     private byte[]? _openUsbVaultDek;
     private int _openUsbVaultEpoch;
     private List<VaultFileItem> _openUsbVaultFiles = [];
+    private readonly Avalonia.Threading.DispatcherTimer _usbQuorumWatchTimer;
 
     // New USB vault provisioning drafts
     private string _draftUsbLabel = "QUBIT-VAULT-USB";
@@ -321,7 +325,16 @@ public sealed class MainWindow : Window
 
         DragDrop.SetAllowDrop(this, true);
         AddHandler(DragDrop.DropEvent, OnWindowDragDrop);
-        Closed += (_, _) => LockOpenUsbVaultSession(rebuild: false);
+
+        _usbQuorumWatchTimer = new Avalonia.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+        _usbQuorumWatchTimer.Tick += (_, _) => MonitorOpenUsbVaultQuorum();
+        _usbQuorumWatchTimer.Start();
+
+        Closed += (_, _) =>
+        {
+            _usbQuorumWatchTimer.Stop();
+            LockOpenUsbVaultSession(rebuild: false);
+        };
 
         RefreshDetectedUsbDrives();
         RebuildUi();
@@ -412,6 +425,8 @@ public sealed class MainWindow : Window
             {
                 var (dek, info) = UsbVaultEngine.AuthenticateUsbVault(seed, unlockPassphrase, extraSearchRoots: extraRoots);
                 _openUsbVaultSeedRoot = seed;
+                _openUsbVaultArrayUuid = info["array_uuid"]?.GetValue<string>();
+                _openUsbVaultMemberCount = info["member_count"]?.GetValue<int>() ?? 1;
                 _openUsbVaultDek = dek;
                 _openUsbVaultEpoch = info["pfs_ratchet_epoch"]?.GetValue<int>() ?? 1;
                 _openUsbVaultFiles = UsbVaultEngine.VaultListFiles(seed, dek, extraRoots).ToList();
@@ -584,6 +599,36 @@ public sealed class MainWindow : Window
         }
     }
 
+    private void MonitorOpenUsbVaultQuorum()
+    {
+        if (_openUsbVaultDek is null || string.IsNullOrEmpty(_openUsbVaultSeedRoot))
+            return;
+        if (Volatile.Read(ref _activeMainVaultIoCount) > 0)
+            return;
+
+        var extraRoots = _detectedUsbDrives.Select(d => d.RootPath)
+            .Concat(_mountedUsbFolders.Select(m => m.Root))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var q = UsbVaultEngine.CheckUnlockedVaultQuorum(
+            _openUsbVaultArrayUuid, _openUsbVaultSeedRoot, _openUsbVaultMemberCount, extraRoots);
+
+        if (!q.QuorumIntact)
+        {
+            string? survivingArr = _openUsbVaultArrayUuid;
+            LockOpenUsbVaultSession(rebuild: false);
+            _openUsbVaultArrayUuid = survivingArr;
+            RefreshDetectedUsbDrives();
+            SetFooterStatus($"Auto-locked USB Vault: drive unplugged ({q.AttachedCount}/{q.RequiredCount} attached). Re-insert into ANY USB port to unlock.");
+            RebuildUi();
+        }
+        else if (!string.IsNullOrEmpty(q.ActiveSeedRoot))
+        {
+            _openUsbVaultSeedRoot = q.ActiveSeedRoot;
+        }
+    }
+
     private void LockOpenUsbVaultSession(bool rebuild = true)
     {
         if (_openUsbVaultDek is not null)
@@ -592,6 +637,8 @@ public sealed class MainWindow : Window
             _openUsbVaultDek = null;
         }
         _openUsbVaultSeedRoot = null;
+        _openUsbVaultArrayUuid = null;
+        _openUsbVaultMemberCount = 1;
         _openUsbVaultEpoch = 0;
         _openUsbVaultFiles = [];
         if (rebuild) RebuildUi();
@@ -1693,7 +1740,12 @@ public sealed class MainWindow : Window
         var extraSearchRoots = allDevices.Select(d => d.Root).ToList();
 
         // Inspect live vault security posture if an encrypted USB or RAID-0 member is connected or open
-        string? vaultSeed = _openUsbVaultSeedRoot
+        string? vaultSeed = _openUsbVaultSeedRoot;
+        if (!string.IsNullOrEmpty(vaultSeed) && !File.Exists(Path.Combine(vaultSeed, UsbVaultEngine.VaultDirName, "vault_header.json")))
+            vaultSeed = null;
+        vaultSeed ??= (!string.IsNullOrEmpty(_openUsbVaultArrayUuid)
+                ? UsbVaultEngine.FindAnyAttachedMemberRootByArrayUuid(_openUsbVaultArrayUuid, null, extraSearchRoots)
+                : null)
             ?? allDevices.FirstOrDefault(d => d.HasVault && _selectedUsbRoots.Contains(d.Root)).Root
             ?? allDevices.FirstOrDefault(d => d.HasVault).Root;
 
@@ -1934,6 +1986,8 @@ public sealed class MainWindow : Window
                             return (d, inf, fl);
                         });
                         _openUsbVaultSeedRoot = vaultSeed;
+                        _openUsbVaultArrayUuid = info["array_uuid"]?.GetValue<string>() ?? posture.ArrayUuid;
+                        _openUsbVaultMemberCount = info["member_count"]?.GetValue<int>() ?? posture.MemberCount;
                         _openUsbVaultDek = dek;
                         _openUsbVaultEpoch = info["pfs_ratchet_epoch"]?.GetValue<int>() ?? 1;
                         _openUsbVaultFiles = listed;
@@ -1961,6 +2015,7 @@ public sealed class MainWindow : Window
                     if (_openUsbVaultSeedRoot is null || _openUsbVaultDek is null) return;
                     var picked = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions { AllowMultiple = true, Title = "Select Files to Encrypt into USB RAID-0" });
                     if (picked.Count == 0) return;
+                    Interlocked.Increment(ref _activeMainVaultIoCount);
                     try
                     {
                         addVaultFilesBtn.IsEnabled = false;
@@ -1983,6 +2038,10 @@ public sealed class MainWindow : Window
                         addVaultFilesBtn.IsEnabled = true;
                         await StepDialogs.ConfirmAsync(this, _preset, _settings, "Store failed", ex.Message, "Close");
                     }
+                    finally
+                    {
+                        Interlocked.Decrement(ref _activeMainVaultIoCount);
+                    }
                 };
 
                 var extractVaultBtn = MakeOutlineButton("Extract All…");
@@ -1992,6 +2051,7 @@ public sealed class MainWindow : Window
                     if (_openUsbVaultSeedRoot is null || _openUsbVaultDek is null) return;
                     var dest = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions { AllowMultiple = false, Title = "Extract Vault Files To" });
                     if (dest.Count == 0) return;
+                    Interlocked.Increment(ref _activeMainVaultIoCount);
                     try
                     {
                         extractVaultBtn.IsEnabled = false;
@@ -2008,6 +2068,7 @@ public sealed class MainWindow : Window
                     }
                     finally
                     {
+                        Interlocked.Decrement(ref _activeMainVaultIoCount);
                         extractVaultBtn.IsEnabled = true;
                     }
                 };

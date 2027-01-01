@@ -569,6 +569,62 @@ public static class UsbVaultEngine
         return ordered;
     }
 
+    public static string? FindAnyAttachedMemberRootByArrayUuid(
+        string? arrayUuid,
+        string? fallbackSeedHint = null,
+        IReadOnlyList<string>? extraSearchRoots = null)
+    {
+        if (string.IsNullOrWhiteSpace(arrayUuid))
+            return null;
+
+        string seedHint = !string.IsNullOrWhiteSpace(fallbackSeedHint) ? fallbackSeedHint : Environment.CurrentDirectory;
+        foreach (string cand in CandidateScanRoots(seedHint, extraSearchRoots))
+        {
+            try
+            {
+                string hdrPath = Path.Combine(cand, VaultDirName, "vault_header.json");
+                if (!File.Exists(hdrPath)) continue;
+                var h = JsonNode.Parse(File.ReadAllText(hdrPath))?.AsObject();
+                if (string.Equals(h?["array_uuid"]?.GetValue<string>(), arrayUuid, StringComparison.OrdinalIgnoreCase))
+                    return cand;
+            }
+            catch { /* skip inaccessible mount */ }
+        }
+        return null;
+    }
+
+    public static (bool QuorumIntact, string? ActiveSeedRoot, int AttachedCount, int RequiredCount)
+        CheckUnlockedVaultQuorum(
+            string? arrayUuid,
+            string fallbackSeedRoot,
+            int knownRequiredCount = 1,
+            IReadOnlyList<string>? extraSearchRoots = null)
+    {
+        string? activeSeed = null;
+        if (!string.IsNullOrWhiteSpace(fallbackSeedRoot)
+            && File.Exists(Path.Combine(fallbackSeedRoot, VaultDirName, "vault_header.json")))
+        {
+            activeSeed = Path.GetFullPath(fallbackSeedRoot);
+        }
+        else if (!string.IsNullOrWhiteSpace(arrayUuid))
+        {
+            activeSeed = FindAnyAttachedMemberRootByArrayUuid(arrayUuid, fallbackSeedRoot, extraSearchRoots);
+        }
+
+        if (string.IsNullOrEmpty(activeSeed))
+            return (false, null, 0, Math.Max(1, knownRequiredCount));
+
+        try
+        {
+            var meta = InspectVaultLoginMetadata(activeSeed, extraSearchRoots);
+            return (meta.AllMembersPresent, activeSeed, meta.AttachedCount, meta.MemberCount);
+        }
+        catch
+        {
+            return (false, activeSeed, 0, Math.Max(1, knownRequiredCount));
+        }
+    }
+
     public static (string ArrayUuid, JsonObject SeedHeader, int MemberCount, Dictionary<int, (string Root, JsonObject Header)> ByIndex, List<int> Missing)
         DiscoverRaidArrayMembers(string seedRoot, IReadOnlyList<string>? extraSearchRoots = null)
     {
@@ -1328,13 +1384,14 @@ public static class UsbVaultEngine
             var initialIndex = new JsonObject
             {
                 ["v"] = 2,
+                ["index_seq"] = 1L,
                 ["array_uuid"] = arrayUuid,
                 ["member_count"] = memberCount,
                 ["codec"] = cfg.Codec.ToUpperInvariant(),
                 ["member_budgets"] = memberBudgets,
                 ["files"] = new JsonArray(),
             };
-            WriteEncryptedIndexAcrossMembers(memberRoots, vaultDek, initialIndex);
+            WriteEncryptedIndexAcrossMembers(memberRoots, vaultDek, initialIndex, incrementSeq: false);
 
             // Seal or shred any pre-existing loose unencrypted files so ZERO cleartext data remains on the USB drive(s)
             int migratedFilesCount = 0;
@@ -1664,6 +1721,10 @@ public static class UsbVaultEngine
                     nextEpoch);
             }
 
+            // Heal any stale sibling index.vault or interrupted mid-yank orphan .blk transaction automatically on unlock
+            try { _ = ReadAndHealEncryptedIndexAcrossMembers(orderedRoots, arrayUuid, dek); }
+            catch { /* non-fatal if index not yet created */ }
+
             var info = new JsonObject
             {
                 ["array_uuid"] = arrayUuid,
@@ -1783,23 +1844,178 @@ public static class UsbVaultEngine
     // Streaming 512 KiB Round-Robin RAID-0 Striped Block Store & Extraction
     // -------------------------------------------------------------------------
 
-    private static void WriteEncryptedIndexAcrossMembers(IReadOnlyList<string> memberRoots, byte[] dek, JsonObject indexDoc)
+    private static void WriteEncryptedIndexAcrossMembers(
+        IReadOnlyList<string> memberRoots,
+        byte[] dek,
+        JsonObject indexDoc,
+        bool incrementSeq = true)
     {
+        if (incrementSeq)
+        {
+            long prevSeq = indexDoc["index_seq"]?.GetValue<long>() ?? 0L;
+            indexDoc["index_seq"] = prevSeq + 1L;
+        }
+        else if (indexDoc["index_seq"] is null)
+        {
+            indexDoc["index_seq"] = 1L;
+        }
+
         indexDoc["updated_at_utc"] = DateTime.UtcNow.ToString("O");
         byte[] pt = CryptoEngine.CanonicalJsonBytes(indexDoc);
         foreach (string mr in memberRoots)
         {
-            byte[] nonce = RandomNumberGenerator.GetBytes(12);
+            byte[] nonce = CryptoEngine.GenerateConditionedSeed(12, "USB-RAID0-INDEX-NONCE-96B");
             byte[] ct = CryptoEngine.AeadEncrypt("CASCADE-AES256GCM-CHACHA20", dek, nonce, pt, "PQC7Z-RAID0-INDEX-V2"u8.ToArray());
             CodecsAndVolumes.AtomicWrite(Path.Combine(mr, VaultDirName, "index.vault"), CryptoEngine.CombineBytes(nonce, ct));
         }
     }
 
-    private static JsonObject ReadEncryptedIndex(string primaryVdir, byte[] dek)
+    private static JsonObject ReadEncryptedIndexSingle(string vdir, byte[] dek)
     {
-        byte[] raw = File.ReadAllBytes(Path.Combine(primaryVdir, "index.vault"));
+        byte[] raw = File.ReadAllBytes(Path.Combine(vdir, "index.vault"));
+        if (raw.Length < 28)
+            throw new InvalidDataException("Truncated index.vault.");
         byte[] pt = CryptoEngine.AeadDecrypt("CASCADE-AES256GCM-CHACHA20", dek, raw[..12], raw[12..], "PQC7Z-RAID0-INDEX-V2"u8.ToArray());
         return JsonNode.Parse(Encoding.UTF8.GetString(pt))!.AsObject();
+    }
+
+    private static bool AllReferencedStripesExist(IReadOnlyList<string> orderedRoots, JsonObject candidateIndex)
+    {
+        foreach (var fNode in candidateIndex["files"]?.AsArray() ?? [])
+        {
+            foreach (var stNode in fNode?["stripes"]?.AsArray() ?? [])
+            {
+                int m = stNode?["m"]?.GetValue<int>() ?? -1;
+                string? b = stNode?["b"]?.GetValue<string>();
+                if (m < 0 || m >= orderedRoots.Count || string.IsNullOrEmpty(b))
+                    return false;
+                if (!File.Exists(Path.Combine(orderedRoots[m], VaultDirName, "blocks", $"{b}.blk")))
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    private static void WritePendingTxJournal(IReadOnlyList<string> roots, byte[] dek, IReadOnlyList<(int MemberIdx, string BlkId)> pendingBlocks)
+    {
+        var arr = new JsonArray();
+        foreach (var (m, b) in pendingBlocks)
+            arr.Add(new JsonObject { ["m"] = m, ["b"] = b });
+        byte[] pt = CryptoEngine.CanonicalJsonBytes(new JsonObject { ["pending_blocks"] = arr });
+        foreach (string r in roots)
+        {
+            try
+            {
+                string vdir = Path.Combine(r, VaultDirName);
+                if (!Directory.Exists(vdir)) continue;
+                byte[] nonce = CryptoEngine.GenerateConditionedSeed(12, "USB-RAID0-TX-JOURNAL-NONCE-96B");
+                byte[] ct = CryptoEngine.AeadEncrypt("CASCADE-AES256GCM-CHACHA20", dek, nonce, pt, "PQC7Z-RAID0-TX-JOURNAL-V1"u8.ToArray());
+                CodecsAndVolumes.AtomicWrite(Path.Combine(vdir, "tx_pending.vault"), CryptoEngine.CombineBytes(nonce, ct));
+            }
+            catch { /* drive may have been yanked mid-write; remaining attached drives record the journal */ }
+        }
+    }
+
+    private static void ClearPendingTxJournals(IReadOnlyList<string> roots)
+    {
+        foreach (string r in roots)
+        {
+            try
+            {
+                string jp = Path.Combine(r, VaultDirName, "tx_pending.vault");
+                if (File.Exists(jp)) File.Delete(jp);
+            }
+            catch { }
+        }
+    }
+
+    private static JsonObject ReadAndHealEncryptedIndexAcrossMembers(
+        IReadOnlyList<string> orderedRoots,
+        string expectedArrayUuid,
+        byte[] dek)
+    {
+        var candidates = new List<(int MemberIdx, long Seq, string UpdatedUtc, JsonObject Doc)>();
+        for (int i = 0; i < orderedRoots.Count; i++)
+        {
+            try
+            {
+                var doc = ReadEncryptedIndexSingle(Path.Combine(orderedRoots[i], VaultDirName), dek);
+                string docArr = doc["array_uuid"]?.GetValue<string>() ?? "";
+                if (!string.IsNullOrEmpty(expectedArrayUuid) && !string.Equals(docArr, expectedArrayUuid, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                long seq = doc["index_seq"]?.GetValue<long>() ?? 0L;
+                string upd = doc["updated_at_utc"]?.GetValue<string>() ?? "";
+                candidates.Add((i, seq, upd, doc));
+            }
+            catch { /* drive had interrupted/stale index write — recover from valid sibling */ }
+        }
+
+        if (candidates.Count == 0)
+            throw new InvalidDataException("Unable to decrypt a valid RAID-0 index across attached member drives.");
+
+        // Pick highest index_seq (tie-broken by updated_at_utc) whose referenced stripe .blk files all exist!
+        var ordered = candidates
+            .OrderByDescending(c => c.Seq)
+            .ThenByDescending(c => c.UpdatedUtc, StringComparer.Ordinal)
+            .ToList();
+
+        var winner = ordered.FirstOrDefault(c => AllReferencedStripesExist(orderedRoots, c.Doc));
+        if (winner.Doc is null)
+            winner = ordered[0];
+
+        bool anyStale = candidates.Count < orderedRoots.Count
+            || candidates.Any(c => c.Seq != winner.Seq || c.UpdatedUtc != winner.UpdatedUtc);
+        if (anyStale)
+        {
+            WriteEncryptedIndexAcrossMembers(orderedRoots, dek, winner.Doc.DeepClone().AsObject(), incrementSeq: false);
+        }
+
+        // Clean up any uncommitted orphan .blk files recorded in tx_pending.vault (never touching decoy chaff blocks!)
+        var committedBlocks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var fNode in winner.Doc["files"]?.AsArray() ?? [])
+        {
+            foreach (var stNode in fNode?["stripes"]?.AsArray() ?? [])
+            {
+                int m = stNode?["m"]?.GetValue<int>() ?? -1;
+                string? b = stNode?["b"]?.GetValue<string>();
+                if (m >= 0 && !string.IsNullOrEmpty(b))
+                    committedBlocks.Add($"{m}:{b}");
+            }
+        }
+
+        bool sawJournal = false;
+        foreach (string r in orderedRoots)
+        {
+            string jp = Path.Combine(r, VaultDirName, "tx_pending.vault");
+            if (!File.Exists(jp)) continue;
+            sawJournal = true;
+            try
+            {
+                byte[] raw = File.ReadAllBytes(jp);
+                if (raw.Length >= 28)
+                {
+                    byte[] pt = CryptoEngine.AeadDecrypt("CASCADE-AES256GCM-CHACHA20", dek, raw[..12], raw[12..], "PQC7Z-RAID0-TX-JOURNAL-V1"u8.ToArray());
+                    var jObj = JsonNode.Parse(Encoding.UTF8.GetString(pt))?.AsObject();
+                    foreach (var pNode in jObj?["pending_blocks"]?.AsArray() ?? [])
+                    {
+                        int m = pNode?["m"]?.GetValue<int>() ?? -1;
+                        string? b = pNode?["b"]?.GetValue<string>();
+                        if (m >= 0 && m < orderedRoots.Count && !string.IsNullOrEmpty(b)
+                            && b.Length == 32 && b.All(Uri.IsHexDigit)
+                            && !committedBlocks.Contains($"{m}:{b}"))
+                        {
+                            string orphanPath = Path.Combine(orderedRoots[m], VaultDirName, "blocks", $"{b}.blk");
+                            try { if (File.Exists(orphanPath)) File.Delete(orphanPath); } catch { }
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+        if (sawJournal)
+            ClearPendingTxJournals(orderedRoots);
+
+        return winner.Doc;
     }
 
     private static (string ArrayUuid, List<string> Roots) ResolveOrderedMemberRoots(string vaultRoot, IReadOnlyList<string>? extraSearchRoots)
@@ -1812,8 +2028,8 @@ public static class UsbVaultEngine
 
     public static IReadOnlyList<VaultFileItem> VaultListFiles(string vaultRoot, byte[] dek, IReadOnlyList<string>? extraSearchRoots = null)
     {
-        var (_, roots) = ResolveOrderedMemberRoots(vaultRoot, extraSearchRoots);
-        var idxDoc = ReadEncryptedIndex(Path.Combine(roots[0], VaultDirName), dek);
+        var (arrayUuid, roots) = ResolveOrderedMemberRoots(vaultRoot, extraSearchRoots);
+        var idxDoc = ReadAndHealEncryptedIndexAcrossMembers(roots, arrayUuid, dek);
         var list = new List<VaultFileItem>();
         foreach (var node in idxDoc["files"]?.AsArray() ?? [])
         {
@@ -1833,7 +2049,7 @@ public static class UsbVaultEngine
     {
         var (arrayUuid, roots) = ResolveOrderedMemberRoots(vaultRoot, extraSearchRoots);
         int nDrives = roots.Count;
-        var idxDoc = ReadEncryptedIndex(Path.Combine(roots[0], VaultDirName), dek);
+        var idxDoc = ReadAndHealEncryptedIndexAcrossMembers(roots, arrayUuid, dek);
         string codec = idxDoc["codec"]?.GetValue<string>() ?? "ZSTD";
 
         var existingByRel = new Dictionary<string, JsonObject>(StringComparer.Ordinal);
@@ -1894,83 +2110,119 @@ public static class UsbVaultEngine
 
         int rrCursor = RandomNumberGenerator.GetInt32(nDrives);
         byte[] chunkBuf = new byte[StripePlainChunkBytes];
+        var supersededEntries = new List<JsonObject>();
+        var newlyWrittenBlocks = new List<(int MemberIdx, string BlkId)>();
 
-        foreach (var (relpath, srcFi) in toIngest)
+        try
         {
-            if (existingByRel.Remove(relpath, out var oldEntry))
-                DeleteOldFileStripes(roots, oldEntry);
-
-            string fileId = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(12));
-            using var h384 = IncrementalHash.CreateHash(HashAlgorithmName.SHA384);
-            var hb3 = new Blake3Digest(256);
-            long totalPlain = 0;
-            var stripesMeta = new JsonArray();
-            int stripeIdx = 0;
-
-            using (var fs = srcFi.OpenRead())
+            foreach (var (relpath, srcFi) in toIngest)
             {
-                while (true)
+                // Copy-on-Write: NEVER delete old stripes before the new stripes & new index.vault commit across all drives!
+                if (existingByRel.TryGetValue(relpath, out var oldEntry))
+                    supersededEntries.Add(oldEntry);
+
+                string fileId = Convert.ToHexStringLower(CryptoEngine.GenerateConditionedSeed(12, "USB-STRIPE-FILEID-96B"));
+                using var h384 = IncrementalHash.CreateHash(HashAlgorithmName.SHA384);
+                var hb3 = new Blake3Digest(256);
+                long totalPlain = 0;
+                var stripesMeta = new JsonArray();
+                int stripeIdx = 0;
+
+                using (var fs = srcFi.OpenRead())
                 {
-                    int read = fs.Read(chunkBuf, 0, chunkBuf.Length);
-                    if (read == 0 && stripeIdx > 0) break;
-                    byte[] slice = chunkBuf.AsSpan(0, read).ToArray();
-                    h384.AppendData(slice);
-                    hb3.BlockUpdate(slice, 0, slice.Length);
-                    totalPlain += read;
-
-                    byte[] comp = CodecsAndVolumes.CompressBytes(codec, slice, level: 4);
-                    int chosenMember = -1;
-                    for (int off = 0; off < nDrives; off++)
+                    while (true)
                     {
-                        int cand = (rrCursor + off) % nDrives;
-                        if (freePerDrive[cand] >= comp.Length + 4096)
+                        int read = fs.Read(chunkBuf, 0, chunkBuf.Length);
+                        if (read == 0 && stripeIdx > 0) break;
+                        byte[] slice = chunkBuf.AsSpan(0, read).ToArray();
+                        h384.AppendData(slice);
+                        hb3.BlockUpdate(slice, 0, slice.Length);
+                        totalPlain += read;
+
+                        byte[] comp = CodecsAndVolumes.CompressBytes(codec, slice, level: 4);
+                        int chosenMember = -1;
+                        for (int off = 0; off < nDrives; off++)
                         {
-                            chosenMember = cand;
-                            rrCursor = (cand + 1) % nDrives;
-                            break;
+                            int cand = (rrCursor + off) % nDrives;
+                            if (freePerDrive[cand] >= comp.Length + 4096)
+                            {
+                                chosenMember = cand;
+                                rrCursor = (cand + 1) % nDrives;
+                                break;
+                            }
                         }
+                        if (chosenMember < 0)
+                            throw new IOException("Insufficient partition budget or free space across USB RAID-0 array.");
+
+                        string blkId = Convert.ToHexStringLower(CryptoEngine.GenerateConditionedSeed(16, "USB-STRIPE-BLKID-128B"));
+                        newlyWrittenBlocks.Add((chosenMember, blkId));
+                        if (newlyWrittenBlocks.Count == 1 || (newlyWrittenBlocks.Count % 16) == 0)
+                            WritePendingTxJournal(roots, dek, newlyWrittenBlocks);
+
+                        byte[] nonce = CryptoEngine.GenerateConditionedSeed(12, "USB-STRIPE-NONCE-96B");
+                        byte[] aad = Encoding.ASCII.GetBytes($"PQC7Z-STRIPE-V2|{arrayUuid}|{fileId}|{stripeIdx}|{chosenMember}|{blkId}");
+                        byte[] ctBlk = CryptoEngine.AeadEncrypt("CASCADE-AES256GCM-CHACHA20", dek, nonce, comp, aad);
+                        byte[] rawBlk = CryptoEngine.CombineBytes(nonce, ctBlk);
+                        CodecsAndVolumes.AtomicWrite(Path.Combine(roots[chosenMember], VaultDirName, "blocks", $"{blkId}.blk"), rawBlk);
+                        freePerDrive[chosenMember] -= rawBlk.Length;
+
+                        stripesMeta.Add(new JsonObject
+                        {
+                            ["s"] = stripeIdx,
+                            ["m"] = chosenMember,
+                            ["b"] = blkId,
+                            ["plen"] = read,
+                        });
+                        stripeIdx++;
+                        if (read == 0) break;
                     }
-                    if (chosenMember < 0)
-                        throw new IOException("Insufficient partition budget or free space across USB RAID-0 array.");
-
-                    string blkId = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
-                    byte[] nonce = RandomNumberGenerator.GetBytes(12);
-                    byte[] aad = Encoding.ASCII.GetBytes($"PQC7Z-STRIPE-V2|{arrayUuid}|{fileId}|{stripeIdx}|{chosenMember}|{blkId}");
-                    byte[] ctBlk = CryptoEngine.AeadEncrypt("CASCADE-AES256GCM-CHACHA20", dek, nonce, comp, aad);
-                    byte[] rawBlk = CryptoEngine.CombineBytes(nonce, ctBlk);
-                    CodecsAndVolumes.AtomicWrite(Path.Combine(roots[chosenMember], VaultDirName, "blocks", $"{blkId}.blk"), rawBlk);
-                    freePerDrive[chosenMember] -= rawBlk.Length;
-
-                    stripesMeta.Add(new JsonObject
-                    {
-                        ["s"] = stripeIdx,
-                        ["m"] = chosenMember,
-                        ["b"] = blkId,
-                        ["plen"] = read,
-                    });
-                    stripeIdx++;
-                    if (read == 0) break;
                 }
+
+                byte[] b3Out = new byte[32];
+                hb3.DoFinal(b3Out, 0);
+                existingByRel[relpath] = new JsonObject
+                {
+                    ["relpath"] = relpath,
+                    ["file_id"] = fileId,
+                    ["size"] = totalPlain,
+                    ["mtime_utc"] = srcFi.LastWriteTimeUtc.ToString("O"),
+                    ["sha384"] = Convert.ToHexStringLower(h384.GetHashAndReset()),
+                    ["blake3"] = Convert.ToHexStringLower(b3Out),
+                    ["stripes"] = stripesMeta,
+                };
             }
 
-            byte[] b3Out = new byte[32];
-            hb3.DoFinal(b3Out, 0);
-            existingByRel[relpath] = new JsonObject
-            {
-                ["relpath"] = relpath,
-                ["file_id"] = fileId,
-                ["size"] = totalPlain,
-                ["mtime_utc"] = srcFi.LastWriteTimeUtc.ToString("O"),
-                ["sha384"] = Convert.ToHexStringLower(h384.GetHashAndReset()),
-                ["blake3"] = Convert.ToHexStringLower(b3Out),
-                ["stripes"] = stripesMeta,
-            };
-        }
+            WritePendingTxJournal(roots, dek, newlyWrittenBlocks);
+            var merged = new JsonArray(existingByRel.OrderBy(k => k.Key, StringComparer.Ordinal).Select(k => k.Value.DeepClone()).ToArray());
+            idxDoc["files"] = merged;
+            WriteEncryptedIndexAcrossMembers(roots, dek, idxDoc);
+            ClearPendingTxJournals(roots);
 
-        var merged = new JsonArray(existingByRel.OrderBy(k => k.Key, StringComparer.Ordinal).Select(k => k.Value.DeepClone()).ToArray());
-        idxDoc["files"] = merged;
-        WriteEncryptedIndexAcrossMembers(roots, dek, idxDoc);
-        return merged.Count;
+            // Now that all N drives have committed the new index.vault, safely garbage-collect superseded stripes!
+            foreach (var oldEntry in supersededEntries)
+                DeleteOldFileStripes(roots, oldEntry);
+
+            return merged.Count;
+        }
+        catch
+        {
+            // Drive unplugged or I/O error mid-upload: persist pending block list on surviving drives and delete reachable orphans,
+            // leaving index.vault and any overwritten file's previous stripes 100% intact!
+            if (newlyWrittenBlocks.Count > 0)
+            {
+                WritePendingTxJournal(roots, dek, newlyWrittenBlocks);
+                foreach (var (mIdx, blkId) in newlyWrittenBlocks)
+                {
+                    try
+                    {
+                        string orphan = Path.Combine(roots[mIdx], VaultDirName, "blocks", $"{blkId}.blk");
+                        if (File.Exists(orphan)) File.Delete(orphan);
+                    }
+                    catch { /* unplugged drive will self-clean via tx_pending.vault on next unlock */ }
+                }
+            }
+            throw;
+        }
     }
 
     public static IReadOnlyList<string> VaultExtractFiles(
@@ -1981,7 +2233,7 @@ public static class UsbVaultEngine
         IReadOnlyList<string>? extraSearchRoots = null)
     {
         var (arrayUuid, roots) = ResolveOrderedMemberRoots(vaultRoot, extraSearchRoots);
-        var idxDoc = ReadEncryptedIndex(Path.Combine(roots[0], VaultDirName), dek);
+        var idxDoc = ReadAndHealEncryptedIndexAcrossMembers(roots, arrayUuid, dek);
         string codec = idxDoc["codec"]?.GetValue<string>() ?? "ZSTD";
 
         string destRoot = Path.GetFullPath(outputDir);

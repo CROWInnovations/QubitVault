@@ -2,6 +2,11 @@
 
 All notable changes to **QUBIT VAULT (`QZip` · `qz`)** are documented in this file.
 
+## [2.3.1] - 2026-12-31
+### Added & Hardened
+- **Instant Auto-Lock on USB Unplug & Arbitrary-Port Re-Anchoring**: Active 2-second USB quorum watch across both the 3D Login Gate and the `USB vault` page immediately zeroizes the session master key in RAM and auto-locks the UI if any RAID-0 member USB drive is unplugged while open (waiting safely for any in-flight I/O call to unwind), and automatically re-anchors the array when the unplugged drive (even Drive `#1`!) is plugged back into **any** USB port or hub under a different drive letter.
+- **Copy-on-Write Stripe Commits, Monotonic `index_seq` Consensus & Journal Auto-Healing**: Same-name file overwrites keep previous stripes intact until all `N` drives commit the new `index.vault`; unlocking automatically heals stale sibling `index.vault` copies and purges interrupted mid-yank orphan `.blk` files via an AEAD-encrypted `tx_pending.vault` journal without disturbing decoy chaff blocks.
+
 ## [2.3.0] - 2026-12-31
 ### Fixed & Upgraded
 - **Conditioned NIST SP 800-90A DRBG & HKDF-SHA-512 PQC Seed Pipeline**: Replaced static un-reseeded `SecureRandom` instances with multi-source hardware/OS CSPRNG entropy (`BCryptGenRandom` + TPM/`RDSEED` on Windows; `getrandom(2)` + `/dev/hwrng` on Linux; plus optional `--qrng-seed-file` external Quantum RNG mixing) conditioned through an **RFC 5869 / NIST SP 800-56C `HKDF-SHA-512` cryptographic extractor** and a prediction-resistant **NIST SP 800-90A Rev.1 `HMAC_DRBG(SHA-512)` (256-bit strength)** with FIPS 140-3 continuous repetition health checks, generating exact algorithm-matched seeds (`512-bit / 64B d||z` for FIPS 203 ML-KEM KeyGen, `256-bit / 32B m` for ML-KEM Encaps, `256-bit / 32B xi` + `256-bit hedged rnd` for FIPS 204 ML-DSA, `384-bit / 48B` for FIPS 205 SLH-DSA-128s, and `256-bit / 32B` DEKs, salts, and RAID-0 shares).
