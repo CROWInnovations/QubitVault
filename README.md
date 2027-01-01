@@ -3,7 +3,7 @@
 
   <p>
     <a href="https://crowinnovations.com"><img src="https://img.shields.io/badge/Engineered_by-CROW_Innovations-683AD7?style=flat-square" alt="CROW Innovations" /></a>
-    <img src="https://img.shields.io/badge/Version-2.3.6-5324B4?style=flat-square" alt="Version 2.3.6" />
+    <img src="https://img.shields.io/badge/Version-2.4.0-5324B4?style=flat-square" alt="Version 2.4.0" />
     <img src="https://img.shields.io/badge/NIST_PQC-FIPS_203_%7C_204_%7C_205-0F766E?style=flat-square" alt="NIST FIPS 203 204 205" />
     <img src="https://img.shields.io/badge/Platform-Windows_x64_%7C_Linux_x64-1D4ED8?style=flat-square" alt="Windows and Linux" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-334155?style=flat-square" alt="Apache-2.0 License" /></a>
@@ -22,7 +22,7 @@
 
 QUBIT VAULT opens cleanly with **no pre-loaded default directory**—pick any directory or file(s) via the top action buttons (or drag-and-drop) to inspect them in the structured bottom target table (`Drive`, `Directory Location`, `Selected Folder / File Name(s)`, `Files / Type`, `Total Size`, `Modified`), while right-clicking any file in Explorer or Linux opens an instant standalone **PQC Hash Popup Window**:
 
-![Qubit Vault 2.3.6 Create Archive with Selected Targets](docs/images/ui_main_light.png)
+![Qubit Vault 2.4.0 Create Archive with Selected Targets](docs/images/ui_main_light.png)
 
 | Right-Click Standalone PQC Hash Popup (`BLAKE3` / `SHA-384` / `CRC-32`) | Local User vs Everyone Installer Prompt (`QubitVault-Setup.exe`) |
 | --- | --- |
@@ -32,13 +32,15 @@ QUBIT VAULT opens cleanly with **no pre-loaded default directory**—pick any di
 <summary><b>View Clean Startup, Dark Mode, Settings Scope &amp; About Popup Screenshots</b></summary>
 <br />
 
-![Qubit Vault 2.3.6 Clean Startup](docs/images/ui_clean_startup.png)
+![Qubit Vault 2.4.0 Clean Startup](docs/images/ui_clean_startup.png)
 
-![Qubit Vault 2.3.6 Dark Mode](docs/images/ui_main_dark.png)
+![Qubit Vault 2.4.0 Dark Mode](docs/images/ui_main_dark.png)
+
+![Qubit Vault 2.4.0 Counter-Forensic Cleaner Page](docs/images/ui_cleaner_page.png)
 
 ![USER vs SYSTEM Integration Scope](docs/images/ui_settings_scope.png)
 
-![About Qubit Vault 2.3.6](docs/images/ui_about_popup.png)
+![About Qubit Vault 2.4.0](docs/images/ui_about_popup.png)
 </details>
 
 ---
@@ -90,6 +92,7 @@ Every defense layer is operator-controlled so you can dial in the exact security
 | **4-Layer Unlock Controls** | Combine **Passphrase** + **Hardware-ID PQC Lock** (binds decryption to a specific PC's `ML-KEM-1024` identity) + **6-Digit TOTP Authenticator 2FA** + **SSO Identity**. |
 | **Silent 3-Pass Self-Destruct** | Optional failsafes execute an immediate 3-pass cryptographic shred of vault headers and stripes on **max failed login attempts**, **first-fail countdown expiry**, **dead-man inactivity days**, or a **Panic / Duress Password**. |
 | **Self-Healing `.par` & Chaff** | **`GF(2^8)` Reed-Solomon (`.par`)** recovery files heal corrupted bytes automatically, while optional **anti-forensic chaff blocks** disguise real vault utilization. |
+| **Counter-Forensic `Cleaner` Suite** | Multi-pass unallocated **Drive Free-Space & Removable-Drive Wiper** (**US DoD 5220.22-M 3-Pass & 7-Pass ECE**, **Schneier 7-Pass**, **VSITR 7-Pass**, **Gutmann 35-Pass**, **NIST SP 800-88**, **1-Pass `0x00`**, and **2-Pass PQC Ephemeral Cipherstream** for SSD/NVMe wear-leveling FTL controllers), **NTFS `$MFT` resident record & `$I30` slack destroyer**, **4 KB cluster-slack + NTFS ADS file shredder** (`2000-01-01` MACB epoch reset + 3x cascading random rename), and **Host Forensic Trace Scrubber** (Recycle Bin `$I`/`$R`, Recent `.lnk`/JumpLists, Clipboard RAM, `%TEMP%`, Explorer `thumbcache`, and DNS cache) with `BLAKE3-256` sanitization receipts. |
 
 ---
 
@@ -145,6 +148,11 @@ qz usb-store --vault-root E:\ --passphrase-env QZ_PW -i ./Documents ./Report.pdf
 qz usb-list --vault-root E:\ --passphrase-env QZ_PW
 qz usb-extract --vault-root E:\ --passphrase-env QZ_PW -o ./RestoredVault
 Remove-Item Env:\QZ_PW
+
+# Counter-Forensic File/Folder Shredder & Drive Free-Space / $MFT Slack Wiper:
+qz shred --standard DOD-3PASS -i ./SensitiveDocs ./OldKey.bin
+qz shred --standard GUTMANN-35 -i ./ClassifiedArchive.zip
+qz wipe-free-space --target E:\ --standard PQC-SSD
 
 # Silent / Automated Windows Install & Uninstall (PowerShell / CMD / Scripts):
 QubitVault-Setup.exe --silent --user

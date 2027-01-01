@@ -2,6 +2,14 @@
 
 All notable changes to **QUBIT VAULT (`QZip` · `qz`)** are documented in this file.
 
+## [2.4.0] - 2027-01-01
+### Added
+- **Dedicated Counter-Forensic `Cleaner` Page & 9-Standard Multi-Pass Sanitization Engine**:
+  - **CCleaner-Style Drive Free-Space & Removable-Drive Wiper**: Supports **US DoD 5220.22-M (3-Pass)**, **US DoD 5220.22-M ECE (7-Pass)**, **Bruce Schneier (7-Pass)**, **German BSI / VSITR (7-Pass)**, **UK HMG IS5 Enhanced (3-Pass)**, **Peter Gutmann (35-Pass)**, **NIST SP 800-88 Clear (1-Pass `0x00` + Verify)**, **Simple Overwrite (`1-Pass 0x00`)**, and **PQC Ephemeral Cipherstream (2-Pass incompressible stream + `0x00` to defeat SSD/NVMe FTL compression)** using unbuffered `FileOptions.WriteThrough` hardware flushes, physical read-back sector verification, and hard OS boot-drive safety lockouts.
+  - **NTFS `$MFT` Resident File-Table & `$I30` Directory Slack Scrubbing**: Saturates and zeroes freed 1 KB NTFS `$MFT` resident `$DATA` slots so `< 700-byte` deleted notes, credentials, and filenames cannot be carved years later after standard free-cluster wipes.
+  - **Paranoid File & Directory Shredder**: Overwrites selected files up to `4,096`-byte cluster slack boundaries, enumerates and multi-pass destroys hidden Windows **NTFS Alternate Data Streams (`ADS`)**, resets MACB timestamps to neutral epoch `2000-01-01T00:00:00Z`, executes 3-stage cascading random renames to scrub `$I30` filename entries, safely unlinks symlinks/junctions without traversing outside the target folder, and issues a `BLAKE3-256` sanitization receipt (`qz shred` & `qz wipe-free-space` CLI parity included).
+  - **Host Forensic Trace & Artifact Scrubber**: Multi-pass shreds Windows/Linux Recycle Bin / Trash (`$I` original path metadata & `$R` payload files), Recent `.lnk` shortcuts & Automatic/Custom JumpLists (which record opened filenames and USB serials), unlocked `%TEMP%` staging remnants, Explorer/Desktop `thumbcache` image previews, live OS Clipboard RAM, and flushes the OS DNS resolver cache.
+
 ## [2.3.6] - 2026-12-31
 ### Fixed & Improved
 - **Universal Live `0%–100%` Progress & Completion Summary Modal Across All Operations**: Every archive creation, extraction, integrity test, browse load/rename/delete, checksum run, Multi-USB RAID-0 initialization/unlock/store/extract, PQC key generation, benchmark, and `.par` parity repair now opens an instant `0%–100%` progress modal (fed by real streaming byte/chunk `OperationProgressContext` telemetry) that transitions to **`✓ 100% Complete`** (or **`✕ Failed`**) and remains on screen with a detailed verification summary until dismissed (`Done` / `Enter`).

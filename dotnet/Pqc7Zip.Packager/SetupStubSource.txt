@@ -20,13 +20,13 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("QUBIT VAULT (QZip)")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 CROW Innovations. Original 7-Zip attribution: Igor Pavlov (Apache-2.0).")]
 [assembly: AssemblyTrademark("QUBIT VAULT / QZip")]
-[assembly: AssemblyVersion("2.3.6.0")]
-[assembly: AssemblyFileVersion("2.3.6.0")]
-[assembly: AssemblyInformationalVersion("2.3.6")]
+[assembly: AssemblyVersion("2.4.0.0")]
+[assembly: AssemblyFileVersion("2.4.0.0")]
+[assembly: AssemblyInformationalVersion("2.4.0")]
 
 internal static class QubitVaultSetupProgram
 {
-    internal const string AppVersion = "2.3.6";
+    internal const string AppVersion = "2.4.0";
     private const string MagicFooterV3 = "QVSETUP3";
     private const int FooterSizeV3 = 64; // [8B zipLen] + [48B SHA-384] + [8B "QVSETUP3"]
     internal const string UninstallRegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\QubitVault";

@@ -15,7 +15,7 @@ using AvPath = Avalonia.Controls.Shapes.Path;
 namespace Pqc7Zip.App;
 
 /// <summary>
-/// Qubit Vault 2.3.6 Native Cross-Platform Desktop Interface (Windows & Linux).
+/// Qubit Vault 2.4.0 Native Cross-Platform Desktop Interface (Windows & Linux).
 /// - Full-width spacious pages with flush hairline sections (NO cramped 400 px right sidebar, NO bulky boxes).
 /// - ZERO default directory pre-loaded on startup; targets are chosen explicitly via "Select Directory..."
 ///   or "Select File(s)..." buttons (or drag-and-drop / Explorer right-click) and displayed in a structured
@@ -34,6 +34,7 @@ public sealed class MainWindow : Window
     private const string SvgFolder   = "M 3,19 L 3,5 L 10,5 L 12,8 L 21,8 L 21,19 Z";
     private const string SvgChecksum = "M 10,3 L 6,21 M 18,3 L 14,21 M 3,9 L 21,9 M 2,15 L 20,15";
     private const string SvgUsb      = "M 8,8 L 8,2 L 16,2 L 16,8 M 6,8 L 18,8 L 18,17 C 18,20.5 15.5,22 12,22 C 8.5,22 6,20.5 6,17 Z M 10,5 L 10,5.6 M 14,5 L 14,5.6 M 12,13 L 12,16";
+    private const string SvgCleaner  = "M 4,6 L 20,6 M 9,6 L 9,3.5 L 15,3.5 L 15,6 M 6.5,6 L 7.5,20.5 L 16.5,20.5 L 17.5,6 M 10,10.5 L 10,16.5 M 14,10.5 L 14,16.5";
     private const string SvgKeys     = "M 15.5,4.5 A 5.5,5.5 0 1 0 19.5,13.5 A 5.5,5.5 0 1 0 15.5,4.5 M 11.5,12.5 L 3,21 L 3,22 L 7,22 L 7,19 L 10,19 L 10,16 L 13,13";
     private const string SvgTools    = "M 14.7,6.3 A 5.5,5.5 0 0 0 9.5,14.5 L 3,21 L 5,22.5 L 11.5,16 A 5.5,5.5 0 0 0 19.7,10.8 L 16,14.5 L 13,11.5 L 16.7,7.8 Z";
     private const string SvgLock     = "M 5,10 L 19,10 L 19,21 L 5,21 Z M 8,10 L 8,7 A 4,4 0 0 1 16,7 L 16,10 M 12,14 L 12,17";
@@ -49,6 +50,7 @@ public sealed class MainWindow : Window
         ("Browse",    "Browse",    SvgFolder,   "#B77812", "#FFDA78", 1.9, true),
         ("Checksum",  "Checksum",  SvgChecksum, "#456080", null,      1.9, false),
         ("USB vault", "USB vault", SvgUsb,      "#703BDD", null,      1.9, true),
+        ("Cleaner",   "Cleaner",   SvgCleaner,  "#C2410C", null,      1.9, false),
         ("Keys",      "Keys",      SvgKeys,     "#A76416", null,      1.9, false),
         ("Tools",     "Tools",     SvgTools,    "#536582", null,      1.9, false),
     ];
@@ -205,6 +207,25 @@ public sealed class MainWindow : Window
         new("system", "SYSTEM · All Users (Program Files / HKLM · Admin)"),
     ];
 
+    private static readonly ComboOption[] CleanerWipeModeOptions =
+    [
+        new("FreeSpaceOnly",         "Free Space Only (Keep Live Files)"),
+        new("EntireRemovableVolume", "Entire Drive (Destroy ALL Files)"),
+    ];
+
+    private static readonly ComboOption[] CleanerStandardOptions =
+    [
+        new("Dod522022M_3Pass",      "DoD 5220.22-M · 3-Pass (Default)"),
+        new("ZeroFill_1Pass",        "Zero Fill · 1-Pass (0x00)"),
+        new("Nist80088_1PassVerify", "NIST 800-88 · 1-Pass + Verify"),
+        new("PqcCryptoStream_Ssd",   "PQC Cipherstream · 2-Pass (SSD)"),
+        new("HmgIs5_3Pass",          "UK HMG IS5 · 3-Pass + Verify"),
+        new("Dod522022MEce_7Pass",   "DoD 5220.22-M ECE · 7-Pass"),
+        new("Schneier_7Pass",        "Bruce Schneier · 7-Pass"),
+        new("Vsitr_7Pass",           "German VSITR · 7-Pass"),
+        new("Gutmann_35Pass",        "Peter Gutmann · 35-Pass"),
+    ];
+
     private sealed record SelectedTargetRow(
         string FullPath,
         string DriveLabel,
@@ -268,6 +289,22 @@ public sealed class MainWindow : Window
     private string _draftKeyLabel = "ops-key";
     private string _draftKeyProfile = "P384-MLKEM1024";
     private string _draftInstallScope = "user";
+
+    // Counter-Forensic Cleaner drafts
+    private List<DriveWipeTargetInfo>? _auditCleanerVolumesOverride;
+    private string _draftCleanerDriveRoot = "";
+    private string _draftCleanerWipeMode = "FreeSpaceOnly";
+    private string _draftCleanerStandard = "Dod522022M_3Pass";
+    private bool _draftCleanerScrubMft = true;
+    private bool _draftCleanerVerify = true;
+    private bool _draftCleanerScrubAds = true;
+    private bool _draftScrubRecycleBin = true;
+    private bool _draftScrubRecent = true;
+    private bool _draftScrubClipboard = true;
+    private bool _draftScrubTemp = true;
+    private bool _draftScrubThumbs;
+    private bool _draftScrubDns = true;
+    private string _lastCleanerOutput = "";
 
     // USB vault state & live open/unlocked session telemetry
     private List<RemovableUsbDriveInfo> _detectedUsbDrives = [];
@@ -457,6 +494,7 @@ public sealed class MainWindow : Window
             "browse"                  => "Browse",
             "checksum"                => "Checksum",
             "usbvault" or "usb vault" => "USB vault",
+            "cleaner"                 => "Cleaner",
             "keyring" or "keys"       => "Keys",
             "tools"                   => "Tools",
             "settings"                => "Settings",
@@ -469,6 +507,25 @@ public sealed class MainWindow : Window
     {
         _settings.ThemeId = lightMode ? "qubit_vault_light" : "qubit_vault_dark";
         _preset = ThemeManager.GetPreset(_settings.ThemeId);
+        RebuildUi();
+    }
+
+    public void ConfigureCleanerForAudit(
+        IReadOnlyList<DriveWipeTargetInfo> syntheticVolumes,
+        IReadOnlyList<string>? targetPaths = null,
+        string? sampleReceipt = null)
+    {
+        _auditCleanerVolumesOverride = syntheticVolumes.ToList();
+        if (_auditCleanerVolumesOverride.Count > 0)
+            _draftCleanerDriveRoot = _auditCleanerVolumesOverride[0].RootPath;
+        _selectedTargets.Clear();
+        if (targetPaths is not null)
+        {
+            foreach (string p in targetPaths)
+                AddTargetPath(p);
+        }
+        _lastCleanerOutput = sampleReceipt ?? "";
+        _activeMode = "Cleaner";
         RebuildUi();
     }
 
@@ -698,7 +755,7 @@ public sealed class MainWindow : Window
         FontSize = _settings.FontBodyPx;
         ThemeManager.ApplyInteractiveHoverStyles(this, _preset, _settings);
 
-        bool showBottomTargetTable = _activeMode is "Add" or "Extract" or "Test" or "Checksum";
+        bool showBottomTargetTable = _activeMode is "Add" or "Extract" or "Test" or "Checksum" or "Cleaner";
 
         var shell = new Grid
         {
@@ -865,12 +922,13 @@ public sealed class MainWindow : Window
 
             var btn = new Button
             {
-                MinWidth = 88,
-                Height = 60,
-                Padding = new Thickness(12, 6),
-                CornerRadius = new CornerRadius(7),
+                MinWidth = 86,
+                Height = 62,
+                Padding = new Thickness(11, 6, 11, 4),
+                CornerRadius = new CornerRadius(7, 7, 0, 0),
                 Background = active ? ThemeManager.Brush(_preset.MenuBg) : Brushes.Transparent,
-                BorderThickness = new Thickness(0),
+                BorderBrush = active ? ThemeManager.Brush(_preset.BtnBg, _settings.ButtonBrightness) : Brushes.Transparent,
+                BorderThickness = new Thickness(0, 0, 0, 3),
                 HorizontalContentAlignment = HorizontalAlignment.Center,
                 VerticalContentAlignment = VerticalAlignment.Center,
                 Content = new StackPanel
@@ -925,11 +983,14 @@ public sealed class MainWindow : Window
             return;
 
         // Clicking the active toolbar command button acts like 7-Zip's primary command button (opens target/archive popup!)
-        if (modeTarget is "Add" or "Checksum")
+        if (modeTarget is "Add" or "Checksum" or "Cleaner")
         {
-            string dlgTitle = modeTarget == "Add"
-                ? "Add Directory or File(s) to Archive"
-                : "Add Directory or File(s) for Checksum";
+            string dlgTitle = modeTarget switch
+            {
+                "Add"     => "Add Directory or File(s) to Archive",
+                "Cleaner" => "Select File(s) or Folder(s) to Permanently Shred",
+                _         => "Add Directory or File(s) for Checksum",
+            };
             var picked = await StepDialogs.PromptAddTargetsDialogAsync(this, _preset, _settings, dlgTitle, allowDirectories: true, allowFiles: true);
             if (picked.Count > 0)
                 await AddTargetPathsAsync(picked);
@@ -991,6 +1052,7 @@ public sealed class MainWindow : Window
         "#B77812" => "#FBBF24",
         "#456080" => "#94A3B8",
         "#703BDD" => "#A78BFA",
+        "#C2410C" => "#FB923C",
         "#A76416" => "#F59E0B",
         "#536582" => "#94A3B8",
         _ => lightHex,
@@ -1008,6 +1070,7 @@ public sealed class MainWindow : Window
             "Browse"    => BuildFullBrowsePage(),
             "Checksum"  => BuildFullChecksumPage(),
             "USB vault" => BuildFull3DUsbVaultPage(),
+            "Cleaner"   => BuildFullCleanerPage(),
             "Keys"      => BuildFullKeysPage(),
             "Tools"     => BuildFullToolsPage(),
             "Settings"  => BuildFullSettingsPage(),
@@ -2682,7 +2745,348 @@ public sealed class MainWindow : Window
         return root;
     }
 
-    // ===================== PAGE 8: TOOLS =====================================
+    // ===================== PAGE 8: COUNTER-FORENSIC CLEANER ==================
+    private Control BuildFullCleanerPage()
+    {
+        var root = new StackPanel { Spacing = 8 };
+        root.Children.Add(BuildTargetPickerHeaderStrip(
+            "Counter-Forensic Drive Wiper, Shredder & Trace Scrubber",
+            "Overwrite unallocated free space or removable drives (DoD 3/7-Pass, Schneier, Gutmann 35-Pass, PQC SSD), shred files + NTFS ADS/slack, and scrub forensic host artifacts."));
+
+        var volumes = (_auditCleanerVolumesOverride is { Count: > 0 }
+            ? _auditCleanerVolumesOverride
+            : CounterForensicCleaner.ListAvailableVolumes()).ToList();
+
+        if (volumes.Count > 0 && (string.IsNullOrWhiteSpace(_draftCleanerDriveRoot) ||
+            !volumes.Any(v => string.Equals(v.RootPath, _draftCleanerDriveRoot, StringComparison.OrdinalIgnoreCase))))
+        {
+            _draftCleanerDriveRoot = volumes[0].RootPath;
+        }
+
+        var selectedVol = volumes.FirstOrDefault(v => string.Equals(v.RootPath, _draftCleanerDriveRoot, StringComparison.OrdinalIgnoreCase));
+        if (selectedVol is { IsSystemOrBootVolume: true } && _draftCleanerWipeMode == "EntireRemovableVolume")
+            _draftCleanerWipeMode = "FreeSpaceOnly";
+
+        var cols = new SpacedGrid
+        {
+            ColumnDefinitions = new ColumnDefinitions("1.02*,1.08*"),
+            ColumnSpacing = 32,
+        };
+
+        // ---------------------------------------------------------------------
+        // LEFT COLUMN: CCLEANER-STYLE DRIVE FREE-SPACE & REMOVABLE VOLUME WIPER
+        // ---------------------------------------------------------------------
+        var left = new StackPanel { Spacing = 6 };
+        left.Children.Add(FlushSectionHeader("DRIVE WIPER — FREE SPACE & REMOVABLE DRIVES (DOD / GUTMANN / PQC)"));
+
+        var volOpts = volumes.Count == 0
+            ? new List<ComboOption> { new("", "No ready local or removable volumes detected") }
+            : volumes.Select(v =>
+            {
+                string tag = v.IsSystemOrBootVolume ? "OS · Free-Space Only" : (v.IsRemovableBus ? "Removable" : "Local");
+                string fs = string.IsNullOrWhiteSpace(v.FileSystem) ? "FS" : v.FileSystem;
+                return new ComboOption(
+                    v.RootPath,
+                    $"{v.RootPath} · {v.VolumeLabel} ({fs} · {FormatHumanBytes(v.AvailableFreeBytes)} free / {FormatHumanBytes(v.TotalBytes)}) [{tag}]");
+            }).ToList();
+
+        var volCombo = MakeOptionCombo(volOpts, _draftCleanerDriveRoot);
+        volCombo.SelectionChanged += (_, _) =>
+        {
+            if (volCombo.SelectedItem is ComboOption c && !string.Equals(c.Value, _draftCleanerDriveRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                _draftCleanerDriveRoot = c.Value;
+                var pickedVol = volumes.FirstOrDefault(x => string.Equals(x.RootPath, _draftCleanerDriveRoot, StringComparison.OrdinalIgnoreCase));
+                if (pickedVol is { IsSystemOrBootVolume: true })
+                    _draftCleanerWipeMode = "FreeSpaceOnly";
+                RebuildUi();
+            }
+        };
+
+        var refreshDrivesBtn = MakeOutlineButton("Refresh", compact: true);
+        refreshDrivesBtn.Height = 36;
+        refreshDrivesBtn.Click += (_, _) =>
+        {
+            _auditCleanerVolumesOverride = null;
+            SetFooterStatus("Refreshed mounted local and removable volumes.");
+            RebuildUi();
+        };
+
+        var volGrid = new SpacedGrid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 8 };
+        volGrid.Children.Add(volCombo);
+        Grid.SetColumn(refreshDrivesBtn, 1);
+        volGrid.Children.Add(refreshDrivesBtn);
+        left.Children.Add(LabeledField("Target drive / partition", volGrid));
+
+        var allowedModes = selectedVol is { IsSystemOrBootVolume: true }
+            ? CleanerWipeModeOptions.Where(o => o.Value == "FreeSpaceOnly").ToArray()
+            : CleanerWipeModeOptions;
+        var modeCombo = MakeOptionCombo(allowedModes, _draftCleanerWipeMode);
+        modeCombo.SelectionChanged += (_, _) =>
+        {
+            if (modeCombo.SelectedItem is ComboOption c && c.Value != _draftCleanerWipeMode)
+            {
+                _draftCleanerWipeMode = c.Value;
+                RebuildUi();
+            }
+        };
+
+        var stdCombo = MakeOptionCombo(CleanerStandardOptions, _draftCleanerStandard);
+        stdCombo.SelectionChanged += (_, _) =>
+        {
+            if (stdCombo.SelectedItem is ComboOption c)
+                _draftCleanerStandard = c.Value;
+        };
+        left.Children.Add(TwoColumnFields("Wipe mode", modeCombo, "Overwrite standard (passes)", stdCombo));
+
+        left.Children.Add(MakeCheckRow(
+            "Scrub NTFS $MFT resident file-table records & $I30 directory slack (destroys < 700 B deleted files/names)",
+            _draftCleanerScrubMft, v => _draftCleanerScrubMft = v));
+        left.Children.Add(MakeCheckRow(
+            "Physical read-back sector verification pass + BLAKE3-256 sanitization receipt",
+            _draftCleanerVerify, v => _draftCleanerVerify = v));
+
+        bool isFullDriveWipe = _draftCleanerWipeMode == "EntireRemovableVolume" && selectedVol is { IsSystemOrBootVolume: false };
+        string safetyLine = selectedVol is { IsSystemOrBootVolume: true }
+            ? $"Active OS drive ({selectedVol.RootPath}) is hardware-locked to Free-Space + $MFT Wipe (live OS & user files stay untouched; 512 MB safety reserve kept)."
+            : (isFullDriveWipe
+                ? $"WARNING: Entire-Drive Wipe permanently destroys ALL existing files, folders, $MFT slots, and free clusters on {selectedVol?.RootPath ?? _draftCleanerDriveRoot}."
+                : $"Free-Space Wipe overwrites only unallocated clusters and freed $MFT slots on {selectedVol?.RootPath ?? _draftCleanerDriveRoot} — existing live files are preserved.");
+        left.Children.Add(Txt(safetyLine, 12, FontWeight.Medium, isFullDriveWipe ? "#DC2626" : _preset.TxtSecondary, wrap: true));
+
+        var wipeDriveBtn = isFullDriveWipe
+            ? MakeDangerSolidButton($"Permanently Wipe Entire Drive ({selectedVol?.RootPath ?? _draftCleanerDriveRoot})")
+            : MakePrimaryButton($"Wipe Free Space & $MFT Slack ({selectedVol?.RootPath ?? _draftCleanerDriveRoot})");
+        wipeDriveBtn.IsEnabled = selectedVol is not null && !string.IsNullOrWhiteSpace(_draftCleanerDriveRoot);
+        wipeDriveBtn.Click += async (_, _) =>
+        {
+            if (selectedVol is null) return;
+            var wipeStd = Enum.TryParse<WipeStandard>(_draftCleanerStandard, out var parsedStd)
+                ? parsedStd
+                : WipeStandard.Dod522022M_3Pass;
+            var wipeMode = isFullDriveWipe ? DriveWipeMode.EntireRemovableVolume : DriveWipeMode.FreeSpaceOnly;
+            string stdLabel = CounterForensicCleaner.DescribeStandard(wipeStd);
+
+            string confirmTitle = isFullDriveWipe
+                ? $"DESTROY ALL DATA ON {selectedVol.RootPath} ({selectedVol.VolumeLabel})?"
+                : $"Start Multi-Pass Free-Space Wipe on {selectedVol.RootPath}?";
+            string confirmBody = isFullDriveWipe
+                ? $"This will permanently shred EVERY file and folder on {selectedVol.RootPath} ({selectedVol.VolumeLabel}) and overwrite all unallocated clusters using:\n• {stdLabel}\n\nForensic carving (EnCase / FTK / PhotoRec) will be permanently impossible. Continue?"
+                : $"Overwrite {FormatHumanBytes(selectedVol.AvailableFreeBytes)} of unallocated free space{(_draftCleanerScrubMft ? " + NTFS $MFT resident records" : "")} on {selectedVol.RootPath} using:\n• {stdLabel}\n\nExisting live files will NOT be touched. Continue?";
+
+            bool okGo = await StepDialogs.ConfirmAsync(
+                this, _preset, _settings, confirmTitle, confirmBody,
+                isFullDriveWipe ? "Destroy Entire Drive" : "Start Free-Space Wipe",
+                destructive: isFullDriveWipe);
+            if (!okGo) return;
+
+            wipeDriveBtn.IsEnabled = false;
+            string targetRoot = selectedVol.RootPath;
+            bool doMft = _draftCleanerScrubMft;
+            bool doVerify = _draftCleanerVerify;
+
+            var (ok, rep, err) = await StepDialogs.RunWithProgressModalAsync(
+                this,
+                _preset,
+                _settings,
+                $"Sanitizing {targetRoot} ({stdLabel})…",
+                "Drive Sanitization Complete",
+                "Drive Sanitization Blocked / Failed",
+                r => r.SummaryText,
+                () => Task.Run(() => CounterForensicCleaner.WipeDriveOrFreeSpace(
+                    targetRoot, wipeMode, wipeStd, doMft, doVerify)),
+                SetFooterStatus);
+
+            if (ok && rep is not null)
+                _lastCleanerOutput = rep.SummaryText;
+            else if (err is not null)
+                _lastCleanerOutput = $"Drive wipe aborted: {err.Message}";
+            RebuildUi();
+        };
+        left.Children.Add(wipeDriveBtn);
+
+        if (!string.IsNullOrWhiteSpace(_lastCleanerOutput))
+        {
+            left.Children.Add(FlushSectionHeader("LATEST BLAKE3-256 SANITIZATION RECEIPT"));
+            left.Children.Add(Txt(_lastCleanerOutput, 11.5, FontWeight.Normal, _preset.TxtPrimary, wrap: true, mono: true));
+        }
+
+        // ---------------------------------------------------------------------
+        // RIGHT COLUMN: PARANOID FILE SHREDDER + HOST FORENSIC TRACE SCRUBBER
+        // ---------------------------------------------------------------------
+        var right = new StackPanel { Spacing = 6 };
+        right.Children.Add(FlushSectionHeader("PARANOID FILE & DIRECTORY SHREDDER (4 KB SLACK + NTFS ADS + $I30)"));
+
+        right.Children.Add(Txt(
+            "Select files or folders above (listed in the bottom table). Overwrites full payload + 4 KB cluster slack via unbuffered WriteThrough, destroys hidden NTFS Alternate Data Streams (ADS), zeros MACB timestamps to 2000-01-01, renames 3x randomly, and unlinks.",
+            12, FontWeight.Normal, _preset.TxtSecondary, wrap: true));
+
+        right.Children.Add(MakeCheckRow(
+            "Enumerate & multi-pass destroy hidden NTFS Alternate Data Streams (:Stream:$DATA)",
+            _draftCleanerScrubAds, v => _draftCleanerScrubAds = v));
+
+        int selCount = _selectedTargets.Count;
+        int selFiles = _selectedTargets.Sum(t => t.FileCount);
+        long selBytes = _selectedTargets.Sum(t => t.TotalBytes);
+        string shredLabel = selCount == 0
+            ? "Permanently Shred Selected Target(s) (Select File/Folder Above)"
+            : $"Permanently Shred {selCount} Target(s) ({selFiles:N0} file(s) · {FormatHumanBytes(selBytes)})";
+
+        var shredBtn = MakeDangerSolidButton(shredLabel);
+        shredBtn.Height = 38;
+        shredBtn.IsEnabled = selCount > 0;
+        shredBtn.Click += async (_, _) =>
+        {
+            if (_selectedTargets.Count == 0) return;
+            var wipeStd = Enum.TryParse<WipeStandard>(_draftCleanerStandard, out var parsedStd)
+                ? parsedStd
+                : WipeStandard.Dod522022M_3Pass;
+            string stdLabel = CounterForensicCleaner.DescribeStandard(wipeStd);
+            var paths = _selectedTargets.Select(t => t.FullPath).ToList();
+
+            bool okGo = await StepDialogs.ConfirmAsync(
+                this, _preset, _settings,
+                $"Permanently Shred {paths.Count} Selected Target(s)?",
+                $"Targets ({selFiles:N0} file(s), {FormatHumanBytes(selBytes)}) will be overwritten up to 4 KB cluster boundaries, stripped of NTFS ADS & MACB timestamps, renamed 3x, and unlinked using:\n• {stdLabel}\n\nThis action CANNOT be undone by any forensic recovery tool.",
+                "Permanently Shred",
+                destructive: true);
+            if (!okGo) return;
+
+            shredBtn.IsEnabled = false;
+            bool doVerify = _draftCleanerVerify;
+            bool doAds = _draftCleanerScrubAds;
+
+            var (ok, rep, err) = await StepDialogs.RunWithProgressModalAsync(
+                this,
+                _preset,
+                _settings,
+                $"Shredding {paths.Count} Target(s) ({stdLabel})…",
+                "Targets Permanently Shredded",
+                "Shred Blocked / Failed",
+                r => r.SummaryText,
+                () => Task.Run(() => CounterForensicCleaner.ShredTargets(paths, wipeStd, doVerify, doAds)),
+                SetFooterStatus);
+
+            if (ok && rep is not null)
+            {
+                _selectedTargets.Clear();
+                _lastCleanerOutput = rep.SummaryText;
+            }
+            else if (err is not null)
+            {
+                _lastCleanerOutput = $"Shred blocked: {err.Message}";
+            }
+            RebuildUi();
+        };
+        right.Children.Add(shredBtn);
+
+        var traceHdr = FlushSectionHeader("HOST FORENSIC TRACE & ARTIFACT SCRUBBER");
+        traceHdr.Margin = new Thickness(0, 8, 0, 2);
+        right.Children.Add(traceHdr);
+
+        var traceGrid = new SpacedGrid
+        {
+            ColumnDefinitions = new ColumnDefinitions("*,*"),
+            RowDefinitions = new RowDefinitions("Auto,Auto,Auto"),
+            ColumnSpacing = 14,
+            RowSpacing = 2,
+        };
+        PlaceGridCell(traceGrid, 0, 0, MakeCheckRow("Recycle Bin / Trash ($I paths & $R data)", _draftScrubRecycleBin, v => _draftScrubRecycleBin = v));
+        PlaceGridCell(traceGrid, 0, 1, MakeCheckRow("Recent .lnk & JumpList USB/file history", _draftScrubRecent, v => _draftScrubRecent = v));
+        PlaceGridCell(traceGrid, 1, 0, MakeCheckRow("Clear live OS Clipboard memory", _draftScrubClipboard, v => _draftScrubClipboard = v));
+        PlaceGridCell(traceGrid, 1, 1, MakeCheckRow("Shred unlocked %TEMP% remnants (>10m)", _draftScrubTemp, v => _draftScrubTemp = v));
+        PlaceGridCell(traceGrid, 2, 0, MakeCheckRow("Shred Explorer thumbcache previews", _draftScrubThumbs, v => _draftScrubThumbs = v));
+        PlaceGridCell(traceGrid, 2, 1, MakeCheckRow("Flush OS DNS resolver cache", _draftScrubDns, v => _draftScrubDns = v));
+        right.Children.Add(traceGrid);
+
+        var scrubBtn = MakeOutlineButton("Scrub Selected Host Forensic Traces");
+        scrubBtn.Height = 38;
+        scrubBtn.Click += async (_, _) =>
+        {
+            var wipeStd = Enum.TryParse<WipeStandard>(_draftCleanerStandard, out var parsedStd)
+                ? parsedStd
+                : WipeStandard.Dod522022M_3Pass;
+            string stdLabel = CounterForensicCleaner.DescribeStandard(wipeStd);
+
+            bool okGo = await StepDialogs.ConfirmAsync(
+                this, _preset, _settings,
+                "Scrub Selected Host Forensic Traces?",
+                $"Permanently multi-pass shred selected Recycle Bin, Recent/JumpList, Temp, Thumbnail, Clipboard, and DNS traces using:\n• {stdLabel}",
+                "Scrub Traces",
+                destructive: true);
+            if (!okGo) return;
+
+            scrubBtn.IsEnabled = false;
+            bool clearedClip = false;
+            if (_draftScrubClipboard && Clipboard is not null)
+            {
+                try { await Clipboard.ClearAsync(); clearedClip = true; } catch { }
+            }
+
+            var opts = new HostArtifactScrubOptions
+            {
+                ShredRecycleBin = _draftScrubRecycleBin,
+                ScrubRecentLnkAndJumpLists = _draftScrubRecent,
+                ShredThumbnailCaches = _draftScrubThumbs,
+                ShredUnlockedTempRemnants = _draftScrubTemp,
+                FlushDnsCache = _draftScrubDns,
+            };
+
+            var (ok, rep, err) = await StepDialogs.RunWithProgressModalAsync(
+                this,
+                _preset,
+                _settings,
+                $"Scrubbing Host Forensic Traces ({stdLabel})…",
+                "Host Forensic Traces Scrubbed",
+                "Forensic Scrub Failed",
+                r => r.SummaryText + (clearedClip ? "\nOS Clipboard RAM     : Cleared" : ""),
+                () => Task.Run(() => CounterForensicCleaner.ScrubHostForensicArtifacts(opts, wipeStd)),
+                SetFooterStatus);
+
+            if (ok && rep is not null)
+                _lastCleanerOutput = rep.SummaryText + (clearedClip ? "\nOS Clipboard RAM     : Cleared" : "");
+            else if (err is not null)
+                _lastCleanerOutput = $"Forensic scrub error: {err.Message}";
+            RebuildUi();
+        };
+        right.Children.Add(scrubBtn);
+
+        cols.Children.Add(left);
+        Grid.SetColumn(right, 1);
+        cols.Children.Add(right);
+        root.Children.Add(cols);
+        return root;
+    }
+
+    private static void PlaceGridCell(Grid g, int row, int col, Control child)
+    {
+        Grid.SetRow(child, row);
+        Grid.SetColumn(child, col);
+        g.Children.Add(child);
+    }
+
+    private Button MakeDangerSolidButton(string label)
+    {
+        var b = new Button
+        {
+            Content = label,
+            Height = 42,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            CornerRadius = new CornerRadius(7),
+            FontSize = 13.5,
+            FontWeight = FontWeight.SemiBold,
+            Background = ThemeManager.Brush("#DC2626"),
+            Foreground = Brushes.White,
+            BorderBrush = ThemeManager.Brush("#B91C1C"),
+            BorderThickness = new Thickness(1),
+        };
+        b.Classes.Add("pqc-danger");
+        return b;
+    }
+
+    // ===================== PAGE 9: TOOLS =====================================
     private Control BuildFullToolsPage()
     {
         var root = new StackPanel { Spacing = 10 };
@@ -3098,6 +3502,8 @@ public sealed class MainWindow : Window
     private static string FormatHumanBytes(long bytes)
     {
         if (bytes <= 0) return "0 B";
+        double tb = bytes / (1024.0 * 1024.0 * 1024.0 * 1024.0);
+        if (tb >= 1.0) return $"{tb:F1} TB";
         double gb = bytes / (1024.0 * 1024.0 * 1024.0);
         if (gb >= 1.0) return $"{gb:F1} GB";
         double mb = bytes / (1024.0 * 1024.0);

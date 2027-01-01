@@ -65,8 +65,8 @@ public sealed class FortressAvaloniaApp : Application
 
 public static class Program
 {
-    public const string VersionString = "2.3.6";
-    public const string BannerLine = "QUBIT VAULT v2.3.6 · QZip (qz) Post-Quantum 7-Zip & Multi-USB Vault (CROW Innovations · https://crowinnovations.com)";
+    public const string VersionString = "2.4.0";
+    public const string BannerLine = "QUBIT VAULT v2.4.0 · QZip (qz) Post-Quantum 7-Zip & Multi-USB Vault (CROW Innovations · https://crowinnovations.com)";
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool AttachConsole(int dwProcessId);
@@ -493,6 +493,31 @@ public static class Program
             string parPath = string.IsNullOrEmpty(par) ? input + ".par" : ValidateCliPath(par, "--parity");
             long fixedLen = CodecsAndVolumes.RepairFileWithParityOnDisk(input, parPath);
             Console.WriteLine(new JsonObject { ["repaired_archive"] = input, ["bytes"] = fixedLen }.ToJsonString());
+            return 0;
+        }
+
+        if (cmd == "shred")
+        {
+            var inputs = GetMultiOpt(args, "-i", "--inputs").Select(x => ValidateCliPath(x, "--inputs")).ToList();
+            var std = CounterForensicCleaner.ParseStandardCli(GetOpt(args, "--standard", "DOD-3PASS"));
+            bool verify = !HasFlag(args, "--no-verify");
+            bool scrubAds = !HasFlag(args, "--no-ads");
+            var rep = CounterForensicCleaner.ShredTargets(inputs, std, verifyFinalPass: verify, scrubNtfsAds: scrubAds);
+            Console.WriteLine(rep.SummaryText);
+            return 0;
+        }
+
+        if (cmd is "wipe-free-space" or "wipe-drive")
+        {
+            string target = ValidateCliPath(GetRequiredOpt(args, "--target", "--drive"), "--target");
+            var std = CounterForensicCleaner.ParseStandardCli(GetOpt(args, "--standard", "DOD-3PASS"));
+            var mode = cmd == "wipe-drive" && HasFlag(args, "--confirm-destroy-entire-removable-drive")
+                ? DriveWipeMode.EntireRemovableVolume
+                : DriveWipeMode.FreeSpaceOnly;
+            bool scrubMft = !HasFlag(args, "--no-mft");
+            bool verify = !HasFlag(args, "--no-verify");
+            var rep = CounterForensicCleaner.WipeDriveOrFreeSpace(target, mode, std, scrubMft, verify);
+            Console.WriteLine(rep.SummaryText);
             return 0;
         }
 
@@ -1039,6 +1064,8 @@ public static class Program
         Console.WriteLine("  usb-list / usb-store   : Unlock & list or stripe files into a 1..32-drive Quantum RAID-0 USB Vault");
         Console.WriteLine("  usb-extract            : Unlock & decrypt files from a 1..32-drive Quantum RAID-0 USB Vault");
         Console.WriteLine("  repair-parity          : Heal damaged archive bytes via Reed-Solomon .par file");
+        Console.WriteLine("  shred                  : Multi-pass anti-forensic file/folder shredder (--standard DOD-3PASS|GUTMANN-35|PQC-SSD -i ...)");
+        Console.WriteLine("  wipe-free-space        : Wipe unallocated drive free space & NTFS $MFT slack (--target C:\\ --standard DOD-3PASS)");
     }
 
     private static bool HasFlag(string[] args, string flag) =>

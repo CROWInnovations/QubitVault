@@ -388,7 +388,10 @@ public sealed class Pqc7ZipCrossPlatformTests
             : Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "screenshots", "avalonia"));
         Directory.CreateDirectory(outDir);
         foreach (string oldPng in Directory.EnumerateFiles(outDir, "*.png"))
-            File.Delete(oldPng);
+        {
+            if (!Path.GetFileName(oldPng).Equals("10_qubit_vault_installer_prompt.png", StringComparison.OrdinalIgnoreCase))
+                File.Delete(oldPng);
+        }
 
         string tempSettings = Path.Combine(Path.GetTempPath(), $"pqc7z_ui_test_{Guid.NewGuid():N}.json");
         var cfg = ThemeManager.Save(new FortressUiSettings(), tempSettings);
@@ -485,6 +488,15 @@ public sealed class Pqc7ZipCrossPlatformTests
             // 5. Settings Page showing USER vs SYSTEM Installation & Shell Scope
             win.SelectPageForAudit("Settings");
             Capture(win, "6_qubit_vault_settings_scope.png");
+
+            // 5b. Counter-Forensic Cleaner Page (Neutral Synthetic Drives + Selected Shred Targets — Zero Host Telemetry!)
+            win.ConfigureCleanerForAudit(
+            [
+                new DriveWipeTargetInfo("C:\\", "OS System Drive", "NTFS", 1024L * 1024 * 1024 * 1024, 412L * 1024 * 1024 * 1024, IsSystemOrBootVolume: true, IsRemovableBus: false),
+                new DriveWipeTargetInfo("E:\\", "FIELD_USB_VAULT", "exFAT", 64L * 1024 * 1024 * 1024, 58L * 1024 * 1024 * 1024, IsSystemOrBootVolume: false, IsRemovableBus: true),
+            ],
+            targetPaths: [engFolder, reportPdf]);
+            Capture(win, "11_qubit_vault_cleaner_page.png");
             win.Close();
 
             // 6. Standalone Right-Click PQC Hash Popup Window (--hash-file opens ONLY this popup!)
@@ -1401,7 +1413,7 @@ public sealed class Pqc7ZipCrossPlatformTests
         var fvi = FileVersionInfo.GetVersionInfo(setupExe);
         Assert.Contains("CROW Innovations", fvi.CompanyName ?? "");
         Assert.Contains("QUBIT VAULT", fvi.ProductName ?? "");
-        Assert.Equal("2.3.6.0", fvi.FileVersion);
+        Assert.Equal("2.4.0.0", fvi.FileVersion);
 
         // 2. Verify embedded Win32 RT_MANIFEST (Windows 10/11 GUID + PerMonitorV2 + asInvoker) is present in PE resources
         string setupAscii = Encoding.UTF8.GetString(File.ReadAllBytes(setupExe), 0, (int)Math.Min(1024 * 1024, new FileInfo(setupExe).Length));
@@ -1425,7 +1437,7 @@ public sealed class Pqc7ZipCrossPlatformTests
             Assert.True(File.Exists(Path.Combine(instDir, "LICENSE")));
             Assert.True(File.Exists(Path.Combine(instDir, "NOTICE")));
             Assert.Contains("Igor Pavlov", File.ReadAllText(Path.Combine(instDir, "NOTICE")));
-            Assert.Equal("2.3.6.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
+            Assert.Equal("2.4.0.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
 
             // 4. NEGATIVE CORRUPTION TEST: Flip 1 bit in the embedded payload of a copied QubitVault-Setup.exe!
             //    Must fail SHA-384 verification (exit code != 0) AND leave the existing installed QubitVault.exe 100% untouched!
@@ -1541,6 +1553,164 @@ public sealed class Pqc7ZipCrossPlatformTests
             Assert.Contains(events, e => e.Msg.Contains("Packing", StringComparison.OrdinalIgnoreCase));
             Assert.Contains(events, e => e.Msg.Contains("Compressing", StringComparison.OrdinalIgnoreCase));
             Assert.Contains(events, e => e.Msg.Contains("chunk", StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            try { Directory.Delete(td, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Test21_CounterForensicCleaner_Dod3And7Pass_Gutmann35_PqcSsd_NtfsAds_SymlinkContainment_FreeSpaceMftWipe_And_OsSafetyRails()
+    {
+        string td = Directory.CreateTempSubdirectory("qv_cleaner21_").FullName;
+        try
+        {
+            // 1. Multi-Pass Shredding across DoD 3-Pass, DoD 7-Pass ECE, Schneier 7-Pass, PQC-SSD, and Gutmann 35-Pass
+            //    + Windows NTFS Alternate Data Stream (:HiddenSecret) total destruction
+            WipeStandard[] testedStandards =
+            [
+                WipeStandard.ZeroFill_1Pass,
+                WipeStandard.Nist80088_1PassVerify,
+                WipeStandard.Dod522022M_3Pass,
+                WipeStandard.Dod522022MEce_7Pass,
+                WipeStandard.Schneier_7Pass,
+                WipeStandard.PqcCryptoStream_Ssd,
+                WipeStandard.Gutmann_35Pass,
+            ];
+
+            foreach (var std in testedStandards)
+            {
+                string caseDir = Path.Combine(td, $"case_{std}");
+                Directory.CreateDirectory(caseDir);
+                string secretFile = Path.Combine(caseDir, "Classified_Evidence.bin");
+                byte[] payload = new byte[9500]; // Non-aligned size -> exercises 4,096-byte cluster slack rounding (12,288 B / pass)
+                Array.Fill(payload, (byte)0x5A);
+                File.WriteAllBytes(secretFile, payload);
+
+                bool attachedAds = false;
+                if (OperatingSystem.IsWindows())
+                {
+                    try
+                    {
+                        File.WriteAllText(secretFile + ":HiddenKeyStream", "TOP_SECRET_ADS_PAYLOAD_99182");
+                        attachedAds = File.Exists(secretFile + ":HiddenKeyStream") || new FileInfo(secretFile).Exists;
+                    }
+                    catch { /* FAT32/exFAT temp volume without ADS */ }
+                }
+
+                var rep = CounterForensicCleaner.ShredTargets([caseDir], std, verifyFinalPass: true, scrubNtfsAds: true);
+                Assert.False(File.Exists(secretFile));
+                Assert.False(Directory.Exists(caseDir));
+                Assert.Equal(1, rep.FilesShredded);
+                Assert.Equal(1, rep.DirectoriesRemoved);
+                Assert.True(rep.ReadBackVerified);
+                Assert.StartsWith("WIPE-", rep.AuditReceiptId);
+                Assert.Equal(64, rep.AuditDigestBlake3.Length);
+                Assert.True(rep.PhysicalBytesOverwritten >= 12288L * rep.PassesPerTarget);
+                if (attachedAds)
+                    Assert.True(rep.AlternateStreamsWiped >= 1);
+            }
+
+            // 2. NEGATIVE SYMLINK / JUNCTION CONTAINMENT ABUSE TEST:
+            //    Place a directory symlink/junction inside a shred folder pointing to an OUTSIDE canary folder.
+            //    ShredTargets MUST unlink the link pointer WITHOUT touching the outside canary file!
+            string outsideCanaryDir = Path.Combine(td, "Outside_Canary_Safe");
+            Directory.CreateDirectory(outsideCanaryDir);
+            string canaryFile = Path.Combine(outsideCanaryDir, "Must_Never_Be_Touched.txt");
+            File.WriteAllText(canaryFile, "CANARY_SURVIVED_100_PERCENT");
+
+            string shredBox = Path.Combine(td, "Shred_With_Link");
+            Directory.CreateDirectory(shredBox);
+            File.WriteAllText(Path.Combine(shredBox, "normal.txt"), "Destroy me");
+            string linkInside = Path.Combine(shredBox, "EscapeLink");
+            bool createdLink = false;
+            try
+            {
+                Directory.CreateSymbolicLink(linkInside, outsideCanaryDir);
+                createdLink = true;
+            }
+            catch
+            {
+                if (OperatingSystem.IsWindows())
+                {
+                    using var mkj = Process.Start(new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{linkInside}\" \"{outsideCanaryDir}\"")
+                    {
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                    });
+                    mkj?.WaitForExit(5000);
+                    createdLink = Directory.Exists(linkInside);
+                }
+            }
+
+            if (createdLink)
+            {
+                CounterForensicCleaner.ShredTargets([shredBox], WipeStandard.Dod522022M_3Pass);
+                Assert.False(Directory.Exists(shredBox));
+                Assert.True(File.Exists(canaryFile));
+                Assert.Equal("CANARY_SURVIVED_100_PERCENT", File.ReadAllText(canaryFile));
+            }
+
+            // 3. NEGATIVE OS SAFETY-RAIL LOCKOUT TESTS:
+            //    Attempting to shred or full-wipe the OS drive root, Windows system tree, or user profile root MUST fail closed!
+            string sysRoot = OperatingSystem.IsWindows()
+                ? ((Environment.GetEnvironmentVariable("SystemDrive") ?? "C:").TrimEnd('\\') + "\\")
+                : "/";
+            Assert.Throws<InvalidOperationException>(() =>
+                CounterForensicCleaner.ShredTargets([sysRoot], WipeStandard.ZeroFill_1Pass));
+            Assert.Throws<InvalidOperationException>(() =>
+                CounterForensicCleaner.WipeDriveOrFreeSpace(sysRoot, DriveWipeMode.EntireRemovableVolume, WipeStandard.ZeroFill_1Pass));
+
+            if (OperatingSystem.IsWindows())
+            {
+                string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+                if (!string.IsNullOrEmpty(winDir))
+                {
+                    Assert.Throws<InvalidOperationException>(() =>
+                        CounterForensicCleaner.ShredTargets([winDir], WipeStandard.ZeroFill_1Pass));
+                }
+            }
+
+            // 4. BOUNDED FREE-SPACE + NTFS $MFT RESIDENT RECORD WIPE + CLI 'qz shred' ROUND-TRIP:
+            string freeSpaceSandbox = Path.Combine(td, "FreeSpace_Sandbox");
+            Directory.CreateDirectory(freeSpaceSandbox);
+            string liveSurvivingFile = Path.Combine(freeSpaceSandbox, "Keep_Me_Alive.txt");
+            File.WriteAllText(liveSurvivingFile, "LIVE_USER_DATA_UNTOUCHED");
+
+            var progEvents = new List<(int Pct, string Msg)>();
+            SanitizationReport wipeRep;
+            using (OperationProgressContext.PushSink((p, m) =>
+            {
+                lock (progEvents) progEvents.Add((p, m));
+            }))
+            {
+                wipeRep = CounterForensicCleaner.WipeDriveOrFreeSpace(
+                    freeSpaceSandbox,
+                    DriveWipeMode.FreeSpaceOnly,
+                    WipeStandard.Dod522022M_3Pass,
+                    scrubMftAndDirSlack: true,
+                    verifyFinalPass: true,
+                    maxFreeSpaceBytesCapForTesting: 2L * 1024 * 1024); // 2 MiB x 3 passes + 128 $MFT resident records
+            }
+
+            // Live file survived untouched AND zero temporary .qv_freespace_wipe_* containers remain!
+            Assert.True(File.Exists(liveSurvivingFile));
+            Assert.Equal("LIVE_USER_DATA_UNTOUCHED", File.ReadAllText(liveSurvivingFile));
+            Assert.Single(Directory.GetFileSystemEntries(freeSpaceSandbox));
+            Assert.Equal(3, wipeRep.PassesPerTarget);
+            Assert.Equal(128, wipeRep.MftSlackRecordsScrubbed);
+            Assert.True(wipeRep.ReadBackVerified);
+            Assert.True(wipeRep.PhysicalBytesOverwritten >= 6L * 1024 * 1024);
+            Assert.NotEmpty(progEvents);
+            Assert.Contains(progEvents, e => e.Pct == 100);
+
+            // CLI 'qz shred --standard DOD-3PASS -i <file>' verification
+            string cliTarget = Path.Combine(td, "cli_shred_me.dat");
+            File.WriteAllBytes(cliTarget, new byte[8192]);
+            int cliExit = Program.RunCli(["shred", "--standard", "DOD-3PASS", "-i", cliTarget]);
+            Assert.Equal(0, cliExit);
+            Assert.False(File.Exists(cliTarget));
         }
         finally
         {
