@@ -15,7 +15,7 @@ using AvPath = Avalonia.Controls.Shapes.Path;
 namespace Pqc7Zip.App;
 
 /// <summary>
-/// Qubit Vault 2.5.3 Native Cross-Platform Desktop Interface (Windows & Linux).
+/// Qubit Vault 2.5.4 Native Cross-Platform Desktop Interface (Windows & Linux).
 /// - Full-width spacious pages with flush hairline sections (NO cramped 400 px right sidebar, NO bulky boxes).
 /// - ZERO default directory pre-loaded on startup; targets are chosen explicitly via "Select Directory..."
 ///   or "Select File(s)..." buttons (or drag-and-drop / Explorer right-click) and displayed in a structured
@@ -762,7 +762,7 @@ public sealed class MainWindow : Window
     {
         if (_openUsbVaultDek is null || string.IsNullOrEmpty(_openUsbVaultSeedRoot))
             return;
-        if (Volatile.Read(ref _activeMainVaultIoCount) > 0)
+        if (Volatile.Read(ref _activeMainVaultIoCount) > 0 || CounterForensicCleaner.IsElevatedWipeActiveOnHost())
             return;
 
         var extraRoots = _detectedUsbDrives.Select(d => d.RootPath)
@@ -3073,13 +3073,26 @@ public sealed class MainWindow : Window
                 ? $"DESTROY ALL DATA ON {selectedVol.RootPath} ({selectedVol.VolumeLabel})?"
                 : $"Start Multi-Pass Free-Space Wipe on {selectedVol.RootPath}?";
             string confirmBody = isFullDriveWipe
-                ? $"This will request Windows Administrator (UAC) permission, permanently overwrite EVERY sector, file, and protected OS/NTFS folder (such as MSOCache / Windows) on {selectedVol.RootPath} ({selectedVol.VolumeLabel}) using:\n• {stdLabel}\nand initialize a clean empty filesystem.\n\nForensic carving (EnCase / FTK / PhotoRec) will be permanently impossible. Continue?"
+                ? $"This will request Administrator permission, permanently overwrite EVERY sector, file, and protected OS/NTFS folder (such as MSOCache / Windows) on {selectedVol.RootPath} ({selectedVol.VolumeLabel} · {FormatHumanBytes(selectedVol.TotalBytes)}) using:\n• {stdLabel}\nand initialize a clean empty filesystem.\n\nForensic recovery will be permanently impossible."
                 : $"Overwrite {FormatHumanBytes(selectedVol.AvailableFreeBytes)} of unallocated free space{(_draftCleanerScrubMft ? " + NTFS $MFT resident records" : "")} on {selectedVol.RootPath} using:\n• {stdLabel}\n\nExisting live files will NOT be touched. Continue?";
 
-            bool okGo = await StepDialogs.ConfirmAsync(
-                this, _preset, _settings, confirmTitle, confirmBody,
-                isFullDriveWipe ? "Destroy Entire Drive" : "Start Free-Space Wipe",
-                destructive: isFullDriveWipe);
+            bool okGo = isFullDriveWipe
+                ? await StepDialogs.ConfirmTypedPhraseAsync(
+                    this,
+                    _preset,
+                    _settings,
+                    confirmTitle,
+                    confirmBody,
+                    StepDialogs.EntireDriveDestroyPhrase,
+                    "Destroy Entire Drive")
+                : await StepDialogs.ConfirmAsync(
+                    this,
+                    _preset,
+                    _settings,
+                    confirmTitle,
+                    confirmBody,
+                    "Start Free-Space Wipe",
+                    destructive: false);
             if (!okGo) return;
 
             wipeDriveBtn.IsEnabled = false;

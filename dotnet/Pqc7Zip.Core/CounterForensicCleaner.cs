@@ -2093,55 +2093,119 @@ public static class CounterForensicCleaner
         return (norm, safeFs, cleanedLabel);
     }
 
+    public static bool IsElevatedWipeActiveOnHost()
+    {
+        try
+        {
+            DateTime cutoffUtc = DateTime.UtcNow.AddHours(-6);
+            string tmp = Path.GetTempPath();
+            if (Directory.Exists(tmp))
+            {
+                foreach (string d in Directory.EnumerateDirectories(tmp, "qv_wipe_ipc_*"))
+                {
+                    try
+                    {
+                        if (Directory.GetLastWriteTimeUtc(d) >= cutoffUtc)
+                            return true;
+                    }
+                    catch { }
+                }
+            }
+        }
+        catch { }
+        return false;
+    }
+
     private static void QuickFormatWindowsVolume(string driveSpec, string safeFs, string safeLabel)
     {
         if (!Regex.IsMatch(driveSpec, @"^[A-Za-z]:$"))
             throw new ArgumentException($"Blocked invalid drive spec: {driveSpec}");
 
         string formatExe = Path.Combine(Environment.SystemDirectory, "format.com");
-        if (!File.Exists(formatExe))
-            throw new FileNotFoundException($"Windows format utility not found at {formatExe}");
-
         Exception? lastErr = null;
-        for (int attempt = 0; attempt < 2; attempt++)
+
+        if (File.Exists(formatExe))
         {
-            var psi = new ProcessStartInfo(formatExe)
+            for (int attempt = 0; attempt < 2; attempt++)
             {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardInput = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            };
-            psi.ArgumentList.Add(driveSpec);
-            psi.ArgumentList.Add($"/FS:{safeFs}");
-            if (!string.IsNullOrEmpty(safeLabel))
-                psi.ArgumentList.Add($"/V:{safeLabel}");
-            psi.ArgumentList.Add("/Q");
-            psi.ArgumentList.Add("/X");
-            psi.ArgumentList.Add("/Y");
+                var psi = new ProcessStartInfo(formatExe)
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                };
+                psi.ArgumentList.Add(driveSpec);
+                psi.ArgumentList.Add($"/FS:{safeFs}");
+                if (!string.IsNullOrEmpty(safeLabel))
+                    psi.ArgumentList.Add($"/V:{safeLabel}");
+                psi.ArgumentList.Add("/Q");
+                psi.ArgumentList.Add("/X");
+                psi.ArgumentList.Add("/Y");
 
-            using var proc = Process.Start(psi)
-                ?? throw new InvalidOperationException("Failed to launch Windows format.com.");
-            try { proc.StandardInput.Close(); } catch { }
-            var stdOutTask = Task.Run(() => proc.StandardOutput.ReadToEnd());
-            var stdErrTask = Task.Run(() => proc.StandardError.ReadToEnd());
-            if (!proc.WaitForExit(180_000))
-            {
-                try { proc.Kill(); } catch { }
-                throw new TimeoutException($"Timed out waiting for quick format on {driveSpec}.");
+                using var proc = Process.Start(psi)
+                    ?? throw new InvalidOperationException("Failed to launch Windows format.com.");
+                try { proc.StandardInput.Close(); } catch { }
+                var stdOutTask = Task.Run(() => proc.StandardOutput.ReadToEnd());
+                var stdErrTask = Task.Run(() => proc.StandardError.ReadToEnd());
+                if (!proc.WaitForExit(180_000))
+                {
+                    try { proc.Kill(); } catch { }
+                    lastErr = new TimeoutException($"Timed out waiting for quick format on {driveSpec}.");
+                    break;
+                }
+                string so = stdOutTask.GetAwaiter().GetResult();
+                string se = stdErrTask.GetAwaiter().GetResult();
+                if (proc.ExitCode == 0)
+                    return;
+
+                string detail = string.IsNullOrWhiteSpace(se) ? so.Trim() : se.Trim();
+                lastErr = new InvalidOperationException($"Windows volume quick-format on {driveSpec} returned code {proc.ExitCode}: {detail}");
+                if (attempt == 0)
+                    Thread.Sleep(350);
             }
-            string so = stdOutTask.GetAwaiter().GetResult();
-            string se = stdErrTask.GetAwaiter().GetResult();
-            if (proc.ExitCode == 0)
-                return;
-
-            string detail = string.IsNullOrWhiteSpace(se) ? so.Trim() : se.Trim();
-            lastErr = new InvalidOperationException($"Windows volume quick-format on {driveSpec} returned code {proc.ExitCode}: {detail}");
-            if (attempt == 0)
-                Thread.Sleep(350);
         }
-        throw lastErr!;
+
+        // Secondary WMI Storage Fallback (Format-Volume -Force) if format.com could not dismount an OEM/Recovery volume:
+        // Strictly validated single drive letter ^[A-Z]$, allowlisted safeFs ^(NTFS|exFAT|FAT32)$, and ^[A-Za-z0-9_-]{0,32}$ label.
+        char letter = char.ToUpperInvariant(driveSpec[0]);
+        if (letter is >= 'A' and <= 'Z' &&
+            safeFs is "NTFS" or "exFAT" or "FAT32" &&
+            Regex.IsMatch(safeLabel, @"^[A-Za-z0-9_-]{0,32}$"))
+        {
+            string psExe = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+            if (File.Exists(psExe))
+            {
+                string labelClause = string.IsNullOrEmpty(safeLabel) ? "" : $" -NewFileSystemLabel '{safeLabel}'";
+                string script = $"$ErrorActionPreference='Stop'; Format-Volume -DriveLetter '{letter}' -FileSystem '{safeFs}'{labelClause} -Force -Confirm:$false | Out-Null";
+                string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+                var psPsi = new ProcessStartInfo(psExe)
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                };
+                psPsi.ArgumentList.Add("-NoProfile");
+                psPsi.ArgumentList.Add("-NonInteractive");
+                psPsi.ArgumentList.Add("-EncodedCommand");
+                psPsi.ArgumentList.Add(encoded);
+
+                using var psProc = Process.Start(psPsi);
+                if (psProc is not null)
+                {
+                    var errTask = Task.Run(() => psProc.StandardError.ReadToEnd());
+                    if (psProc.WaitForExit(180_000) && psProc.ExitCode == 0)
+                        return;
+                    string psErr = errTask.GetAwaiter().GetResult().Trim();
+                    if (!string.IsNullOrWhiteSpace(psErr))
+                        lastErr = new InvalidOperationException($"Windows Format-Volume on {driveSpec} failed: {psErr}");
+                }
+            }
+        }
+
+        throw lastErr ?? new InvalidOperationException($"Unable to quick-format {driveSpec}.");
     }
 
     private static SanitizationReport ExecuteWindowsEntireVolumeWipeElevated(
@@ -2201,17 +2265,89 @@ public static class CounterForensicCleaner
                 elapsedSec: sw.Elapsed.TotalSeconds);
         }
 
-        // Tier B Fallback (if a storage filter driver blocks raw \\.\X: writes):
-        // Force-dismount & quick-format the partition first (destroying all ACL-locked MSOCache/TrustedInstaller trees in ~2s),
-        // then run 100% unbuffered WriteThrough cluster & $MFT saturation across the entire clean volume!
-        OperationProgressContext.Report(4, $"Force-dismounting & clearing filesystem table on {driveSpec}\\ ({safeFs})…");
+        // Tier B Fallback (if Explorer / Defender / USB bridge blocked direct raw \\.\X: writes with ERROR_ACCESS_DENIED):
+        // 1. Force-dismount & quick-format the partition first via format.com /Q /X /Y (destroying all ACL-locked
+        //    MSOCache / TrustedInstaller / Windows trees & severing open Explorer handles in ~1.5s).
+        // 2. Retry raw \\.\X: Direct-DMA sector wipe once now that all handles are severed; if a filter driver still
+        //    blocks raw device writes, run 100% Queue-Depth-8 FILE_FLAG_NO_BUFFERING Direct-DMA cluster & $MFT saturation
+        //    across the entire freshly formatted volume!
+        OperationProgressContext.Report(4, $"Force-dismounting & clearing protected filesystem table on {driveSpec}\\ ({safeFs})…");
         QuickFormatWindowsVolume(driveSpec, safeFs, safeLabel);
+
+        if (TryWipeRawWindowsPartitionSectors(
+            driveSpec,
+            safeFs,
+            safeLabel,
+            schedule,
+            verifyFinalPass,
+            out long postFmtRawWritten,
+            out bool postFmtVerified))
+        {
+            sw.Stop();
+            OperationProgressContext.Report(100, $"Entire drive {driveSpec}\\ wiped & cleanly formatted ({safeFs}).");
+            return BuildReceipt(
+                $"Full Physical Partition Sector Sanitization & Clean {safeFs} Format ({driveSpec}\\)",
+                DescribeStandard(standard),
+                schedule.Count,
+                filesShredded: 0,
+                dirsRemoved: 0,
+                adsWiped: 0,
+                mftRecords: 0,
+                bytesWritten: postFmtRawWritten,
+                readBackVerified: postFmtVerified && verifyFinalPass,
+                elapsedSec: sw.Elapsed.TotalSeconds);
+        }
+
         return WipeDriveOrFreeSpace(
             driveSpec + "\\",
             DriveWipeMode.FreeSpaceOnly,
             standard,
             scrubMftAndDirSlack: scrubMftAndDirSlack,
             verifyFinalPass: verifyFinalPass);
+    }
+
+    private static SafeFileHandle? TryOpenRawWindowsVolumeHandle(string devicePath)
+    {
+        try
+        {
+            return File.OpenHandle(
+                devicePath,
+                FileMode.Open,
+                FileAccess.ReadWrite,
+                FileShare.ReadWrite,
+                FileOptions.Asynchronous | WinFileFlagNoBuffering);
+        }
+        catch
+        {
+            try
+            {
+                return File.OpenHandle(
+                    devicePath,
+                    FileMode.Open,
+                    FileAccess.ReadWrite,
+                    FileShare.ReadWrite,
+                    FileOptions.Asynchronous | FileOptions.SequentialScan);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Classifies whether an exception thrown while probing raw '\\.\X:' sector writes (such as Win32 ERROR_ACCESS_DENIED
+    /// mapped by .NET RandomAccess to UnauthorizedAccessException, or filter-driver IOException / Win32Exception)
+    /// must cleanly trigger Tier-B force-dismount + Direct-DMA volume wipe instead of aborting the operation.
+    /// Never swallows OperationCanceledException.
+    /// </summary>
+    public static bool ShouldFallbackFromRawVolumeWriteException(Exception ex, bool touchedBootSector)
+    {
+        if (ex is OperationCanceledException)
+            return false;
+        if (!touchedBootSector)
+            return true;
+        return ex is UnauthorizedAccessException or IOException or Win32Exception;
     }
 
     private static bool TryWipeRawWindowsPartitionSectors(
@@ -2229,47 +2365,48 @@ public static class CounterForensicCleaner
         string devicePath = @"\\.\" + driveSpec;
         OperationProgressContext.Report(3, $"Locking & dismounting {driveSpec}\\ for Direct-DMA NVMe / Bus sanitization (Queue Depth {DirectDmaQueueDepth})…");
 
-        SafeFileHandle? hVol = null;
-        try
+        SafeFileHandle? hVol = TryOpenRawWindowsVolumeHandle(devicePath);
+        if (hVol is null || hVol.IsInvalid)
         {
-            hVol = File.OpenHandle(
-                devicePath,
-                FileMode.Open,
-                FileAccess.ReadWrite,
-                FileShare.ReadWrite,
-                FileOptions.Asynchronous | WinFileFlagNoBuffering);
+            hVol?.Dispose();
+            return false;
         }
-        catch
+
+        // Attempt exclusive volume lock first (up to 3 quick tries).
+        // If Explorer or another app holds an open directory handle on X:\, FSCTL_LOCK_VOLUME fails;
+        // on Windows NT, calling FSCTL_DISMOUNT_VOLUME invalidates the old VPB, so we MUST close hVol,
+        // immediately open a fresh handle, and lock the fresh handle (otherwise Ntfs.sys denies raw sector 0 writes!).
+        bool locked = false;
+        for (int attempt = 0; attempt < 3 && !locked; attempt++)
         {
-            try
+            locked = DeviceIoControl(hVol, FSCTL_LOCK_VOLUME, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero);
+            if (!locked && attempt < 2)
+                Thread.Sleep(40);
+        }
+
+        if (!locked)
+        {
+            bool dismounted = DeviceIoControl(hVol, FSCTL_DISMOUNT_VOLUME, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero);
+            hVol.Dispose();
+            if (!dismounted)
+                return false;
+
+            hVol = TryOpenRawWindowsVolumeHandle(devicePath);
+            if (hVol is null || hVol.IsInvalid)
             {
-                hVol = File.OpenHandle(
-                    devicePath,
-                    FileMode.Open,
-                    FileAccess.ReadWrite,
-                    FileShare.ReadWrite,
-                    FileOptions.Asynchronous | FileOptions.SequentialScan);
+                hVol?.Dispose();
+                return false;
             }
-            catch
+            locked = DeviceIoControl(hVol, FSCTL_LOCK_VOLUME, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero);
+            if (!locked)
             {
+                hVol.Dispose();
                 return false;
             }
         }
 
         using (hVol)
         {
-            if (hVol.IsInvalid)
-                return false;
-
-            bool locked = DeviceIoControl(hVol, FSCTL_LOCK_VOLUME, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero);
-            if (!locked)
-            {
-                bool dismounted = DeviceIoControl(hVol, FSCTL_DISMOUNT_VOLUME, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero);
-                if (!dismounted)
-                    return false;
-                _ = DeviceIoControl(hVol, FSCTL_LOCK_VOLUME, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero);
-            }
-
             _ = DeviceIoControl(hVol, FSCTL_ALLOW_EXTENDED_DASD_IO, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero);
 
             long partLen = 0;
@@ -2302,11 +2439,7 @@ public static class CounterForensicCleaner
                             .AsTask().GetAwaiter().GetResult();
                         touchedBootSector = true;
                     }
-                    catch (OperationCanceledException)
-                    {
-                        throw;
-                    }
-                    catch (IOException)
+                    catch (Exception ex) when (ShouldFallbackFromRawVolumeWriteException(ex, touchedBootSector: false))
                     {
                         try { _ = DeviceIoControl(hVol, FSCTL_UNLOCK_VOLUME, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero); } catch { }
                         return false;
@@ -2397,6 +2530,16 @@ public static class CounterForensicCleaner
                     catch { }
                 }
                 throw;
+            }
+            catch (Exception ex) when (ShouldFallbackFromRawVolumeWriteException(ex, touchedBootSector))
+            {
+                try { _ = DeviceIoControl(hVol, FSCTL_UNLOCK_VOLUME, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero); } catch { }
+                hVol.Close();
+                if (touchedBootSector)
+                {
+                    try { QuickFormatWindowsVolume(driveSpec, safeFs, safeLabel); } catch { }
+                }
+                return false;
             }
 
             try { _ = DeviceIoControl(hVol, FSCTL_UNLOCK_VOLUME, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero); } catch { }

@@ -11,7 +11,7 @@ using Pqc7Zip.Core;
 namespace Pqc7Zip.App;
 
 /// <summary>
-/// Dedicated Passphrase, Confirmation, Alert & Live Streaming Progress Modal Dialogs for Qubit Vault 2.5.3.
+/// Dedicated Passphrase, Confirmation, Alert & Live Streaming Progress Modal Dialogs for Qubit Vault 2.5.4.
 /// Every modal properly awaits Window.ShowDialog(owner) so owner Win32 HWND focus is 100% restored before
 /// sequential modals open, and RunWithProgressModalAsync guarantees every operation (whether 5 ms or 50 GB)
 /// displays a live 0–100% progress bar, hides the large background MainWindow while running so only the compact
@@ -19,7 +19,14 @@ namespace Pqc7Zip.App;
 /// </summary>
 public static class StepDialogs
 {
+    public const string EntireDriveDestroyPhrase = "DESTROY-MY-DRIVE";
+
     public static Window? ActiveProgressWindow { get; private set; }
+    public static Window? ActiveConfirmationWindow { get; private set; }
+
+    public static bool IsDestroyConfirmationMatch(string? typedInput, string requiredPhrase = EntireDriveDestroyPhrase) =>
+        !string.IsNullOrWhiteSpace(requiredPhrase) &&
+        string.Equals((typedInput ?? "").Trim(), requiredPhrase.Trim(), StringComparison.OrdinalIgnoreCase);
     public static async Task<string?> PromptPassphraseAsync(
         Window owner,
         FortressThemePreset preset,
@@ -190,6 +197,110 @@ public static class StepDialogs
 
         dlg.Content = root;
         await dlg.ShowDialog(owner);
+        return confirmed;
+    }
+
+    /// <summary>
+    /// High-consequence destructive safeguard modal requiring the user to consciously type an exact phrase
+    /// (e.g., "DESTROY-MY-DRIVE") before the red Destroy button unlocks. Prevents accidental drive wipes.
+    /// </summary>
+    public static async Task<bool> ConfirmTypedPhraseAsync(
+        Window owner,
+        FortressThemePreset preset,
+        FortressUiSettings cfg,
+        string title,
+        string detail,
+        string requiredPhrase,
+        string confirmLabel)
+    {
+        var dlg = CreateShell(owner, preset, cfg, title, width: 500);
+
+        var root = new StackPanel { Spacing = 12, Margin = new Thickness(24, 22) };
+        root.Children.Add(Txt(title, 20, FontWeight.Bold, "#DC2626", wrap: true));
+        root.Children.Add(Txt(detail, 13.5, FontWeight.Normal, preset.TxtSecondary, wrap: true));
+
+        root.Children.Add(Txt(
+            $"To prevent accidental deletion, type {requiredPhrase} below to unlock:",
+            13,
+            FontWeight.SemiBold,
+            preset.TxtPrimary,
+            wrap: true));
+
+        var phraseBox = new TextBox
+        {
+            Text = "",
+            Watermark = $"Type {requiredPhrase} to confirm",
+            Height = 38,
+            FontSize = 14,
+            FontWeight = FontWeight.SemiBold,
+            FontFamily = new FontFamily("Consolas, JetBrains Mono, monospace"),
+            Background = ThemeManager.Brush(preset.InputBg),
+            Foreground = ThemeManager.Brush(preset.TxtPrimary),
+            BorderBrush = ThemeManager.Brush("#FCA5A5"),
+            BorderThickness = new Thickness(1.5),
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(10, 7),
+            VerticalContentAlignment = VerticalAlignment.Center,
+        };
+        root.Children.Add(phraseBox);
+
+        var hintTxt = Txt("", 12, FontWeight.SemiBold, "#DC2626", wrap: true);
+        hintTxt.IsVisible = false;
+        root.Children.Add(hintTxt);
+
+        bool confirmed = false;
+        var cancelBtn = MakeSecondaryBtn("Cancel", preset);
+        var destroyBtn = MakeDangerBtn(confirmLabel);
+        destroyBtn.IsEnabled = false;
+        destroyBtn.Opacity = 0.45;
+
+        phraseBox.TextChanged += (_, _) =>
+        {
+            bool ok = IsDestroyConfirmationMatch(phraseBox.Text, requiredPhrase);
+            destroyBtn.IsEnabled = ok;
+            destroyBtn.Opacity = ok ? 1.0 : 0.45;
+            if (ok) hintTxt.IsVisible = false;
+        };
+
+        void TryConfirm()
+        {
+            if (!IsDestroyConfirmationMatch(phraseBox.Text, requiredPhrase))
+            {
+                hintTxt.Text = $"Please type {requiredPhrase} exactly to unlock drive destruction.";
+                hintTxt.IsVisible = true;
+                return;
+            }
+            confirmed = true;
+            dlg.Close();
+        }
+
+        cancelBtn.Click += (_, _) => dlg.Close();
+        destroyBtn.Click += (_, _) => TryConfirm();
+        dlg.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Escape) dlg.Close();
+            else if (e.Key == Key.Enter) TryConfirm();
+        };
+
+        var btnRow = new SpacedGrid { ColumnDefinitions = new ColumnDefinitions("*,*"), ColumnSpacing = 10, Margin = new Thickness(0, 6, 0, 0) };
+        btnRow.Children.Add(cancelBtn);
+        Grid.SetColumn(destroyBtn, 1);
+        btnRow.Children.Add(destroyBtn);
+        root.Children.Add(btnRow);
+
+        dlg.Content = root;
+        dlg.Opened += (_, _) => phraseBox.Focus();
+
+        ActiveConfirmationWindow = dlg;
+        try
+        {
+            await dlg.ShowDialog(owner);
+        }
+        finally
+        {
+            if (ReferenceEquals(ActiveConfirmationWindow, dlg))
+                ActiveConfirmationWindow = null;
+        }
         return confirmed;
     }
 

@@ -2,6 +2,14 @@
 
 All notable changes to **QUBIT VAULT (`QZip` · `qz`)** are documented in this file.
 
+## [2.5.4] - 2027-01-01
+### Fixed & Hardened
+- **Mandatory `DESTROY-MY-DRIVE` Typed Confirmation Gate on Entire-Drive Wipe**:
+  - Selecting **`Entire Drive (Destroy ALL Files)`** on the **`Cleaner`** page now opens a dedicated destructive safeguard modal (`StepDialogs.ConfirmTypedPhraseAsync`) where the red **`Destroy Entire Drive`** button (and `Enter` key) stays locked and disabled until the operator consciously types **`DESTROY-MY-DRIVE`**—preventing accidental single-click drive wipes.
+- **Fixed `Access to the path '\\.\X:' is denied.` After UAC Elevation on Busy / Explorer-Open Volumes**:
+  - Fixed a Win32 raw-volume edge case where `.NET` `RandomAccess.WriteAsync` threw `UnauthorizedAccessException` (`Access to the path '\\.\I:' is denied.`) instead of `IOException` when Windows Explorer, Defender, or `--watch-usb` held an open directory handle on `X:\`, previously bypassing the Tier-B `format /Q /X /Y` force-dismount fallback.
+  - Hardened `TryWipeRawWindowsPartitionSectors` to close and re-open `\\.\X:` before `FSCTL_LOCK_VOLUME` after `FSCTL_DISMOUNT_VOLUME`, paused background QUBIT VAULT USB polling during active elevated drive wipes (`IsElevatedWipeActiveOnHost`), added WMI `Format-Volume -Force` fallback alongside `format.com /Q /X /Y`, and ensured any `UnauthorizedAccessException` / `IOException` / `Win32Exception` on raw `\\.\X:` seamlessly falls through to force-dismount quick-format + `Queue Depth 8` Direct-DMA full-volume overwrite.
+
 ## [2.5.3] - 2027-01-01
 ### Improved & Cross-Platform Parity
 - **100% Linux Upgrade Parity (`qz-linux-x64`)**:

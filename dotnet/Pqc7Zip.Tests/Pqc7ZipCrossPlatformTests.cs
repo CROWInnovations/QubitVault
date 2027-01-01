@@ -1414,7 +1414,7 @@ public sealed class Pqc7ZipCrossPlatformTests
         var fvi = FileVersionInfo.GetVersionInfo(setupExe);
         Assert.Contains("CROW Innovations", fvi.CompanyName ?? "");
         Assert.Contains("QUBIT VAULT", fvi.ProductName ?? "");
-        Assert.Equal("2.5.3.0", fvi.FileVersion);
+        Assert.Equal("2.5.4.0", fvi.FileVersion);
 
         // 2. Verify embedded Win32 RT_MANIFEST (Windows 10/11 GUID + PerMonitorV2 + asInvoker) is present in PE resources
         string setupAscii = Encoding.UTF8.GetString(File.ReadAllBytes(setupExe), 0, (int)Math.Min(1024 * 1024, new FileInfo(setupExe).Length));
@@ -1443,7 +1443,7 @@ public sealed class Pqc7ZipCrossPlatformTests
             Assert.Contains("CROW Innovations", installedNotice);
             Assert.Contains("Section 4(d)", installedNotice);
             Assert.Contains("Igor Pavlov", installedNotice);
-            Assert.Equal("2.5.3.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
+            Assert.Equal("2.5.4.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
 
             // 4. NEGATIVE CORRUPTION TEST: Flip 1 bit in the embedded payload of a copied QubitVault-Setup.exe!
             //    Must fail SHA-384 verification (exit code != 0) AND leave the existing installed QubitVault.exe 100% untouched!
@@ -2769,6 +2769,97 @@ public sealed class Pqc7ZipCrossPlatformTests
             string evilList = Path.Combine(td, "evil.lst");
             File.WriteAllLines(evilList, ["--evil-switch"]);
             Assert.Throws<ArgumentException>(() => Program.RunCli(["a", Path.Combine(td, "blocked.qz"), $"@{evilList}"]));
+        }
+        finally
+        {
+            try { Directory.Delete(td, recursive: true); } catch { }
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task Test31_DestroyMyDriveTypedConfirmationGate_And_RawVolumeAccessDeniedFallbackClassification()
+    {
+        // 1. Raw '\\.\X:' UnauthorizedAccessException ('Access to the path \\.\I: is denied.') MUST trigger Tier-B fallback
+        //    (whereas OperationCanceledException MUST NEVER be swallowed as a fallback!).
+        Assert.True(CounterForensicCleaner.ShouldFallbackFromRawVolumeWriteException(
+            new UnauthorizedAccessException(@"Access to the path '\\.\I:' is denied."), touchedBootSector: false));
+        Assert.True(CounterForensicCleaner.ShouldFallbackFromRawVolumeWriteException(
+            new IOException("The process cannot access the file because it is being used by another process."), touchedBootSector: false));
+        Assert.False(CounterForensicCleaner.ShouldFallbackFromRawVolumeWriteException(
+            new OperationCanceledException("User clicked Cancel"), touchedBootSector: false));
+
+        // 2. Phrase matcher negative & positive checks
+        Assert.False(StepDialogs.IsDestroyConfirmationMatch(""));
+        Assert.False(StepDialogs.IsDestroyConfirmationMatch("yes"));
+        Assert.False(StepDialogs.IsDestroyConfirmationMatch("DESTROY"));
+        Assert.False(StepDialogs.IsDestroyConfirmationMatch("DESTROY_MY_DRIVE"));
+        Assert.True(StepDialogs.IsDestroyConfirmationMatch("DESTROY-MY-DRIVE"));
+        Assert.True(StepDialogs.IsDestroyConfirmationMatch("  destroy-my-drive  "));
+
+        // 3. Live Headless UI Verification of ConfirmTypedPhraseAsync ('DESTROY-MY-DRIVE'):
+        //    - Red 'Destroy Entire Drive' button starts DISABLED
+        //    - Typing wrong phrase keeps button DISABLED
+        //    - Typing 'DESTROY-MY-DRIVE' unlocks button -> click confirms & returns true!
+        string td = Directory.CreateTempSubdirectory("qv_destroy_gate31_").FullName;
+        try
+        {
+            var cfg = new FortressUiSettings { ThemeId = "qubit_vault_light" };
+            var preset = ThemeManager.GetPreset(cfg.ThemeId);
+            var ownerWin = new Window { Width = 700, Height = 500, Title = "Cleaner Owner" };
+            ownerWin.Show();
+            Dispatcher.UIThread.RunJobs();
+
+            var confirmTask = StepDialogs.ConfirmTypedPhraseAsync(
+                ownerWin,
+                preset,
+                cfg,
+                @"DESTROY ALL DATA ON E:\ (Vault_Media)?",
+                "This will request Administrator permission, permanently overwrite EVERY sector, file, and protected OS/NTFS folder on E:\\ (Vault_Media · 256.0 GB) using:\n• Simple Overwrite · 1 Pass (0x00 Zeros)\nand initialize a clean empty filesystem.\n\nForensic recovery will be permanently impossible.",
+                StepDialogs.EntireDriveDestroyPhrase,
+                "Destroy Entire Drive");
+
+            for (int spin = 0; spin < 30 && StepDialogs.ActiveConfirmationWindow is null; spin++)
+            {
+                await Task.Delay(10);
+                Dispatcher.UIThread.RunJobs();
+            }
+
+            var dlg = StepDialogs.ActiveConfirmationWindow;
+            Assert.NotNull(dlg);
+
+            var allControls = Avalonia.VisualTree.VisualExtensions.GetVisualDescendants(dlg!).ToList();
+            var phraseBox = allControls.OfType<TextBox>().FirstOrDefault();
+            var destroyBtn = allControls.OfType<Button>().FirstOrDefault(b => (b.Content?.ToString() ?? "") == "Destroy Entire Drive");
+            Assert.NotNull(phraseBox);
+            Assert.NotNull(destroyBtn);
+
+            // Initially LOCKED / DISABLED!
+            Assert.False(destroyBtn!.IsEnabled);
+
+            // Wrong phrase -> STILL LOCKED!
+            phraseBox!.Text = "DESTROY-DRIVE";
+            Dispatcher.UIThread.RunJobs();
+            Assert.False(destroyBtn.IsEnabled);
+
+            // Exact phrase 'DESTROY-MY-DRIVE' -> UNLOCKED!
+            phraseBox.Text = "DESTROY-MY-DRIVE";
+            Dispatcher.UIThread.RunJobs();
+            Assert.True(destroyBtn.IsEnabled);
+
+            string outShotDir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "screenshots", "avalonia"));
+            Directory.CreateDirectory(outShotDir);
+            using (var frame = dlg.CaptureRenderedFrame())
+            {
+                Assert.NotNull(frame);
+                frame!.Save(Path.Combine(outShotDir, "14_qubit_vault_destroy_drive_confirm.png"));
+            }
+
+            destroyBtn.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            Dispatcher.UIThread.RunJobs();
+
+            bool approved = await confirmTask;
+            Assert.True(approved);
+            ownerWin.Close();
         }
         finally
         {
