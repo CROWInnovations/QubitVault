@@ -220,6 +220,34 @@ public static class CounterForensicCleaner
     [DllImport("libc", EntryPoint = "fcntl", SetLastError = true)]
     private static extern int LinuxFcntl(int fd, int cmd, int arg);
 
+    public static int ResolveOptimalDmaQueueDepthForPath(string targetPath, DriveType? simulatedDriveType = null)
+    {
+        try
+        {
+            DriveType dt = simulatedDriveType ?? new DriveInfo(Path.GetPathRoot(Path.GetFullPath(targetPath)) ?? targetPath).DriveType;
+            // DRAM-less USB flash thumb drives / SD cards report DriveType.Removable and run single-queue USBSTOR BOT:
+            // strictly sequential Queue Depth 1 prevents out-of-order NAND erase-block thrashing, overheating, and Event 153 resets,
+            // while internal & external NVMe/SATA SSDs report DriveType.Fixed and saturate full Queue Depth 8!
+            if (dt == DriveType.Removable)
+                return 1;
+        }
+        catch { }
+        return DirectDmaQueueDepth;
+    }
+
+    public static IOException TranslateVolumeDisconnectException(Exception ex, string targetRoot)
+    {
+        bool rootStillPresent = false;
+        try { rootStillPresent = !string.IsNullOrWhiteSpace(targetRoot) && Directory.Exists(targetRoot); } catch { }
+        if (!rootStillPresent)
+        {
+            return new IOException(
+                $"Drive {targetRoot} disconnected from the USB port or hub during wipe (power drop or flash controller overheat — common when wiping multiple USB sticks simultaneously on an unpowered USB hub). Replug {targetRoot} into a powered USB hub or direct PC port and retry.",
+                ex);
+        }
+        return ex as IOException ?? new IOException(ex.Message, ex);
+    }
+
     private static bool SupportsDirectDmaHostOs() =>
         OperatingSystem.IsWindows() || OperatingSystem.IsLinux();
 
@@ -1252,12 +1280,14 @@ public static class CounterForensicCleaner
             long freePassBytesWritten = 0;
             var freeSw = Stopwatch.StartNew();
 
-            // Allocate 1 GiB segment files up to targetFreeBudget via Direct Unbuffered NVMe DMA (QD=8) + tail-cluster sweep
+            int optimalQd = ResolveOptimalDmaQueueDepthForPath(fullTarget);
+
+            // Allocate 1 GiB segment files up to targetFreeBudget via Direct Unbuffered DMA (QD=8 for NVMe/SSD; sequential QD=1 for USB sticks)
             var wipeSegments = new List<(string Path, long Length)>();
             long allocatedSoFar = 0;
             int segIdx = 0;
 
-            OperationProgressContext.Report(8, $"Allocating & streaming Direct-DMA containers on {targetRoot} ({targetFreeBudget / (1024 * 1024):N0} MB target)…");
+            OperationProgressContext.Report(8, $"Allocating & streaming Direct-DMA containers on {targetRoot} ({targetFreeBudget / (1024 * 1024):N0} MB target · QD={optimalQd})…");
 
             while (allocatedSoFar < targetFreeBudget)
             {
@@ -1283,7 +1313,8 @@ public static class CounterForensicCleaner
                         string spd = FormatThroughputAndEta(curWritten, expectedTotalWrite, freeSw.Elapsed.TotalSeconds);
                         OperationProgressContext.Report(pct,
                             $"Pass 1/{schedule.Count} ({schedule[0].Desc}) · {curWritten / (1024 * 1024):N0} MB{(string.IsNullOrEmpty(spd) ? "" : " · " + spd)}");
-                    });
+                    },
+                    optimalQd);
 
                 if (actualSegLen <= 0)
                     break;
@@ -1316,7 +1347,7 @@ public static class CounterForensicCleaner
                             string spd = FormatThroughputAndEta(curWritten, expectedTotalWrite, freeSw.Elapsed.TotalSeconds);
                             OperationProgressContext.Report(pct,
                                 $"Pass {p + 1}/{schedule.Count} ({pat.Desc}) · {curWritten / (1024 * 1024):N0} MB{(string.IsNullOrEmpty(spd) ? "" : " · " + spd)}");
-                        }))
+                        }, optimalQd))
                     {
                         long tail = segLen - alignedSeg;
                         if (tail > 0)
@@ -1341,7 +1372,24 @@ public static class CounterForensicCleaner
                         int chunk = (int)Math.Min(workBuf.Length, rem);
                         if (pat.IsRandom)
                             FillPatternBuffer(workBuf, chunk, pat);
-                        fs.Write(workBuf, 0, chunk);
+                        long posBefore = fs.Position;
+                        for (int retry = 0; ; retry++)
+                        {
+                            try
+                            {
+                                fs.Write(workBuf, 0, chunk);
+                                break;
+                            }
+                            catch (IOException ioEx)
+                            {
+                                if (!Directory.Exists(targetRoot))
+                                    throw TranslateVolumeDisconnectException(ioEx, targetRoot);
+                                if (retry >= 2)
+                                    throw;
+                                Thread.Sleep(150 * (retry + 1));
+                                fs.Seek(posBefore, SeekOrigin.Begin);
+                            }
+                        }
                         rem -= chunk;
                         long curWritten = Interlocked.Add(ref freePassBytesWritten, chunk);
                         Interlocked.Add(ref physicalWritten, chunk);
@@ -1445,6 +1493,10 @@ public static class CounterForensicCleaner
                 }
             }
         }
+        catch (Exception ex) when (ex is not OperationCanceledException && !Directory.Exists(targetRoot))
+        {
+            throw TranslateVolumeDisconnectException(ex, targetRoot);
+        }
         finally
         {
             CryptoEngine.Zeroize(workBuf);
@@ -1475,12 +1527,14 @@ public static class CounterForensicCleaner
         long alignedBytes,
         PassPattern pat,
         CancellationToken cancelToken,
-        Action<long>? onBytesDelta)
+        Action<long>? onBytesDelta,
+        int maxQueueDepth = DirectDmaQueueDepth)
     {
         if (alignedBytes <= 0) return;
 
+        int effectiveQd = Math.Clamp(maxQueueDepth, 1, DirectDmaQueueDepth);
         bool constantPattern = !pat.IsRandom;
-        int bufSlots = constantPattern ? 1 : DirectDmaQueueDepth;
+        int bufSlots = constantPattern ? 1 : effectiveQd;
         var dmaBuffers = new AlignedDmaBuffer[bufSlots];
         for (int b = 0; b < bufSlots; b++)
         {
@@ -1490,7 +1544,7 @@ public static class CounterForensicCleaner
         }
 
         long nextOffset = 0;
-        int queueCount = (int)Math.Min(DirectDmaQueueDepth, Math.Max(1L, (alignedBytes + WipeBufferBytes - 1) / WipeBufferBytes));
+        int queueCount = (int)Math.Min(effectiveQd, Math.Max(1L, (alignedBytes + WipeBufferBytes - 1) / WipeBufferBytes));
         var workers = new Task[queueCount];
 
         try
@@ -1512,7 +1566,18 @@ public static class CounterForensicCleaner
                         if (pat.IsRandom)
                             RandomNumberGenerator.Fill(slotBuf.GetSpan()[..chunk]);
 
-                        await RandomAccess.WriteAsync(asyncHandle, slotBuf.Memory[..chunk], off, cancelToken).ConfigureAwait(false);
+                        for (int retry = 0; ; retry++)
+                        {
+                            try
+                            {
+                                await RandomAccess.WriteAsync(asyncHandle, slotBuf.Memory[..chunk], off, cancelToken).ConfigureAwait(false);
+                                break;
+                            }
+                            catch (IOException) when (retry < 2 && !cancelToken.IsCancellationRequested)
+                            {
+                                await Task.Delay(150 * (retry + 1), cancelToken).ConfigureAwait(false);
+                            }
+                        }
                         onBytesDelta?.Invoke(chunk);
                     }
                 });
@@ -1542,7 +1607,8 @@ public static class CounterForensicCleaner
         string filePath,
         long alignedTargetLen,
         PassPattern pat,
-        Action<long>? onDelta)
+        Action<long>? onDelta,
+        int maxQueueDepth = DirectDmaQueueDepth)
     {
         if (!SupportsDirectDmaHostOs() || alignedTargetLen < WipeBufferBytes || (alignedTargetLen & 4095L) != 0)
             return false;
@@ -1559,7 +1625,7 @@ public static class CounterForensicCleaner
                 FileShare.None,
                 opts);
             TryEnableLinuxDirectIoOnHandle(h);
-            StreamAlignedDmaQueueDepth8(h, alignedTargetLen, pat, OperationProgressContext.CancellationToken, onDelta);
+            StreamAlignedDmaQueueDepth8(h, alignedTargetLen, pat, OperationProgressContext.CancellationToken, onDelta, maxQueueDepth);
             return true;
         }
         catch (OperationCanceledException)
@@ -1577,7 +1643,8 @@ public static class CounterForensicCleaner
         long targetLen,
         PassPattern pat,
         byte[] workBuf,
-        Action<long>? onDelta)
+        Action<long>? onDelta,
+        int maxQueueDepth = DirectDmaQueueDepth)
     {
         long alignedTarget = targetLen & ~4095L;
         if (SupportsDirectDmaHostOs() && alignedTarget >= WipeBufferBytes)
@@ -1606,7 +1673,8 @@ public static class CounterForensicCleaner
                         {
                             Interlocked.Add(ref dmaWritten, delta);
                             onDelta?.Invoke(delta);
-                        });
+                        },
+                        maxQueueDepth);
                 }
                 return alignedTarget;
             }
@@ -2363,7 +2431,8 @@ public static class CounterForensicCleaner
         verifiedOk = verifyFinalPass;
 
         string devicePath = @"\\.\" + driveSpec;
-        OperationProgressContext.Report(3, $"Locking & dismounting {driveSpec}\\ for Direct-DMA NVMe / Bus sanitization (Queue Depth {DirectDmaQueueDepth})…");
+        int rawQd = ResolveOptimalDmaQueueDepthForPath(driveSpec + "\\");
+        OperationProgressContext.Report(3, $"Locking & dismounting {driveSpec}\\ for Direct-DMA sanitization (Queue Depth {rawQd})…");
 
         SafeFileHandle? hVol = TryOpenRawWindowsVolumeHandle(devicePath);
         if (hVol is null || hVol.IsInvalid)
@@ -2464,7 +2533,8 @@ public static class CounterForensicCleaner
                             OperationProgressContext.Report(
                                 pct,
                                 $"Pass {p + 1}/{schedule.Count} ({pat.Desc}) · {curPass / (1024 * 1024):N0} / {alignedLen / (1024 * 1024):N0} MB on {driveSpec}\\ · {spd}");
-                        });
+                        },
+                        rawQd);
 
                     long tailBytes = partLen - alignedLen;
                     if (tailBytes > 0 && (tailBytes % 512L) == 0 && tailBytes <= ClusterAlignBytes)

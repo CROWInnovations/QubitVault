@@ -2,6 +2,12 @@
 
 All notable changes to **QUBIT VAULT (`QZip` · `qz`)** are documented in this file.
 
+## [2.5.6] - 2027-01-01
+### Fixed & Hardened
+- **Adaptive Sequential `Queue Depth 1` for USB Thumb Drives + Transient USB Reset Retry & Hub Brownout Detection**:
+  - Automatically switches `CounterForensicCleaner` Direct-DMA queue depth to **strictly sequential `Queue Depth 1`** on `DriveType.Removable` USB flash thumb drives / SD cards (preventing out-of-order 8-thread NAND erase-block thrashing, controller overheating, and Windows `Event ID 153 / 11` resets on DRAM-less `USBSTOR` sticks) while preserving full **`Queue Depth 8`** parallel DMA on internal and external NVMe/SATA SSDs (`DriveType.Fixed`).
+  - Added 3-attempt (`150 ms -> 300 ms`) transient USB controller hiccup retries on Direct-DMA and `FileStream` passes, and translated cryptic Win32 `"The parameter is incorrect."` errors when a USB stick physically drops off an unpowered USB hub into a clear, actionable disconnect message.
+
 ## [2.5.5] - 2027-01-01
 ### Fixed
 - **Windows Dual-Scope (`USER` -> `SYSTEM`) Installer & Explorer Context-Menu Shadowing Fix**:

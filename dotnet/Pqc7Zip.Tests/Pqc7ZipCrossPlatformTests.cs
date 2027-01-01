@@ -1414,7 +1414,7 @@ public sealed class Pqc7ZipCrossPlatformTests
         var fvi = FileVersionInfo.GetVersionInfo(setupExe);
         Assert.Contains("CROW Innovations", fvi.CompanyName ?? "");
         Assert.Contains("QUBIT VAULT", fvi.ProductName ?? "");
-        Assert.Equal("2.5.5.0", fvi.FileVersion);
+        Assert.Equal("2.5.6.0", fvi.FileVersion);
 
         // 2. Verify embedded Win32 RT_MANIFEST (Windows 10/11 GUID + PerMonitorV2 + asInvoker) is present in PE resources
         string setupAscii = Encoding.UTF8.GetString(File.ReadAllBytes(setupExe), 0, (int)Math.Min(1024 * 1024, new FileInfo(setupExe).Length));
@@ -1443,7 +1443,7 @@ public sealed class Pqc7ZipCrossPlatformTests
             Assert.Contains("CROW Innovations", installedNotice);
             Assert.Contains("Section 4(d)", installedNotice);
             Assert.Contains("Igor Pavlov", installedNotice);
-            Assert.Equal("2.5.5.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
+            Assert.Equal("2.5.6.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
 
             // 4. NEGATIVE CORRUPTION TEST: Flip 1 bit in the embedded payload of a copied QubitVault-Setup.exe!
             //    Must fail SHA-384 verification (exit code != 0) AND leave the existing installed QubitVault.exe 100% untouched!
@@ -2865,5 +2865,21 @@ public sealed class Pqc7ZipCrossPlatformTests
         {
             try { Directory.Delete(td, recursive: true); } catch { }
         }
+    }
+
+    [Fact]
+    public void Test32_AdaptiveUsbThumbDriveQueueDepth1_And_UsbHubDisconnectDiagnosticTranslation()
+    {
+        // 1. Removable USB thumb drives (single-queue USBSTOR DRAM-less flash) MUST use strictly sequential Queue Depth 1,
+        //    while Fixed NVMe/SATA SSDs saturate full Queue Depth 8!
+        Assert.Equal(1, CounterForensicCleaner.ResolveOptimalDmaQueueDepthForPath(Path.GetTempPath(), DriveType.Removable));
+        Assert.Equal(8, CounterForensicCleaner.ResolveOptimalDmaQueueDepthForPath(Path.GetTempPath(), DriveType.Fixed));
+
+        // 2. When a USB flash drive physically drops off an unpowered USB hub mid-wipe, cryptic Win32
+        //    "The parameter is incorrect." is translated into a clear USB port/hub disconnect diagnostic!
+        string vanishedRoot = OperatingSystem.IsWindows() ? @"Z:\__nonexistent_usb_mount__" : "/tmp/__nonexistent_usb_mount__";
+        var rawErr = new IOException(@"The parameter is incorrect. : 'Z:\.qv_freespace_wipe_test\W00024.tmp'.");
+        var translated = CounterForensicCleaner.TranslateVolumeDisconnectException(rawErr, vanishedRoot);
+        Assert.Contains("disconnected from the USB port or hub", translated.Message);
     }
 }
