@@ -2,6 +2,12 @@
 
 All notable changes to **QUBIT VAULT (`QZip` · `qz`)** are documented in this file.
 
+## [2.3.3] - 2026-12-31
+### Upgraded (Full Standard Windows Installer & Uninstaller UX)
+- **Live `0%–100%` Progress Bar, Disk-Space Check & Non-Blocking Worker Threads**: `QubitVault-Setup.exe` and `Uninstall.exe` now display a continuous `0%–100%` progress bar with live percentage readout, step-by-step extraction/registration status, and real target-drive free disk space (`Required: ~215 MB · Free on C:\ ... · New Install / Upgrade`) without freezing the installer window.
+- **Completion Summary Popups & Launch-Now Prompt**: Finishing an install now pops up an itemized **`Installation Complete`** summary dialog showing exact scope, install path, installed binaries (`QubitVault.exe`, `qz.exe`, `Uninstall.exe`), registered right-click/PATH/shortcut integrations, and a 1-click **"Would you like to launch QUBIT VAULT now?"** prompt.
+- **Dedicated `Uninstall.exe`, Confirmation Dialog & Itemized Removal Summary**: Installing now places a standalone 48 KB x64 `Uninstall.exe` directly into the install folder (plus a Start Menu `Uninstall QUBIT VAULT` shortcut and Windows **Settings -> Installed apps** registration) with a self-cleaning `%TEMP%` bounce so uninstalling confirms before removal, runs the `0%–100%` progress bar, deletes all installed binaries and the empty install folder, and displays a popup listing every removed component.
+
 ## [2.3.2] - 2026-12-31
 ### Fixed & Hardened (Full System, UI, Binary & Cross-System Compatibility Audit)
 - **Zero-PowerShell Native Win32 USB Bus Detection (`IOCTL_STORAGE_QUERY_PROPERTY`)**: `UsbVaultEngine` now queries Windows storage bus descriptors directly via non-elevated Win32 `DeviceIoControl` (`< 1 ms`), eliminating PowerShell cold-start latency on `Scan USBs` and ensuring full USB detection on hardened corporate Windows PCs where `powershell.exe` or WMI is restricted.

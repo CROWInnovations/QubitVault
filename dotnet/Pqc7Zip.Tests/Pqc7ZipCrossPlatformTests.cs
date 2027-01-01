@@ -772,6 +772,10 @@ public sealed class Pqc7ZipCrossPlatformTests
                     }
                     Assert.True(File.Exists(Path.Combine(instTarget, "QubitVault.exe")));
                     Assert.True(File.Exists(Path.Combine(instTarget, "qz.exe")));
+                    string installedUninstaller = Path.Combine(instTarget, "Uninstall.exe");
+                    Assert.True(File.Exists(installedUninstaller));
+                    // Standalone Uninstall.exe must be the compact ~2.1 MB x64 UI stub (with banner/icon) without the 48 MB payload!
+                    Assert.True(new FileInfo(installedUninstaller).Length < 5 * 1024 * 1024);
                     Assert.False(File.Exists(Path.Combine(instTarget, "Uninstall-QubitVault.cmd")));
 
                     using (var pUn = Process.Start(new ProcessStartInfo(setupExe, $"--silent --uninstall --no-registry --no-shortcuts --install-dir \"{instTarget}\"") { UseShellExecute = false, CreateNoWindow = true })!)
@@ -781,6 +785,7 @@ public sealed class Pqc7ZipCrossPlatformTests
                     }
                     Assert.False(File.Exists(Path.Combine(instTarget, "qz.exe")));
                     Assert.False(File.Exists(Path.Combine(instTarget, "QubitVault.exe")));
+                    Assert.False(File.Exists(installedUninstaller));
                     Assert.True(File.Exists(userFile));
                 }
             }
@@ -982,11 +987,15 @@ public sealed class Pqc7ZipCrossPlatformTests
         string quotedRoot = (string)quoteMethod.Invoke(null, [@"C:\"])!;
         Assert.Equal("\"C:\\\\\"", quotedRoot);
 
-        // Inspect SetupWizardForm IL / constructor & fields to verify Local User vs Everyone radio buttons & UseMnemonic=false
+        // Inspect SetupWizardForm IL / constructor & fields to verify Local User vs Everyone radio buttons, ProgressBar, Uninstall.exe, and completion dialogs
         string stubSrc = File.ReadAllText(Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "Pqc7Zip.Packager", "SetupStubSource.txt")));
         Assert.Contains("Local User Only", stubSrc);
         Assert.Contains("Everyone / All Users", stubSrc);
         Assert.Contains("UseMnemonic = false", stubSrc);
+        Assert.Contains("ProgressBar", stubSrc);
+        Assert.Contains("Installation Complete", stubSrc);
+        Assert.Contains("Uninstall Complete", stubSrc);
+        Assert.Contains("Uninstall.exe", stubSrc);
     }
 
     [Fact]
