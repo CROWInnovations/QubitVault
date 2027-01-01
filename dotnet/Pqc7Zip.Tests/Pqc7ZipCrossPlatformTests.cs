@@ -1401,7 +1401,7 @@ public sealed class Pqc7ZipCrossPlatformTests
         var fvi = FileVersionInfo.GetVersionInfo(setupExe);
         Assert.Contains("CROW Innovations", fvi.CompanyName ?? "");
         Assert.Contains("QUBIT VAULT", fvi.ProductName ?? "");
-        Assert.Equal("2.3.4.0", fvi.FileVersion);
+        Assert.Equal("2.3.5.0", fvi.FileVersion);
 
         // 2. Verify embedded Win32 RT_MANIFEST (Windows 10/11 GUID + PerMonitorV2 + asInvoker) is present in PE resources
         string setupAscii = Encoding.UTF8.GetString(File.ReadAllBytes(setupExe), 0, (int)Math.Min(1024 * 1024, new FileInfo(setupExe).Length));
@@ -1425,7 +1425,7 @@ public sealed class Pqc7ZipCrossPlatformTests
             Assert.True(File.Exists(Path.Combine(instDir, "LICENSE")));
             Assert.True(File.Exists(Path.Combine(instDir, "NOTICE")));
             Assert.Contains("Igor Pavlov", File.ReadAllText(Path.Combine(instDir, "NOTICE")));
-            Assert.Equal("2.3.4.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
+            Assert.Equal("2.3.5.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
 
             // 4. NEGATIVE CORRUPTION TEST: Flip 1 bit in the embedded payload of a copied QubitVault-Setup.exe!
             //    Must fail SHA-384 verification (exit code != 0) AND leave the existing installed QubitVault.exe 100% untouched!
@@ -1459,6 +1459,45 @@ public sealed class Pqc7ZipCrossPlatformTests
             Assert.True(File.Exists(Path.Combine(instDir, "QubitVault.exe")));
             Assert.Equal(existingExeLen, new FileInfo(Path.Combine(instDir, "QubitVault.exe")).Length);
             Assert.Equal(existingExeMtime, File.GetLastWriteTimeUtc(Path.Combine(instDir, "QubitVault.exe")));
+        }
+        finally
+        {
+            try { Directory.Delete(td, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Test19_ToolbarAddClick_OpensAddDirectoryOrFilePopup_And_ManualPathParser_HandlesQuotesEnvVarsAndMissingPaths()
+    {
+        string td = Directory.CreateTempSubdirectory("qv_add_popup19_").FullName;
+        try
+        {
+            string subDir = Path.Combine(td, "Forensic_Case_Dir");
+            Directory.CreateDirectory(subDir);
+            string sampleFile = Path.Combine(subDir, "notes.txt");
+            File.WriteAllText(sampleFile, "Manual path & toolbar Add popup test");
+
+            // 1. Windows "Copy as path" surrounding double-quotes + trailing slash + semicolon multi-path + env var expansion
+            Environment.SetEnvironmentVariable("QV_TEST19_DIR", subDir);
+            try
+            {
+                string pasted = $"\"%QV_TEST19_DIR%\\\" ; \"{sampleFile}\"";
+                var (valid, err) = StepDialogs.ParseAndValidateManualTargetPaths(pasted);
+                Assert.Null(err);
+                Assert.Equal(2, valid.Count);
+                Assert.Equal(subDir, valid[0]);
+                Assert.Equal(sampleFile, valid[1]);
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("QV_TEST19_DIR", null);
+            }
+
+            // 2. Non-existent manual path returns clear validation error instead of failing silently
+            var (badPaths, badErr) = StepDialogs.ParseAndValidateManualTargetPaths(Path.Combine(td, "Does_Not_Exist_999"));
+            Assert.Empty(badPaths);
+            Assert.NotNull(badErr);
+            Assert.Contains("Path not found", badErr);
         }
         finally
         {

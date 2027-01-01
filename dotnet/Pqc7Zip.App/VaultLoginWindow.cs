@@ -187,8 +187,9 @@ public sealed class VaultLoginWindow : Window
         var browseAddBtn = MakeButton("Browse...");
         browseAddBtn.Click += async (_, _) =>
         {
-            var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions { AllowMultiple = false, Title = "Select File to Add to USB Vault" });
-            if (files.Count > 0) _addPathBox.Text = files[0].Path.LocalPath;
+            var picked = await StepDialogs.PromptAddTargetsDialogAsync(
+                this, _preset, _settings, "Add Directory or File to USB Vault", allowDirectories: true, allowFiles: true);
+            if (picked.Count > 0) _addPathBox.Text = string.Join("; ", picked);
         };
         var addVaultBtn = MakeButton("Add to Vault", primary: true);
         addVaultBtn.Click += OnAddFileToVault;
@@ -203,7 +204,7 @@ public sealed class VaultLoginWindow : Window
         browseExtBtn.Click += async (_, _) =>
         {
             var dirs = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions { AllowMultiple = false, Title = "Select Extraction Folder" });
-            if (dirs.Count > 0) _extractDirBox.Text = dirs[0].Path.LocalPath;
+            if (dirs.Count > 0 && StepDialogs.ResolveStorageLocalPath(dirs[0]) is { Length: > 0 } lp) _extractDirBox.Text = lp;
         };
         var extAllBtn = MakeButton("Decrypt All");
         extAllBtn.Click += OnExtractAllFromVault;
@@ -415,14 +416,16 @@ public sealed class VaultLoginWindow : Window
         Interlocked.Increment(ref _activeVaultIoCount);
         try
         {
-            string target = _addPathBox.Text.Trim();
+            var (validTargets, parseErr) = StepDialogs.ParseAndValidateManualTargetPaths(_addPathBox.Text);
+            if (parseErr is not null)
+                throw new ArgumentException(parseErr);
             string rootSnap = _vaultRoot;
             byte[] dekSnap = _unlockedDek;
             _expStatusTxt.Text = "Streaming & striping encrypted blocks across vault…";
             _expStatusTxt.IsVisible = true;
             var (count, listed) = await Task.Run(() =>
             {
-                int c = UsbVaultEngine.VaultStoreFiles(rootSnap, dekSnap, [target]);
+                int c = UsbVaultEngine.VaultStoreFiles(rootSnap, dekSnap, validTargets);
                 var fl = UsbVaultEngine.VaultListFiles(rootSnap, dekSnap);
                 return (c, fl);
             });
@@ -446,7 +449,8 @@ public sealed class VaultLoginWindow : Window
         Interlocked.Increment(ref _activeVaultIoCount);
         try
         {
-            string outD = UsbVaultEngine.ValidateSafeExtractionDestination(_extractDirBox.Text.Trim());
+            string cleanedDest = Environment.ExpandEnvironmentVariables(_extractDirBox.Text.Trim().Trim('"').Trim());
+            string outD = UsbVaultEngine.ValidateSafeExtractionDestination(cleanedDest);
             string rootSnap = _vaultRoot;
             byte[] dekSnap = _unlockedDek;
             _expStatusTxt.Text = "Reassembling & verifying encrypted stripes…";

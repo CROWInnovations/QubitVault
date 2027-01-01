@@ -2,6 +2,11 @@
 
 All notable changes to **QUBIT VAULT (`QZip` · `qz`)** are documented in this file.
 
+## [2.3.5] - 2026-12-31
+### Fixed & Improved
+- **Active Toolbar `+ Add` / `Extract` / `Test` / `Browse` / `Checksum` Popup Action & Manual Path Entry**: Clicking **`+ Add`** on the top toolbar while on the `Add` page (or clicking the `Enter Path…` action button) now opens a dedicated **`Add Directory or File(s)`** modal dialog supporting 1-click **`+ Browse Directory…`**, **`+ Browse File(s)…`**, and manual directory/file path paste (`"Copy as path"` quote stripping, `%ENV_VAR%` expansion, `;`-separated multi-paths, and drive-root normalization); clicking active `Extract`, `Test`, `Browse`, or `Checksum` toolbar icons likewise opens their target/archive picker popup directly.
+- **Safe `TryGetLocalPath()` Resolution & Non-Blocking Background Target Scanning**: Switched all file/folder pickers across `MainWindow` and `VaultLoginWindow` to `TryGetLocalPath()` with URI fallback and modal error reporting, and moved directory target enumeration onto background worker threads (`Task.Run`) so adding large folders never blocks the UI.
+
 ## [2.3.4] - 2026-12-31
 ### Upgraded (Full Commercial Windows Installer & Uninstaller Standards)
 - **Win32 File Version Metadata & Windows 10/11 Compatibility/DPI Manifest**: Embedded full Win32 `VS_VERSION_INFO` Details properties (`Company`, `Product`, `Copyright`, `FileVersion 2.3.4.0`) and a native `amd64` Win32 manifest (`asInvoker`, Windows 10/11 compatibility GUIDs, `PerMonitorV2` High-DPI, and `longPathAware`) in `QubitVault-Setup.exe` and `Uninstall.exe` to eliminate false Windows Program Compatibility Assistant warnings.

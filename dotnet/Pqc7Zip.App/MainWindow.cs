@@ -15,7 +15,7 @@ using AvPath = Avalonia.Controls.Shapes.Path;
 namespace Pqc7Zip.App;
 
 /// <summary>
-/// Qubit Vault 2.3.4 Native Cross-Platform Desktop Interface (Windows & Linux).
+/// Qubit Vault 2.3.5 Native Cross-Platform Desktop Interface (Windows & Linux).
 /// - Full-width spacious pages with flush hairline sections (NO cramped 400 px right sidebar, NO bulky boxes).
 /// - ZERO default directory pre-loaded on startup; targets are chosen explicitly via "Select Directory..."
 ///   or "Select File(s)..." buttons (or drag-and-drop / Explorer right-click) and displayed in a structured
@@ -475,9 +475,35 @@ public sealed class MainWindow : Window
     // =========================================================================
     // TARGET SELECTION MANAGEMENT (NO DEFAULT DIRECTORY ON STARTUP!)
     // =========================================================================
+    private static string NormalizeUserTargetPath(string rawPath)
+    {
+        string cleaned = (rawPath ?? "").Trim().Trim('"').Trim();
+        string expanded = Environment.ExpandEnvironmentVariables(cleaned);
+        string full = Path.GetFullPath(expanded);
+        string root = Path.GetPathRoot(full) ?? "";
+        if (full.Length > root.Length)
+            full = full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        return full;
+    }
+
+    private async Task AddTargetPathsAsync(IEnumerable<string> rawPaths, bool replaceExisting = false)
+    {
+        var list = rawPaths.Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
+        if (list.Count == 0) return;
+        SetFooterStatus("Scanning selected target(s)…");
+        if (replaceExisting) _selectedTargets.Clear();
+        await Task.Run(() =>
+        {
+            foreach (string p in list)
+                AddTargetPath(p);
+        });
+        SetFooterStatus($"Selected {_selectedTargets.Count} target(s).");
+        RebuildUi();
+    }
+
     private void AddTargetPath(string rawPath)
     {
-        string full = Path.GetFullPath(rawPath);
+        string full = NormalizeUserTargetPath(rawPath);
         if (_selectedTargets.Any(t => string.Equals(t.FullPath, full, StringComparison.OrdinalIgnoreCase)))
             return;
 
@@ -486,6 +512,9 @@ public sealed class MainWindow : Window
         {
             var di = new DirectoryInfo(full);
             string parentLoc = di.Parent?.FullName ?? drive;
+            string cleanDirName = full.Length <= drive.Length
+                ? ("Drive_" + drive.TrimEnd(':', '\\', '/'))
+                : di.Name;
             int fileCount = 0;
             long totalBytes = 0;
             var sampleFiles = new List<string>(3);
@@ -501,8 +530,8 @@ public sealed class MainWindow : Window
             catch { /* inaccessible subfolder */ }
 
             string preview = sampleFiles.Count == 0
-                ? $"{di.Name}\\ (empty directory)"
-                : $"{di.Name}\\ ({string.Join(", ", sampleFiles)}{(fileCount > sampleFiles.Count ? ", …" : "")})";
+                ? $"{cleanDirName}\\ (empty directory)"
+                : $"{cleanDirName}\\ ({string.Join(", ", sampleFiles)}{(fileCount > sampleFiles.Count ? ", …" : "")})";
 
             _selectedTargets.Add(new SelectedTargetRow(
                 full,
@@ -516,7 +545,7 @@ public sealed class MainWindow : Window
                 di.LastWriteTime));
 
             if (string.IsNullOrWhiteSpace(_draftArchiveOutput))
-                _draftArchiveOutput = Path.Combine(parentLoc, $"{di.Name}.{_draftFormat}");
+                _draftArchiveOutput = Path.Combine(parentLoc, $"{cleanDirName}.{_draftFormat}");
         }
         else if (File.Exists(full))
         {
@@ -541,7 +570,7 @@ public sealed class MainWindow : Window
             if (ShellIntegration.IsSupportedArchiveExtension(full) && string.IsNullOrWhiteSpace(_draftTargetArchive))
             {
                 _draftTargetArchive = full;
-                _draftExtractDest = Path.Combine(dirLoc, Path.GetFileNameWithoutExtension(fi.Name));
+                _draftExtractDest = Path.Combine(dirLoc, CodecsAndVolumes.GetCleanArchiveStemName(fi.Name));
             }
         }
     }
@@ -864,12 +893,7 @@ public sealed class MainWindow : Window
             };
             btn.Classes.Add("pqc-nav");
             string modeTarget = item.Id;
-            btn.Click += (_, _) =>
-            {
-                if (modeTarget == "USB vault") RefreshDetectedUsbDrives();
-                _activeMode = modeTarget;
-                RebuildUi();
-            };
+            btn.Click += async (_, _) => await HandleToolbarButtonClickAsync(modeTarget);
             strip.Children.Add(btn);
         }
 
@@ -882,6 +906,70 @@ public sealed class MainWindow : Window
             BorderThickness = new Thickness(0, 0, 0, 1),
             Child = strip,
         };
+    }
+
+    public async Task HandleToolbarButtonClickAsync(string modeTarget)
+    {
+        bool wasAlreadyActive = string.Equals(_activeMode, modeTarget, StringComparison.OrdinalIgnoreCase);
+        if (modeTarget == "USB vault")
+        {
+            RefreshDetectedUsbDrives();
+            if (wasAlreadyActive)
+                SetFooterStatus($"USB bus scan complete: {_detectedUsbDrives.Count} removable USB drive(s) connected.");
+        }
+
+        _activeMode = modeTarget;
+        RebuildUi();
+
+        if (!wasAlreadyActive)
+            return;
+
+        // Clicking the active toolbar command button acts like 7-Zip's primary command button (opens target/archive popup!)
+        if (modeTarget is "Add" or "Checksum")
+        {
+            string dlgTitle = modeTarget == "Add"
+                ? "Add Directory or File(s) to Archive"
+                : "Add Directory or File(s) for Checksum";
+            var picked = await StepDialogs.PromptAddTargetsDialogAsync(this, _preset, _settings, dlgTitle, allowDirectories: true, allowFiles: true);
+            if (picked.Count > 0)
+                await AddTargetPathsAsync(picked);
+        }
+        else if (modeTarget is "Extract" or "Test")
+        {
+            string dlgTitle = modeTarget == "Extract" ? "Select Archive to Extract" : "Select Archive to Test";
+            var picked = await StepDialogs.PromptAddTargetsDialogAsync(this, _preset, _settings, dlgTitle, allowDirectories: false, allowFiles: true);
+            if (picked.Count > 0)
+                await AddTargetPathsAsync(picked, replaceExisting: true);
+        }
+        else if (modeTarget == "Browse")
+        {
+            var picked = await StepDialogs.PromptAddTargetsDialogAsync(this, _preset, _settings, "Open Archive to Browse", allowDirectories: false, allowFiles: true);
+            if (picked.Count > 0)
+                await LoadArchiveIntoBrowserAsync(picked[0]);
+        }
+    }
+
+    private async Task LoadArchiveIntoBrowserAsync(string archivePath)
+    {
+        string? pw = await PromptPassphraseIfNeededAsync(archivePath, $"Unlock {Path.GetFileName(archivePath)}");
+        if (pw == "__CANCELLED__") return;
+        try
+        {
+            SetFooterStatus($"Loading entries from {Path.GetFileName(archivePath)}…");
+            var recKey = FindMatchingRecipientPrivateKey();
+            var loaded = await Task.Run(() => CodecsAndVolumes.ListArchiveEntriesUniversal(archivePath, pw, recKey).ToList());
+            _browsedArchiveEntries = loaded;
+            _browsingArchivePath = archivePath;
+            _browsingArchivePassphraseInMem = pw;
+            _selectedArchiveEntryPaths.Clear();
+            SetFooterStatus($"Loaded {_browsedArchiveEntries.Count} entries from {Path.GetFileName(archivePath)}.");
+            RebuildUi();
+        }
+        catch (Exception ex)
+        {
+            SetFooterStatus($"Browse error: {ex.Message}");
+            await StepDialogs.ConfirmAsync(this, _preset, _settings, "Cannot browse archive", ex.Message, "Close");
+        }
     }
 
     private static string LiftIconHexForDark(string lightHex) => lightHex switch
@@ -942,15 +1030,20 @@ public sealed class MainWindow : Window
             dirBtn.Width = 175;
             dirBtn.Click += async (_, _) =>
             {
-                var picked = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
+                try
                 {
-                    AllowMultiple = true,
-                    Title = "Select Directory to Archive",
-                });
-                if (picked.Count > 0)
+                    var picked = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
+                    {
+                        AllowMultiple = true,
+                        Title = "Select Directory to Archive",
+                    });
+                    var paths = picked.Select(StepDialogs.ResolveStorageLocalPath).Where(p => !string.IsNullOrWhiteSpace(p)).Cast<string>().ToList();
+                    if (paths.Count > 0)
+                        await AddTargetPathsAsync(paths);
+                }
+                catch (Exception ex)
                 {
-                    foreach (var folder in picked) AddTargetPath(folder.Path.LocalPath);
-                    RebuildUi();
+                    await StepDialogs.ConfirmAsync(this, _preset, _settings, "Folder picker error", ex.Message, "Close");
                 }
             };
             actions.Children.Add(dirBtn);
@@ -962,20 +1055,38 @@ public sealed class MainWindow : Window
             fileBtn.Width = 165;
             fileBtn.Click += async (_, _) =>
             {
-                var picked = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+                try
                 {
-                    AllowMultiple = customFileBtnLabel is null,
-                    Title = customFileBtnLabel ?? "Select File(s)",
-                });
-                if (picked.Count > 0)
+                    var picked = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+                    {
+                        AllowMultiple = customFileBtnLabel is null,
+                        Title = customFileBtnLabel ?? "Select File(s)",
+                    });
+                    var paths = picked.Select(StepDialogs.ResolveStorageLocalPath).Where(p => !string.IsNullOrWhiteSpace(p)).Cast<string>().ToList();
+                    if (paths.Count > 0)
+                        await AddTargetPathsAsync(paths, replaceExisting: customFileBtnLabel is not null);
+                }
+                catch (Exception ex)
                 {
-                    if (customFileBtnLabel is not null) _selectedTargets.Clear();
-                    foreach (var f in picked) AddTargetPath(f.Path.LocalPath);
-                    RebuildUi();
+                    await StepDialogs.ConfirmAsync(this, _preset, _settings, "File picker error", ex.Message, "Close");
                 }
             };
             actions.Children.Add(fileBtn);
         }
+
+        var manualBtn = MakeOutlineButton("Enter Path…", compact: false);
+        manualBtn.Width = 125;
+        manualBtn.Click += async (_, _) =>
+        {
+            var picked = await StepDialogs.PromptAddTargetsDialogAsync(
+                this, _preset, _settings,
+                allowDirectoryPick ? "Add Directory or File(s)" : (customFileBtnLabel ?? "Select Archive"),
+                allowDirectories: allowDirectoryPick,
+                allowFiles: allowMultiFilePick);
+            if (picked.Count > 0)
+                await AddTargetPathsAsync(picked, replaceExisting: !allowDirectoryPick && customFileBtnLabel is not null);
+        };
+        actions.Children.Add(manualBtn);
 
         if (_selectedTargets.Count > 0)
         {
@@ -1033,16 +1144,23 @@ public sealed class MainWindow : Window
         saveAsBtn.Height = 36;
         saveAsBtn.Click += async (_, _) =>
         {
-            var f = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+            try
             {
-                DefaultExtension = _draftFormat,
-                SuggestedFileName = string.IsNullOrWhiteSpace(_draftArchiveOutput) ? $"Archive.{_draftFormat}" : Path.GetFileName(_draftArchiveOutput),
-                Title = "Choose Output Archive Path",
-            });
-            if (f is not null)
+                var f = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+                {
+                    DefaultExtension = _draftFormat,
+                    SuggestedFileName = string.IsNullOrWhiteSpace(_draftArchiveOutput) ? $"Archive.{_draftFormat}" : Path.GetFileName(_draftArchiveOutput),
+                    Title = "Choose Output Archive Path",
+                });
+                if (StepDialogs.ResolveStorageLocalPath(f) is { Length: > 0 } localOut)
+                {
+                    _draftArchiveOutput = localOut;
+                    outBox.Text = _draftArchiveOutput;
+                }
+            }
+            catch (Exception ex)
             {
-                _draftArchiveOutput = f.Path.LocalPath;
-                outBox.Text = _draftArchiveOutput;
+                await StepDialogs.ConfirmAsync(this, _preset, _settings, "Save dialog error", ex.Message, "Close");
             }
         };
         var outGrid = new SpacedGrid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 8 };
@@ -1329,11 +1447,18 @@ public sealed class MainWindow : Window
         browseDest.Height = 36;
         browseDest.Click += async (_, _) =>
         {
-            var d = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions { AllowMultiple = false, Title = "Select Destination Folder" });
-            if (d.Count > 0)
+            try
             {
-                _draftExtractDest = d[0].Path.LocalPath;
-                destBox.Text = _draftExtractDest;
+                var d = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions { AllowMultiple = false, Title = "Select Destination Folder" });
+                if (d.Count > 0 && StepDialogs.ResolveStorageLocalPath(d[0]) is { Length: > 0 } localDest)
+                {
+                    _draftExtractDest = localDest;
+                    destBox.Text = _draftExtractDest;
+                }
+            }
+            catch (Exception ex)
+            {
+                await StepDialogs.ConfirmAsync(this, _preset, _settings, "Folder picker error", ex.Message, "Close");
             }
         };
         var destGrid = new SpacedGrid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 8 };
@@ -1484,27 +1609,16 @@ public sealed class MainWindow : Window
         pickBtn.Width = 210;
         pickBtn.Click += async (_, _) =>
         {
-            var picked = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions { AllowMultiple = false, Title = "Open Archive" });
-            if (picked.Count == 0) return;
-            string p = picked[0].Path.LocalPath;
-            string? pw = await PromptPassphraseIfNeededAsync(p, $"Unlock {Path.GetFileName(p)}");
-            if (pw == "__CANCELLED__") return;
             try
             {
+                var picked = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions { AllowMultiple = false, Title = "Open Archive" });
+                if (picked.Count == 0) return;
+                if (StepDialogs.ResolveStorageLocalPath(picked[0]) is not { Length: > 0 } p) return;
                 pickBtn.IsEnabled = false;
-                SetFooterStatus($"Loading entries from {Path.GetFileName(p)}…");
-                var recKey = FindMatchingRecipientPrivateKey();
-                var loaded = await Task.Run(() => CodecsAndVolumes.ListArchiveEntriesUniversal(p, pw, recKey).ToList());
-                _browsedArchiveEntries = loaded;
-                _browsingArchivePath = p;
-                _browsingArchivePassphraseInMem = pw;
-                _selectedArchiveEntryPaths.Clear();
-                SetFooterStatus($"Loaded {_browsedArchiveEntries.Count} entries from {Path.GetFileName(p)}.");
-                RebuildUi();
+                await LoadArchiveIntoBrowserAsync(p);
             }
             catch (Exception ex)
             {
-                SetFooterStatus($"Browse error: {ex.Message}");
                 await StepDialogs.ConfirmAsync(this, _preset, _settings, "Cannot browse archive", ex.Message, "Close");
             }
             finally
@@ -1901,13 +2015,14 @@ public sealed class MainWindow : Window
         mountBtn.Width = 205;
         mountBtn.Click += async (_, _) =>
         {
-            var r = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions { AllowMultiple = true, Title = "Select Mounted USB Drive(s)" });
-            if (r.Count > 0)
+            var pickedPaths = await StepDialogs.PromptAddTargetsDialogAsync(
+                this, _preset, _settings, "Select or Enter Mounted USB Drive / Path", allowDirectories: true, allowFiles: false);
+            if (pickedPaths.Count > 0)
             {
-                foreach (var f in r)
+                foreach (string lp in pickedPaths)
                 {
-                    RegisterMountedUsbFolder(f.Path.LocalPath);
-                    _selectedUsbRoots.Add(Path.GetFullPath(f.Path.LocalPath));
+                    RegisterMountedUsbFolder(lp);
+                    _selectedUsbRoots.Add(Path.GetFullPath(lp));
                 }
                 RebuildUi();
             }
@@ -2075,19 +2190,20 @@ public sealed class MainWindow : Window
                 addVaultFilesBtn.Click += async (_, _) =>
                 {
                     if (_openUsbVaultSeedRoot is null || _openUsbVaultDek is null) return;
-                    var picked = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions { AllowMultiple = true, Title = "Select Files to Encrypt into USB RAID-0" });
-                    if (picked.Count == 0) return;
+                    var pickedPaths = await StepDialogs.PromptAddTargetsDialogAsync(
+                        this, _preset, _settings, "Select Directory or Files to Encrypt into USB Vault", allowDirectories: true, allowFiles: true);
+                    if (pickedPaths.Count == 0) return;
                     Interlocked.Increment(ref _activeMainVaultIoCount);
                     try
                     {
                         addVaultFilesBtn.IsEnabled = false;
                         string seedSnap = _openUsbVaultSeedRoot;
                         byte[] dekSnap = _openUsbVaultDek;
-                        var pickedPaths = picked.Select(x => x.Path.LocalPath).ToList();
-                        SetFooterStatus($"Streaming & striping {pickedPaths.Count} item(s) across {posture.MemberCount} USB drive(s)…");
+                        var pathsList = pickedPaths.ToList();
+                        SetFooterStatus($"Streaming & striping {pathsList.Count} item(s) across {posture.MemberCount} USB drive(s)…");
                         var (added, listed) = await Task.Run(() =>
                         {
-                            int a = UsbVaultEngine.VaultStoreFiles(seedSnap, dekSnap, pickedPaths, extraSearchRoots);
+                            int a = UsbVaultEngine.VaultStoreFiles(seedSnap, dekSnap, pathsList, extraSearchRoots);
                             var fl = UsbVaultEngine.VaultListFiles(seedSnap, dekSnap, extraSearchRoots).ToList();
                             return (a, fl);
                         });
@@ -2112,14 +2228,13 @@ public sealed class MainWindow : Window
                 {
                     if (_openUsbVaultSeedRoot is null || _openUsbVaultDek is null) return;
                     var dest = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions { AllowMultiple = false, Title = "Extract Vault Files To" });
-                    if (dest.Count == 0) return;
+                    if (dest.Count == 0 || StepDialogs.ResolveStorageLocalPath(dest[0]) is not { Length: > 0 } destPath) return;
                     Interlocked.Increment(ref _activeMainVaultIoCount);
                     try
                     {
                         extractVaultBtn.IsEnabled = false;
                         string seedSnap = _openUsbVaultSeedRoot;
                         byte[] dekSnap = _openUsbVaultDek;
-                        string destPath = dest[0].Path.LocalPath;
                         SetFooterStatus($"Reassembling & verifying RAID-0 stripes from {posture.VaultLabel}…");
                         var extracted = await Task.Run(() => UsbVaultEngine.VaultExtractFiles(seedSnap, dekSnap, destPath, extraSearchRoots: extraSearchRoots));
                         SetFooterStatus($"Extracted {extracted.Count} file(s) from {posture.VaultLabel}.");
@@ -2666,7 +2781,7 @@ public sealed class MainWindow : Window
             rowsStack.Children.Add(new Border
             {
                 Padding = new Thickness(26, 18),
-                Child = Txt("No directory or files selected yet — click '+ Select Directory…' or '+ Select File(s)…' above (or drag and drop targets here).",
+                Child = Txt("No directory or files selected yet — click '+ Add' on the toolbar or '+ Select Directory…' / '+ Select File(s)…' / 'Enter Path…' above (or drag and drop targets here).",
                     13, FontWeight.Normal, _preset.TxtSecondary),
             });
         }

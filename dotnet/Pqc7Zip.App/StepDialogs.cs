@@ -3,6 +3,7 @@ using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Platform.Storage;
 using Pqc7Zip.Core;
 
 namespace Pqc7Zip.App;
@@ -181,6 +182,220 @@ public static class StepDialogs
         dlg.Content = root;
         dlg.Opened += (_, _) => box.Focus();
         dlg.Closed += (_, _) => tcs.TrySetResult(result);
+        _ = dlg.ShowDialog(owner);
+        return tcs.Task;
+    }
+
+    public static string? ResolveStorageLocalPath(IStorageItem? item)
+    {
+        if (item is null) return null;
+        try
+        {
+            string? local = item.TryGetLocalPath();
+            if (!string.IsNullOrWhiteSpace(local))
+                return local;
+        }
+        catch { }
+        try
+        {
+            if (item.Path is { IsAbsoluteUri: true, IsFile: true })
+                return item.Path.LocalPath;
+        }
+        catch { }
+        return null;
+    }
+
+    public static (IReadOnlyList<string> ValidPaths, string? ErrorMessage) ParseAndValidateManualTargetPaths(string? rawInput)
+    {
+        string trimmed = (rawInput ?? "").Trim();
+        if (string.IsNullOrWhiteSpace(trimmed))
+            return ([], "Enter or paste a directory or file path, or click Browse Directory… / Browse File(s)… above.");
+
+        var tokens = trimmed
+            .Split([';', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(t => t.Trim().Trim('"').Trim())
+            .Where(t => t.Length > 0)
+            .ToList();
+
+        if (tokens.Count == 0)
+            return ([], "Enter or paste a valid directory or file path.");
+
+        var resolved = new List<string>();
+        foreach (string tok in tokens)
+        {
+            try
+            {
+                string expanded = Environment.ExpandEnvironmentVariables(tok);
+                string full = Path.GetFullPath(expanded);
+                string root = Path.GetPathRoot(full) ?? "";
+                if (full.Length > root.Length)
+                    full = full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+                if (!Directory.Exists(full) && !File.Exists(full))
+                    return ([], $"Path not found: {full}");
+
+                if (!resolved.Contains(full, StringComparer.OrdinalIgnoreCase))
+                    resolved.Add(full);
+            }
+            catch (Exception ex)
+            {
+                return ([], $"Invalid path '{tok}': {ex.Message}");
+            }
+        }
+        return (resolved, null);
+    }
+
+    public static Task<IReadOnlyList<string>> PromptAddTargetsDialogAsync(
+        Window owner,
+        FortressThemePreset preset,
+        FortressUiSettings cfg,
+        string dialogTitle = "Add Directory or File(s)",
+        bool allowDirectories = true,
+        bool allowFiles = true)
+    {
+        var tcs = new TaskCompletionSource<IReadOnlyList<string>>();
+        var dlg = CreateShell(owner, preset, cfg, dialogTitle, width: 520);
+
+        var root = new StackPanel { Spacing = 12, Margin = new Thickness(24, 22) };
+        root.Children.Add(Txt(dialogTitle, 20, FontWeight.Bold, preset.TxtPrimary));
+        root.Children.Add(Txt(
+            allowDirectories
+                ? "Browse to select a directory or file(s), or paste/type a directory or file path manually below."
+                : "Browse to select an archive/file, or paste/type its path manually below.",
+            13, FontWeight.Normal, preset.TxtSecondary, wrap: true));
+
+        IReadOnlyList<string> chosenResult = [];
+        var errTxt = Txt("", 12.5, FontWeight.SemiBold, "#DC2626", wrap: true);
+        errTxt.IsVisible = false;
+
+        if (allowDirectories || allowFiles)
+        {
+            var browseRow = new SpacedGrid
+            {
+                ColumnDefinitions = allowDirectories && allowFiles
+                    ? new ColumnDefinitions("*,*")
+                    : new ColumnDefinitions("*"),
+                ColumnSpacing = 10,
+            };
+
+            int colIdx = 0;
+            if (allowDirectories)
+            {
+                var browseDirBtn = MakeSecondaryBtn("+ Browse Directory…", preset);
+                browseDirBtn.Click += async (_, _) =>
+                {
+                    try
+                    {
+                        errTxt.IsVisible = false;
+                        var picked = await dlg.StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
+                        {
+                            AllowMultiple = true,
+                            Title = "Select Directory",
+                        });
+                        var paths = picked.Select(ResolveStorageLocalPath).Where(p => !string.IsNullOrWhiteSpace(p)).Cast<string>().ToList();
+                        if (paths.Count > 0)
+                        {
+                            chosenResult = paths;
+                            dlg.Close();
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        errTxt.Text = $"Folder picker error: {ex.Message}";
+                        errTxt.IsVisible = true;
+                    }
+                };
+                Grid.SetColumn(browseDirBtn, colIdx++);
+                browseRow.Children.Add(browseDirBtn);
+            }
+
+            if (allowFiles)
+            {
+                var browseFileBtn = MakeSecondaryBtn(allowDirectories ? "+ Browse File(s)…" : "Browse Archive / File…", preset);
+                browseFileBtn.Click += async (_, _) =>
+                {
+                    try
+                    {
+                        errTxt.IsVisible = false;
+                        var picked = await dlg.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+                        {
+                            AllowMultiple = allowDirectories,
+                            Title = allowDirectories ? "Select File(s)" : dialogTitle,
+                        });
+                        var paths = picked.Select(ResolveStorageLocalPath).Where(p => !string.IsNullOrWhiteSpace(p)).Cast<string>().ToList();
+                        if (paths.Count > 0)
+                        {
+                            chosenResult = paths;
+                            dlg.Close();
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        errTxt.Text = $"File picker error: {ex.Message}";
+                        errTxt.IsVisible = true;
+                    }
+                };
+                Grid.SetColumn(browseFileBtn, colIdx);
+                browseRow.Children.Add(browseFileBtn);
+            }
+
+            root.Children.Add(browseRow);
+        }
+
+        root.Children.Add(new Border
+        {
+            Height = 1,
+            Margin = new Thickness(0, 2),
+            Background = ThemeManager.Brush(preset.BorderSubtle),
+        });
+
+        root.Children.Add(FieldLbl("Or enter / paste directory or file path manually", preset));
+        string exampleWatermark = OperatingSystem.IsWindows()
+            ? @"e.g. C:\Projects\MyFolder  or  D:\Docs\Report.pdf"
+            : "e.g. /opt/projects/myfolder  or  /tmp/report.pdf";
+        var manualBox = MakeBox("", exampleWatermark, preset);
+        root.Children.Add(manualBox);
+        root.Children.Add(errTxt);
+
+        var cancelBtn = MakeSecondaryBtn("Cancel", preset);
+        var addBtn = MakePrimaryBtn("Add Target", preset, cfg);
+
+        void SubmitManual()
+        {
+            var (valid, err) = ParseAndValidateManualTargetPaths(manualBox.Text);
+            if (err is not null)
+            {
+                errTxt.Text = err;
+                errTxt.IsVisible = true;
+                return;
+            }
+            if (!allowDirectories && valid.Any(Directory.Exists))
+            {
+                errTxt.Text = "Please specify an archive file path rather than a directory.";
+                errTxt.IsVisible = true;
+                return;
+            }
+            chosenResult = valid;
+            dlg.Close();
+        }
+
+        cancelBtn.Click += (_, _) => dlg.Close();
+        addBtn.Click += (_, _) => SubmitManual();
+        dlg.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Escape) dlg.Close();
+            else if (e.Key == Key.Enter) SubmitManual();
+        };
+
+        var btnRow = new SpacedGrid { ColumnDefinitions = new ColumnDefinitions("*,*"), ColumnSpacing = 10, Margin = new Thickness(0, 4, 0, 0) };
+        btnRow.Children.Add(cancelBtn);
+        Grid.SetColumn(addBtn, 1);
+        btnRow.Children.Add(addBtn);
+        root.Children.Add(btnRow);
+
+        dlg.Content = root;
+        dlg.Opened += (_, _) => manualBox.Focus();
+        dlg.Closed += (_, _) => tcs.TrySetResult(chosenResult);
         _ = dlg.ShowDialog(owner);
         return tcs.Task;
     }
