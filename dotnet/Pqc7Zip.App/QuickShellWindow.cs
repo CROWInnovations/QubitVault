@@ -85,6 +85,7 @@ public sealed class QuickShellWindow : Window
         Width = action == QuickShellAction.ComputePqcHash ? 640 : 600;
         SizeToContent = SizeToContent.Height;
         CanResize = false;
+        ShowInTaskbar = true;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         Background = ThemeManager.Brush(_preset.WindowBg, _settings.MasterBrightness);
         FontSize = _settings.FontBodyPx;
@@ -557,6 +558,28 @@ public sealed class QuickShellWindow : Window
         };
         Closing += (_, _) => { try { activeCts?.Cancel(); } catch { } };
 
+        var formSection = new StackPanel { Spacing = 8 };
+        if (isMulti)
+        {
+            formSection.Children.Add(Field($"Selected Targets ({_targetPaths.Count} items)", Txt(FormatMultiTargetPreview(), 11.5, FontWeight.SemiBold, _preset.TxtPrimary, mono: true, wrap: true)));
+            formSection.Children.Add(Field("Multi-Item Archive Mode", batchModeCombo));
+            formSection.Children.Add(perItemHint);
+        }
+        else
+        {
+            formSection.Children.Add(Field("Source Target", Txt(_targetPath, 11.5, FontWeight.Normal, _preset.TxtSecondary, mono: true)));
+        }
+
+        formSection.Children.Add(outField);
+        formSection.Children.Add(Field(
+            isMulti
+                ? $"Shared Passphrase (applied once to all {_targetPaths.Count} archive(s) — or leave blank for no password)"
+                : "Passphrase (Optional — leave blank to compress without password)",
+            pass1));
+        formSection.Children.Add(Field("Confirm Passphrase", pass2));
+        formSection.Children.Add(hwChk);
+        formSection.Children.Add(parChk);
+
         sealBtn.Click += async (_, _) =>
         {
             activeCts = new CancellationTokenSource();
@@ -573,6 +596,9 @@ public sealed class QuickShellWindow : Window
                 bool doSeparate = isMulti && separatePerItem;
                 bool hasEncryption = !string.IsNullOrEmpty(pw) || useHw;
                 string outTarget = (outBox.Text ?? defaultCombinedOut).Trim();
+                // Collapse setup form inputs immediately so only the compact progress card remains on screen!
+                formSection.IsVisible = false;
+                sealBtn.IsVisible = false;
                 sealBtn.IsEnabled = false;
                 batchModeCombo.IsEnabled = false;
                 progTrack.IsVisible = true;
@@ -667,8 +693,6 @@ public sealed class QuickShellWindow : Window
             }
             catch (OperationCanceledException)
             {
-                sealBtn.IsEnabled = true;
-                batchModeCombo.IsEnabled = true;
                 cancelBtn.Content = "Close";
                 cancelBtn.IsEnabled = true;
                 SetInlineProgress(progFill, 100, "#D97706");
@@ -677,6 +701,8 @@ public sealed class QuickShellWindow : Window
             }
             catch (Exception ex)
             {
+                formSection.IsVisible = true;
+                sealBtn.IsVisible = true;
                 sealBtn.IsEnabled = true;
                 batchModeCombo.IsEnabled = true;
                 cancelBtn.Content = "Cancel";
@@ -692,30 +718,11 @@ public sealed class QuickShellWindow : Window
             }
         };
 
-        var stack = new StackPanel { Spacing = 8 };
-        if (isMulti)
+        var stack = new StackPanel
         {
-            stack.Children.Add(Field($"Selected Targets ({_targetPaths.Count} items)", Txt(FormatMultiTargetPreview(), 11.5, FontWeight.SemiBold, _preset.TxtPrimary, mono: true, wrap: true)));
-            stack.Children.Add(Field("Multi-Item Archive Mode", batchModeCombo));
-            stack.Children.Add(perItemHint);
-        }
-        else
-        {
-            stack.Children.Add(Field("Source Target", Txt(_targetPath, 11.5, FontWeight.Normal, _preset.TxtSecondary, mono: true)));
-        }
-
-        stack.Children.Add(outField);
-        stack.Children.Add(Field(
-            isMulti
-                ? $"Shared Passphrase (applied once to all {_targetPaths.Count} archive(s) — or leave blank for no password)"
-                : "Passphrase (Optional — leave blank to compress without password)",
-            pass1));
-        stack.Children.Add(Field("Confirm Passphrase", pass2));
-        stack.Children.Add(hwChk);
-        stack.Children.Add(parChk);
-        stack.Children.Add(progTrack);
-        stack.Children.Add(status);
-        stack.Children.Add(BtnRow(cancelBtn, sealBtn));
+            Spacing = 8,
+            Children = { formSection, progTrack, status, BtnRow(cancelBtn, sealBtn) },
+        };
 
         return Card(stack);
     }
@@ -906,11 +913,34 @@ public sealed class QuickShellWindow : Window
             : (isMulti ? $"Extract {_targetPaths.Count} Archives" : "Extract Now");
         var goBtn = MakeBtn(primaryLabel, primary: true);
 
+        var formSection = new StackPanel
+        {
+            Spacing = 8,
+            Children =
+            {
+                isMulti
+                    ? Field($"Selected Archives ({_targetPaths.Count})", Txt(FormatMultiTargetPreview(), 11.5, FontWeight.SemiBold, _preset.TxtPrimary, mono: true, wrap: true))
+                    : Field("Archive", Txt(_targetPath, 11.5, FontWeight.Normal, _preset.TxtSecondary, mono: true)),
+            },
+        };
+        if (_action != QuickShellAction.TestArchive)
+        {
+            formSection.Children.Add(Field(
+                isMulti ? "Destination Folder Policy" : "Destination Folder",
+                Txt(isMulti
+                    ? (_action == QuickShellAction.ExtractToSubfolder ? "Each archive extracts into its own <ArchiveName>\\ subfolder" : "Each archive extracts into its parent folder")
+                    : destDir, 11.5, FontWeight.Normal, _preset.TxtSecondary, mono: !isMulti)));
+            if (anyQzip) formSection.Children.Add(Field("Overwrite Mode (7-Zip Standard)", overwriteCombo));
+        }
+        if (anyQzip && anyQzipNeedsPassphrase) formSection.Children.Add(Field(isMulti ? "Shared QZip Passphrase" : "QZip Passphrase", passBox));
+
         async Task RunOperationAsync()
         {
             opCts = new CancellationTokenSource();
             try
             {
+                formSection.IsVisible = false;
+                goBtn.IsVisible = false;
                 goBtn.IsEnabled = false;
                 opProgTrack.IsVisible = true;
                 SetInlineProgress(opProgFill, 8, _preset.BtnBg);
@@ -994,7 +1024,6 @@ public sealed class QuickShellWindow : Window
             }
             catch (OperationCanceledException)
             {
-                goBtn.IsEnabled = true;
                 closeBtn.Content = "Close";
                 closeBtn.IsEnabled = true;
                 SetInlineProgress(opProgFill, 100, "#D97706");
@@ -1002,6 +1031,8 @@ public sealed class QuickShellWindow : Window
             }
             catch (Exception ex)
             {
+                formSection.IsVisible = true;
+                goBtn.IsVisible = true;
                 goBtn.IsEnabled = true;
                 closeBtn.Content = "Cancel";
                 closeBtn.IsEnabled = true;
@@ -1017,31 +1048,13 @@ public sealed class QuickShellWindow : Window
         }
 
         goBtn.Click += async (_, _) => await RunOperationAsync();
-        if (!anyQzip) Opened += async (_, _) => await RunOperationAsync();
+        if (!anyQzip && !anyQzipNeedsPassphrase) Opened += async (_, _) => await RunOperationAsync();
 
         var stack = new StackPanel
         {
             Spacing = 8,
-            Children =
-            {
-                isMulti
-                    ? Field($"Selected Archives ({_targetPaths.Count})", Txt(FormatMultiTargetPreview(), 11.5, FontWeight.SemiBold, _preset.TxtPrimary, mono: true, wrap: true))
-                    : Field("Archive", Txt(_targetPath, 11.5, FontWeight.Normal, _preset.TxtSecondary, mono: true)),
-            },
+            Children = { formSection, opProgTrack, status, BtnRow(closeBtn, goBtn) },
         };
-        if (_action != QuickShellAction.TestArchive)
-        {
-            stack.Children.Add(Field(
-                isMulti ? "Destination Folder Policy" : "Destination Folder",
-                Txt(isMulti
-                    ? (_action == QuickShellAction.ExtractToSubfolder ? "Each archive extracts into its own <ArchiveName>\\ subfolder" : "Each archive extracts into its parent folder")
-                    : destDir, 11.5, FontWeight.Normal, _preset.TxtSecondary, mono: !isMulti)));
-            if (anyQzip) stack.Children.Add(Field("Overwrite Mode (7-Zip Standard)", overwriteCombo));
-        }
-        if (anyQzip && anyQzipNeedsPassphrase) stack.Children.Add(Field(isMulti ? "Shared QZip Passphrase" : "QZip Passphrase", passBox));
-        stack.Children.Add(opProgTrack);
-        stack.Children.Add(status);
-        stack.Children.Add(BtnRow(closeBtn, goBtn));
         return Card(stack);
     }
 

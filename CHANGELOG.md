@@ -2,6 +2,13 @@
 
 All notable changes to **QUBIT VAULT (`QZip` · `qz`)** are documented in this file.
 
+## [2.5.2] - 2027-01-01
+### Improved
+- **Auto-Hide Big Main Window During Progress & Auto-Exit on Right-Click Quick Actions (7-Zip Standard)**:
+  - Starting an archive creation/batch job, extraction, integrity test, checksum run, USB vault transfer, or drive/free-space wipe now opens the `660 px` minimizable taskbar progress window as an independent top-level window and **automatically hides the large `1440 x 995` QUBIT VAULT background window** so nothing big blocks your screen while jobs finish.
+  - When launched via Explorer / file-manager right-click quick actions (`Add to archive...`, `Extract files...`, `Wipe Drive / Free Space...`), dismissing the finished progress dialog automatically exits QUBIT VAULT cleanly without popping the big dashboard back open (while restoring the window automatically if an error occurs so you never lose your selections).
+  - Right-click `QuickShellWindow` popups (`Add to .qz Archive`, `Extract Here`, `Extract to Subfolder`, `Test Archive`) now also collapse their setup form fields as soon as the job starts, leaving only a compact mini progress card on screen.
+
 ## [2.5.1] - 2027-01-01
 ### Improved
 - **`Add` Page Vertical Rhythm & Bottom Checkbox Clearance**: Tuned vertical spacing on the `Add` page and window height (`995 px`) so the new `Create separate archive per selected folder/file` checkbox and the bottom `Recovery parity` / `Test archive` / `Delete source` row sit with generous unclipped breathing room above the `Selected Archive / Operation Targets` table.

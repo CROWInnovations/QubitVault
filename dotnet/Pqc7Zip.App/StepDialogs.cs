@@ -11,13 +11,15 @@ using Pqc7Zip.Core;
 namespace Pqc7Zip.App;
 
 /// <summary>
-/// Dedicated Passphrase, Confirmation, Alert & Live Streaming Progress Modal Dialogs for Qubit Vault 2.5.1.
+/// Dedicated Passphrase, Confirmation, Alert & Live Streaming Progress Modal Dialogs for Qubit Vault 2.5.2.
 /// Every modal properly awaits Window.ShowDialog(owner) so owner Win32 HWND focus is 100% restored before
 /// sequential modals open, and RunWithProgressModalAsync guarantees every operation (whether 5 ms or 50 GB)
-/// displays a live 0–100% progress bar and stays on screen with a clear success or error summary until closed.
+/// displays a live 0–100% progress bar, hides the large background MainWindow while running so only the compact
+/// minimizable progress bar stays on screen, and stays visible with a clear success or error summary until closed.
 /// </summary>
 public static class StepDialogs
 {
+    public static Window? ActiveProgressWindow { get; private set; }
     public static async Task<string?> PromptPassphraseAsync(
         Window owner,
         FortressThemePreset preset,
@@ -225,7 +227,9 @@ public static class StepDialogs
         string failureTitle,
         Func<T, string> formatSuccessSummary,
         Func<Task<T>> operation,
-        Action<string>? footerSink = null)
+        Action<string>? footerSink = null,
+        bool hideOwnerWhileRunning = true,
+        bool closeOwnerOnCompletion = false)
     {
         if (!owner.IsVisible)
         {
@@ -530,7 +534,53 @@ public static class StepDialogs
             }
         };
 
-        await dlg.ShowDialog(owner);
+        if (hideOwnerWhileRunning)
+        {
+            // Open as an independent top-level taskbar-minimizable window BEFORE hiding owner,
+            // because Win32 owned dialogs (ShowDialog(owner)) are automatically hidden by the OS if owner hides!
+            dlg.ShowInTaskbar = true;
+            dlg.WindowStartupLocation = WindowStartupLocation.CenterScreen;
+
+            var closedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            dlg.Closed += (_, _) => closedTcs.TrySetResult();
+
+            ActiveProgressWindow = dlg;
+            try
+            {
+                dlg.Show();
+                owner.Hide();
+                await closedTcs.Task;
+            }
+            finally
+            {
+                if (ReferenceEquals(ActiveProgressWindow, dlg))
+                    ActiveProgressWindow = null;
+            }
+
+            if (closeOwnerOnCompletion && (succeeded || finalErr is OperationCanceledException))
+            {
+                owner.Close();
+            }
+            else
+            {
+                owner.Show();
+                owner.Activate();
+            }
+        }
+        else
+        {
+            ActiveProgressWindow = dlg;
+            try
+            {
+                await dlg.ShowDialog(owner);
+            }
+            finally
+            {
+                if (ReferenceEquals(ActiveProgressWindow, dlg))
+                    ActiveProgressWindow = null;
+            }
+        }
+
         return (succeeded, finalVal, finalErr);
     }
 

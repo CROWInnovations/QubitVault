@@ -15,7 +15,7 @@ using AvPath = Avalonia.Controls.Shapes.Path;
 namespace Pqc7Zip.App;
 
 /// <summary>
-/// Qubit Vault 2.5.1 Native Cross-Platform Desktop Interface (Windows & Linux).
+/// Qubit Vault 2.5.2 Native Cross-Platform Desktop Interface (Windows & Linux).
 /// - Full-width spacious pages with flush hairline sections (NO cramped 400 px right sidebar, NO bulky boxes).
 /// - ZERO default directory pre-loaded on startup; targets are chosen explicitly via "Select Directory..."
 ///   or "Select File(s)..." buttons (or drag-and-drop / Explorer right-click) and displayed in a structured
@@ -254,6 +254,9 @@ public sealed class MainWindow : Window
 
     private string _activeMode = "Add";
     private string _footerStatus = "Ready · QZip (.qz) Post-Quantum Default";
+    private bool _launchedFromShellQuickAction;
+    private bool _windowClosed;
+    public bool IsLaunchedFromShellQuickAction => _launchedFromShellQuickAction;
 
     // Preserved non-secret Add drafts
     private string _draftArchiveOutput = "";
@@ -371,6 +374,7 @@ public sealed class MainWindow : Window
 
         Closed += (_, _) =>
         {
+            _windowClosed = true;
             _usbQuorumWatchTimer.Stop();
             LockOpenUsbVaultSession(rebuild: false);
         };
@@ -386,6 +390,8 @@ public sealed class MainWindow : Window
     {
         if (targetPaths is null || targetPaths.Count == 0)
             return;
+
+        _launchedFromShellQuickAction = actionFlag is "--add-dialog" or "--extract-dialog" or "--wipe-drive";
 
         string firstFull = Path.GetFullPath(Program.ValidateCliPath(targetPaths[0], actionFlag));
         if (actionFlag == "--wipe-drive")
@@ -472,6 +478,7 @@ public sealed class MainWindow : Window
     // =========================================================================
     public void ClearTargetsForAudit()
     {
+        _launchedFromShellQuickAction = false;
         _selectedTargets.Clear();
         _draftArchiveOutput = "";
         RebuildUi();
@@ -816,6 +823,8 @@ public sealed class MainWindow : Window
     // =========================================================================
     private void RebuildUi()
     {
+        if (_windowClosed)
+            return;
         _preset = ThemeManager.GetPreset(_settings.ThemeId);
         Background = ThemeManager.Brush(_preset.WindowBg, _settings.MasterBrightness);
         FontSize = _settings.FontBodyPx;
@@ -1097,7 +1106,8 @@ public sealed class MainWindow : Window
                 OperationProgressContext.Report(95, $"Loaded {list.Count:N0} entries.");
                 return list;
             }),
-            SetFooterStatus);
+            SetFooterStatus,
+            hideOwnerWhileRunning: false);
 
         if (ok && loaded is not null)
         {
@@ -1653,7 +1663,8 @@ public sealed class MainWindow : Window
                     }
                     return (CreatedPaths: createdPaths, TotalFiles: sumFiles, TotalInputBytes: sumIn, TotalOutputBytes: sumOut);
                 }),
-                SetFooterStatus);
+                SetFooterStatus,
+                closeOwnerOnCompletion: _launchedFromShellQuickAction);
 
             if (batchOk)
             {
@@ -1681,7 +1692,8 @@ public sealed class MainWindow : Window
                  (r.ParityFile is not null ? $"\nParity (.par)  : {r.ParityFile}" : ""),
             () => Task.Run(() => CodecsAndVolumes.CreateArchiveWith7ZipOptions(
                 targetPaths, outPath, method, level, secOpts, classicOpts, splitBytes, makeParity)),
-            SetFooterStatus);
+            SetFooterStatus,
+            closeOwnerOnCompletion: _launchedFromShellQuickAction);
 
         if (ok && res is not null)
         {
@@ -1799,7 +1811,8 @@ public sealed class MainWindow : Window
                         return CodecsAndVolumes.ExtractArchiveWith7ZipOptions(
                             selArc, dest, pw, recKey, hwPriv, pMode, overwrite).ExtractedFiles.Count;
                     }),
-                    SetFooterStatus);
+                    SetFooterStatus,
+                    closeOwnerOnCompletion: _launchedFromShellQuickAction);
 
                 if (ok)
                     SetFooterStatus($"Extracted {extractedCount} file(s) -> {dest}");
@@ -2487,7 +2500,8 @@ public sealed class MainWindow : Window
                             var fl = UsbVaultEngine.VaultListFiles(vaultSeed, d, extraSearchRoots).ToList();
                             return (Dek: d, Info: inf, Listed: fl);
                         }),
-                        SetFooterStatus);
+                        SetFooterStatus,
+                        hideOwnerWhileRunning: false);
 
                     if (ok)
                     {
@@ -3083,7 +3097,8 @@ public sealed class MainWindow : Window
                 r => r.SummaryText,
                 () => Task.Run(() => CounterForensicCleaner.WipeDriveOrFreeSpace(
                     targetRoot, wipeMode, wipeStd, doMft, doVerify)),
-                SetFooterStatus);
+                SetFooterStatus,
+                closeOwnerOnCompletion: _launchedFromShellQuickAction);
 
             if (ok && rep is not null)
                 _lastCleanerOutput = rep.SummaryText;
@@ -3155,7 +3170,8 @@ public sealed class MainWindow : Window
                 "Shred Blocked / Failed",
                 r => r.SummaryText,
                 () => Task.Run(() => CounterForensicCleaner.ShredTargets(paths, wipeStd, doVerify, doAds)),
-                SetFooterStatus);
+                SetFooterStatus,
+                closeOwnerOnCompletion: _launchedFromShellQuickAction);
 
             if (ok && rep is not null)
             {

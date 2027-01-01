@@ -1414,7 +1414,7 @@ public sealed class Pqc7ZipCrossPlatformTests
         var fvi = FileVersionInfo.GetVersionInfo(setupExe);
         Assert.Contains("CROW Innovations", fvi.CompanyName ?? "");
         Assert.Contains("QUBIT VAULT", fvi.ProductName ?? "");
-        Assert.Equal("2.5.1.0", fvi.FileVersion);
+        Assert.Equal("2.5.2.0", fvi.FileVersion);
 
         // 2. Verify embedded Win32 RT_MANIFEST (Windows 10/11 GUID + PerMonitorV2 + asInvoker) is present in PE resources
         string setupAscii = Encoding.UTF8.GetString(File.ReadAllBytes(setupExe), 0, (int)Math.Min(1024 * 1024, new FileInfo(setupExe).Length));
@@ -1443,7 +1443,7 @@ public sealed class Pqc7ZipCrossPlatformTests
             Assert.Contains("CROW Innovations", installedNotice);
             Assert.Contains("Section 4(d)", installedNotice);
             Assert.Contains("Igor Pavlov", installedNotice);
-            Assert.Equal("2.5.1.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
+            Assert.Equal("2.5.2.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
 
             // 4. NEGATIVE CORRUPTION TEST: Flip 1 bit in the embedded payload of a copied QubitVault-Setup.exe!
             //    Must fail SHA-384 verification (exit code != 0) AND leave the existing installed QubitVault.exe 100% untouched!
@@ -2246,8 +2246,9 @@ public sealed class Pqc7ZipCrossPlatformTests
             Assert.True(step1Sent.Task.Wait(5000));
             Dispatcher.UIThread.RunJobs();
 
-            var progDlg = ownerWin.OwnedWindows.FirstOrDefault();
+            var progDlg = StepDialogs.ActiveProgressWindow ?? ownerWin.OwnedWindows.FirstOrDefault();
             Assert.NotNull(progDlg);
+            Assert.False(ownerWin.IsVisible); // Big background owner window hides automatically while progress runs!
             Assert.Equal(660.0, progDlg!.Width);
             double heightShortName = progDlg.Bounds.Height;
             Assert.True(heightShortName > 120);
@@ -2279,6 +2280,7 @@ public sealed class Pqc7ZipCrossPlatformTests
             Dispatcher.UIThread.RunJobs();
             var resTuple = await modalTask;
             Assert.True(resTuple.Succeeded);
+            Assert.True(ownerWin.IsVisible); // Standard suite launch restores owner window when Done is clicked!
             ownerWin.Close();
         }
         finally
@@ -2552,6 +2554,128 @@ public sealed class Pqc7ZipCrossPlatformTests
             var bench = CodecsAndVolumes.RunRealSystemBenchmark();
             Assert.True(bench.ZstdCompressMBps > 10.0);
             Assert.True(bench.Aes256GcmCascadeMBps > 10.0);
+        }
+        finally
+        {
+            try { Directory.Delete(td, recursive: true); } catch { }
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task Test29_AutoHideMainWindowDuringProgress_AutoCloseOnRightClickShellAction_And_ErrorRecovery()
+    {
+        string td = Directory.CreateTempSubdirectory("qv_autohide29_").FullName;
+        try
+        {
+            string sampleDir = Path.Combine(td, "QuickFolder");
+            Directory.CreateDirectory(sampleDir);
+            File.WriteAllText(Path.Combine(sampleDir, "readme.txt"), "7-Zip clean progress window test");
+
+            string cfgPath = Path.Combine(td, "ui29.json");
+            var cfg = ThemeManager.Save(new FortressUiSettings { ThemeId = "qubit_vault_light" }, cfgPath);
+            var preset = ThemeManager.GetPreset(cfg.ThemeId);
+
+            // 1. Right-click shell launch ('--add-dialog'):
+            //    - Sets IsLaunchedFromShellQuickAction == true
+            //    - Hides big MainWindow immediately while progress runs
+            //    - Closes MainWindow automatically on completion so the big window never pops back up!
+            var shellMw = new MainWindow(cfg, cfgPath);
+            shellMw.ConfigureStartupActions("--add-dialog", [sampleDir]);
+            Assert.True(shellMw.IsLaunchedFromShellQuickAction);
+            shellMw.Show();
+            Dispatcher.UIThread.RunJobs();
+            Assert.True(shellMw.IsVisible);
+
+            var runningGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var finishGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            var shellJob = StepDialogs.RunWithProgressModalAsync(
+                shellMw,
+                preset,
+                cfg,
+                "Creating QuickFolder.qz…",
+                "Archive Sealed & Verified",
+                "Archive Creation Failed",
+                s => s,
+                () => Task.Run(async () =>
+                {
+                    await Task.Delay(25);
+                    OperationProgressContext.Report(45, "Compressing QuickFolder/readme.txt…");
+                    runningGate.SetResult();
+                    await finishGate.Task;
+                    return "SEALED_OK";
+                }),
+                closeOwnerOnCompletion: shellMw.IsLaunchedFromShellQuickAction);
+
+            Dispatcher.UIThread.RunJobs();
+            Assert.True(runningGate.Task.Wait(5000));
+            Dispatcher.UIThread.RunJobs();
+
+            var activeProg = StepDialogs.ActiveProgressWindow;
+            Assert.NotNull(activeProg);
+            Assert.True(activeProg!.IsVisible);
+            Assert.True(activeProg.ShowInTaskbar);
+            // Big MainWindow MUST be hidden while the compact progress bar is on screen!
+            Assert.False(shellMw.IsVisible);
+
+            finishGate.SetResult();
+            for (int spin = 0; spin < 40 && activeProg.IsVisible; spin++)
+            {
+                await Task.Delay(15);
+                Dispatcher.UIThread.RunJobs();
+                if (activeProg.Title == "Archive Sealed & Verified")
+                    activeProg.Close();
+            }
+            Dispatcher.UIThread.RunJobs();
+            var shellOutcome = await shellJob;
+            Assert.True(shellOutcome.Succeeded);
+            // Because it was launched from right-click ('--add-dialog'), MainWindow auto-closed instead of popping back up!
+            Assert.False(shellMw.IsVisible);
+
+            // 2. Error safety check on right-click shell launch:
+            //    If the operation FAILS with an error, MainWindow MUST re-appear so the user doesn't lose their 12 selected folders!
+            var errMw = new MainWindow(cfg, cfgPath);
+            errMw.ConfigureStartupActions("--wipe-drive", [sampleDir]);
+            Assert.True(errMw.IsLaunchedFromShellQuickAction);
+            errMw.Show();
+            Dispatcher.UIThread.RunJobs();
+
+            var errStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var errJob = StepDialogs.RunWithProgressModalAsync<string>(
+                errMw,
+                preset,
+                cfg,
+                "Sanitizing Drive…",
+                "Sanitization Complete",
+                "Sanitization Failed",
+                s => s,
+                () => Task.Run<string>(async () =>
+                {
+                    await Task.Delay(20);
+                    errStarted.SetResult();
+                    await Task.Delay(20);
+                    throw new InvalidOperationException("Simulated disk error");
+                }),
+                closeOwnerOnCompletion: errMw.IsLaunchedFromShellQuickAction);
+
+            Dispatcher.UIThread.RunJobs();
+            Assert.True(errStarted.Task.Wait(5000));
+            for (int spin = 0; spin < 50; spin++)
+            {
+                await Task.Delay(15);
+                Dispatcher.UIThread.RunJobs();
+                if (StepDialogs.ActiveProgressWindow is { Title: "Sanitization Failed" } failWin)
+                {
+                    failWin.Close();
+                    break;
+                }
+            }
+            Dispatcher.UIThread.RunJobs();
+            var errOutcome = await errJob;
+            Assert.False(errOutcome.Succeeded);
+            // Restored on error so user selections are preserved!
+            Assert.True(errMw.IsVisible);
+            errMw.Close();
         }
         finally
         {
