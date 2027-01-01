@@ -1414,7 +1414,7 @@ public sealed class Pqc7ZipCrossPlatformTests
         var fvi = FileVersionInfo.GetVersionInfo(setupExe);
         Assert.Contains("CROW Innovations", fvi.CompanyName ?? "");
         Assert.Contains("QUBIT VAULT", fvi.ProductName ?? "");
-        Assert.Equal("2.5.2.0", fvi.FileVersion);
+        Assert.Equal("2.5.3.0", fvi.FileVersion);
 
         // 2. Verify embedded Win32 RT_MANIFEST (Windows 10/11 GUID + PerMonitorV2 + asInvoker) is present in PE resources
         string setupAscii = Encoding.UTF8.GetString(File.ReadAllBytes(setupExe), 0, (int)Math.Min(1024 * 1024, new FileInfo(setupExe).Length));
@@ -1443,7 +1443,7 @@ public sealed class Pqc7ZipCrossPlatformTests
             Assert.Contains("CROW Innovations", installedNotice);
             Assert.Contains("Section 4(d)", installedNotice);
             Assert.Contains("Igor Pavlov", installedNotice);
-            Assert.Equal("2.5.2.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
+            Assert.Equal("2.5.3.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
 
             // 4. NEGATIVE CORRUPTION TEST: Flip 1 bit in the embedded payload of a copied QubitVault-Setup.exe!
             //    Must fail SHA-384 verification (exit code != 0) AND leave the existing installed QubitVault.exe 100% untouched!
@@ -2676,6 +2676,99 @@ public sealed class Pqc7ZipCrossPlatformTests
             // Restored on error so user selections are preserved!
             Assert.True(errMw.IsVisible);
             errMw.Close();
+        }
+        finally
+        {
+            try { Directory.Delete(td, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Test30_Full7ZipCliSwitchCompatibility_Excludes_Includes_Listfile_Slt_Aot_Stl_And_CrossPlatformBatchMutex()
+    {
+        string td = Directory.CreateTempSubdirectory("qv_7zcli30_").FullName;
+        try
+        {
+            string projDir = Path.Combine(td, "SrcTree");
+            Directory.CreateDirectory(Path.Combine(projDir, "node_modules"));
+            Directory.CreateDirectory(Path.Combine(projDir, "sub"));
+
+            string keepA = Path.Combine(projDir, "main.cs");
+            string keepB = Path.Combine(projDir, "sub", "helper.cs");
+            string skipTmp = Path.Combine(projDir, "scratch.tmp");
+            string skipNode = Path.Combine(projDir, "node_modules", "pkg.js");
+            File.WriteAllText(keepA, "class MainProgram {}");
+            File.WriteAllText(keepB, "class HelperUtil {}");
+            File.WriteAllText(skipTmp, "SHOULD_BE_EXCLUDED_TMP");
+            File.WriteAllText(skipNode, "SHOULD_BE_EXCLUDED_NODE_MODULES");
+
+            var refUtc = new DateTime(2026, 11, 15, 14, 30, 0, DateTimeKind.Utc);
+            File.SetLastWriteTimeUtc(keepA, refUtc.AddHours(-2));
+            File.SetLastWriteTimeUtc(keepB, refUtc);
+
+            string listFile = Path.Combine(td, "targets.lst");
+            File.WriteAllLines(listFile, ["# Comment line", projDir]);
+
+            string workScratch = Path.Combine(td, "work_tmp");
+            Directory.CreateDirectory(workScratch);
+            string outQz = Path.Combine(td, "Compat7z.qz");
+
+            // 1. Classic 7z compact & automation switches:
+            //    -mx5 -mm=ZSTD -md32m -mfb64 -ms2g -mmt4 -mhe=on -mtc=on -x!*.tmp -x!node_modules -stl -w<dir> -bd -bso0 -y @listfile
+            int rcAdd = Program.RunCli([
+                "a", "-tqz", "-mx5", "-mm=ZSTD", "-md32m", "-mfb64", "-ms2g", "-mmt4",
+                "-mhe=on", "-mtc=on", "-pCli7ZipCompat!", "-x!*.tmp", "-x!node_modules",
+                "-stl", $"-w{workScratch}", "-bd", "-bso0", "-y",
+                outQz, $"@{listFile}",
+            ]);
+            Assert.Equal(0, rcAdd);
+            Assert.True(File.Exists(outQz));
+            Assert.Equal(refUtc, File.GetLastWriteTimeUtc(outQz));
+
+            // Verify excluded files ('*.tmp' and 'node_modules') were NOT packed while hierarchy ('SrcTree/sub/helper.cs') WAS preserved!
+            var entries = CodecsAndVolumes.ListArchiveEntriesUniversal(outQz, "Cli7ZipCompat!");
+            Assert.Equal(2, entries.Count);
+            Assert.Contains(entries, e => e.RelPath == "SrcTree/main.cs");
+            Assert.Contains(entries, e => e.RelPath == "SrcTree/sub/helper.cs");
+
+            // 2. 'qz l -slt -ba' technical listing output (parsed by 7-Zip automation scripts!)
+            var origOut = Console.Out;
+            string sltOutput;
+            using (var sw = new StringWriter())
+            {
+                Console.SetOut(sw);
+                try
+                {
+                    Assert.Equal(0, Program.RunCli(["l", "-slt", "-ba", "-pCli7ZipCompat!", outQz]));
+                }
+                finally
+                {
+                    Console.SetOut(origOut);
+                }
+                sltOutput = sw.ToString();
+            }
+            Assert.Contains("Path = SrcTree/sub/helper.cs", sltOutput);
+            Assert.Contains("Encrypted = +", sltOutput);
+
+            // 3. 'qz x -aot' (7-Zip auto-rename EXISTING file on disk before extracting new file!)
+            string extDir = Path.Combine(td, "ExtractAot");
+            string preExisting = Path.Combine(extDir, "SrcTree", "main.cs");
+            Directory.CreateDirectory(Path.GetDirectoryName(preExisting)!);
+            File.WriteAllText(preExisting, "OLD_EXISTING_ON_DISK");
+
+            Assert.Equal(0, Program.RunCli(["x", "-aot", "-y", "-pCli7ZipCompat!", $"-o{extDir}", outQz]));
+            Assert.Equal("class MainProgram {}", File.ReadAllText(preExisting));
+            Assert.Equal("OLD_EXISTING_ON_DISK", File.ReadAllText(Path.Combine(extDir, "SrcTree", "main_1.cs")));
+
+            // 4. '-mm=Copy' (7-Zip Store alias) + '-ms-' + '-mhe-' (unencrypted copy-mode .qz)
+            string storeQz = Path.Combine(td, "CopyMode.qz");
+            Assert.Equal(0, Program.RunCli(["a", "-mm=Copy", "-ms-", "-mhe-", storeQz, keepA]));
+            Assert.Single(CodecsAndVolumes.ListArchiveEntriesUniversal(storeQz, null));
+
+            // 5. Negative security test: leading-dash option injection inside @listfile MUST be blocked!
+            string evilList = Path.Combine(td, "evil.lst");
+            File.WriteAllLines(evilList, ["--evil-switch"]);
+            Assert.Throws<ArgumentException>(() => Program.RunCli(["a", Path.Combine(td, "blocked.qz"), $"@{evilList}"]));
         }
         finally
         {

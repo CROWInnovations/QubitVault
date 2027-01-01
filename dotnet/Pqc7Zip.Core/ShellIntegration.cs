@@ -436,9 +436,12 @@ public static class ShellIntegration
                 ("Add to archive... (QZip PQC)",              "--add-dialog"),
                 ("Add to .qz Archive (PQC-Enabled)",          "--quick-qz"),
                 ("Add to .zip Archive",                       "--quick-zip"),
+                ("Extract files...",                          "--extract-dialog"),
                 ("Extract Here",                              "--extract-here"),
                 ("Extract to Subfolder",                      "--extract-subdir"),
                 ("Test Archive Integrity (Qz)",               "--test-archive"),
+                ("Open or Setup QUBIT VAULT USB Drive",       "--usb-target"),
+                ("Wipe Drive or Free Space... (Cleaner)",     "--wipe-drive"),
                 ("Compute PQC Hash (BLAKE3 & SHA-384)",       "--hash-file"),
             ];
             foreach (var (name, flag) in linuxVerbs)
@@ -462,31 +465,62 @@ public static class ShellIntegration
         string kdeDesktop =
             "[Desktop Entry]\n" +
             "Type=Service\n" +
-            "MimeType=all/all;\n" +
-            "Actions=AddDlg;QuickQz;QuickZip;ExtractHere;ExtractSub;TestQz;HashQz;\n" +
+            "MimeType=all/all;inode/directory;\n" +
+            "Actions=AddDlg;QuickQz;QuickZip;ExtractDlg;ExtractHere;ExtractSub;TestQz;UsbVault;WipeDrive;HashQz;\n" +
             "X-KDE-Submenu=QUBIT VAULT (QZip)\n\n" +
             $"[Desktop Action AddDlg]\nName=Add to archive... (QZip PQC)\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --add-dialog %F\n\n" +
             $"[Desktop Action QuickQz]\nName=Add to .qz Archive (PQC-Enabled)\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --quick-qz %F\n\n" +
             $"[Desktop Action QuickZip]\nName=Add to .zip Archive\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --quick-zip %F\n\n" +
+            $"[Desktop Action ExtractDlg]\nName=Extract files...\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --extract-dialog %F\n\n" +
             $"[Desktop Action ExtractHere]\nName=Extract Here\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --extract-here %F\n\n" +
             $"[Desktop Action ExtractSub]\nName=Extract to Subfolder\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --extract-subdir %F\n\n" +
             $"[Desktop Action TestQz]\nName=Test Archive Integrity (Qz)\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --test-archive %F\n\n" +
+            $"[Desktop Action UsbVault]\nName=Open / Setup QUBIT VAULT USB Drive\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --usb-target %F\n\n" +
+            $"[Desktop Action WipeDrive]\nName=Wipe Drive / Free Space... (Cleaner)\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --wipe-drive %F\n\n" +
             $"[Desktop Action HashQz]\nName=Compute PQC Hash (BLAKE3 / SHA-384 / CRC)\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --hash-file %f\n";
         CodecsAndVolumes.AtomicWrite(Path.Combine(kdeDir, "qubit-vault-qzip.desktop"), Encoding.UTF8.GetBytes(kdeDesktop));
         Chmod755(Path.Combine(kdeDir, "qubit-vault-qzip.desktop"));
 
         string nemoDir = Path.Combine(shareRoot, "nemo", "actions");
         Directory.CreateDirectory(nemoDir);
-        string nemoAct =
-            "[Nemo Action]\n" +
-            "Active=true\n" +
-            "Name=QUBIT VAULT — Add to .qz (PQC-Enabled)\n" +
-            "Comment=Compress and Post-Quantum encrypt into .qz archive(s)\n" +
-            $"Exec=\"{cliExe}\" gui --quick-qz %F\n" +
-            $"Icon-Name={iconTarget}\n" +
-            "Selection=notnone\n" +
-            "Extensions=any;\n";
-        CodecsAndVolumes.AtomicWrite(Path.Combine(nemoDir, "qubit-vault-qzip.nemo_action"), Encoding.UTF8.GetBytes(nemoAct));
+        (string FileName, string Title, string Comment, string Flag, string Sel)[] nemoActions =
+        [
+            ("qubit-vault-qzip.nemo_action",    "QUBIT VAULT — Add to .qz (PQC-Enabled)",        "Compress and Post-Quantum encrypt into .qz archive(s)", "--quick-qz",    "any"),
+            ("qubit-vault-add-dlg.nemo_action", "QUBIT VAULT — Add to archive... (QZip PQC)",    "Open QUBIT VAULT archive creation options",             "--add-dialog",  "any"),
+            ("qubit-vault-extract.nemo_action", "QUBIT VAULT — Extract Here",                    "Verify and extract QZip or classic archive(s)",         "--extract-here","any"),
+            ("qubit-vault-usb.nemo_action",     "QUBIT VAULT — Open / Setup USB Vault",          "Open or configure 1–32 drive Quantum RAID-0 USB Vault", "--usb-target",  "any"),
+            ("qubit-vault-wipe.nemo_action",    "QUBIT VAULT — Wipe Drive / Free Space...",      "Open Counter-Forensic Drive Wiper & Shredder",          "--wipe-drive",  "s"),
+            ("qubit-vault-hash.nemo_action",    "QUBIT VAULT — Compute PQC Hash",                "Compute BLAKE3-256, SHA-384, and CRC-32 digests",       "--hash-file",   "s"),
+        ];
+        foreach (var (fn, title, comment, flag, sel) in nemoActions)
+        {
+            string nemoAct =
+                "[Nemo Action]\n" +
+                "Active=true\n" +
+                $"Name={title}\n" +
+                $"Comment={comment}\n" +
+                $"Exec=\"{cliExe}\" gui {flag} %F\n" +
+                $"Icon-Name={iconTarget}\n" +
+                $"Selection={sel}\n" +
+                "Extensions=any;\n";
+            CodecsAndVolumes.AtomicWrite(Path.Combine(nemoDir, fn), Encoding.UTF8.GetBytes(nemoAct));
+        }
+
+        try
+        {
+            string autostartDir = systemWide ? "/etc/xdg/autostart" : Path.Combine(home, ".config", "autostart");
+            Directory.CreateDirectory(autostartDir);
+            string watcherDesktop =
+                "[Desktop Entry]\n" +
+                "Type=Application\n" +
+                "Name=QUBIT VAULT Encrypted USB Auto-Login Watcher\n" +
+                $"Exec=\"{cliExe}\" --watch-usb\n" +
+                $"Icon={iconTarget}\n" +
+                "Terminal=false\n" +
+                "X-GNOME-Autostart-enabled=true\n";
+            CodecsAndVolumes.AtomicWrite(Path.Combine(autostartDir, "qubit-vault-usb-watcher.desktop"), Encoding.UTF8.GetBytes(watcherDesktop));
+        }
+        catch { /* optional headless environment without XDG autostart */ }
 
         return GetStatus(installDirOverride);
     }
@@ -503,9 +537,20 @@ public static class ShellIntegration
                 Path.Combine(shareRoot, "mime", "packages", "qubit-vault-qz.xml"),
                 Path.Combine(shareRoot, "kio", "servicemenus", "qubit-vault-qzip.desktop"),
                 Path.Combine(shareRoot, "nemo", "actions", "qubit-vault-qzip.nemo_action"),
+                Path.Combine(shareRoot, "nemo", "actions", "qubit-vault-add-dlg.nemo_action"),
+                Path.Combine(shareRoot, "nemo", "actions", "qubit-vault-extract.nemo_action"),
+                Path.Combine(shareRoot, "nemo", "actions", "qubit-vault-usb.nemo_action"),
+                Path.Combine(shareRoot, "nemo", "actions", "qubit-vault-wipe.nemo_action"),
+                Path.Combine(shareRoot, "nemo", "actions", "qubit-vault-hash.nemo_action"),
             ];
             foreach (string f in files)
                 try { if (File.Exists(f)) File.Delete(f); } catch { /* ignore */ }
+        }
+
+        foreach (string autoFile in new[] { Path.Combine(home, ".config", "autostart", "qubit-vault-usb-watcher.desktop"), "/etc/xdg/autostart/qubit-vault-usb-watcher.desktop" })
+        {
+            if (!systemWide && autoFile.StartsWith("/etc/", StringComparison.Ordinal)) continue;
+            try { if (File.Exists(autoFile)) File.Delete(autoFile); } catch { }
         }
 
         string nautSub = Path.Combine(home, ".local", "share", "nautilus", "scripts", "QUBIT VAULT (QZip)");

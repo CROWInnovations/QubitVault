@@ -214,6 +214,34 @@ public static class CounterForensicCleaner
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool FlushFileBuffers(SafeFileHandle hFile);
 
+    private const int LinuxFGetFl = 3;
+    private const int LinuxFSetFl = 4;
+
+    [DllImport("libc", EntryPoint = "fcntl", SetLastError = true)]
+    private static extern int LinuxFcntl(int fd, int cmd, int arg);
+
+    private static bool SupportsDirectDmaHostOs() =>
+        OperatingSystem.IsWindows() || OperatingSystem.IsLinux();
+
+    private static void TryEnableLinuxDirectIoOnHandle(SafeFileHandle handle)
+    {
+        if (!OperatingSystem.IsLinux() || handle.IsInvalid)
+            return;
+        try
+        {
+            int fd = (int)handle.DangerousGetHandle();
+            int flags = LinuxFcntl(fd, LinuxFGetFl, 0);
+            if (flags >= 0)
+            {
+                int oDirect = RuntimeInformation.ProcessArchitecture is Architecture.Arm64 or Architecture.Arm
+                    ? 0x10000
+                    : 0x4000; // x86_64 / x86 O_DIRECT = 040000 (0x4000)
+                _ = LinuxFcntl(fd, LinuxFSetFl, flags | oDirect);
+            }
+        }
+        catch { /* tmpfs / virtual FS without O_DIRECT gracefully keeps async pwrite64 */ }
+    }
+
     private readonly record struct PassPattern(bool IsRandom, byte B0, byte B1, byte B2, string Desc)
     {
         public static PassPattern Random(string desc = "CSPRNG Random") => new(true, 0, 0, 0, desc);
@@ -660,12 +688,12 @@ public static class CounterForensicCleaner
                 CollectShredTreeSafe(full, filesToShred, symlinksToUnlink, dirsBottomUp, deniedPaths);
             }
 
-            // If non-elevated Windows hit SYSTEM / Administrator / TrustedInstaller ACL-locked folders (e.g. I:\MSOCache),
-            // seamlessly elevate via UAC bridge so protected folders are unlocked & shredded cleanly!
+            // If non-elevated Windows or Desktop Linux hit root / SYSTEM / TrustedInstaller ACL-locked folders,
+            // seamlessly elevate via UAC (Windows) or Polkit pkexec (Linux GUI) so protected folders are unlocked & shredded cleanly!
             if (deniedPaths.Count > 0 &&
-                OperatingSystem.IsWindows() &&
                 allowUacElevationOnAccessDenied &&
-                !ShellIntegration.IsCurrentProcessElevated())
+                !ShellIntegration.IsCurrentProcessElevated() &&
+                (OperatingSystem.IsWindows() || CanUseLinuxPolkitElevation()))
             {
                 sw.Stop();
                 return RunElevatedWorkerViaUacBridge(
@@ -1279,7 +1307,7 @@ public static class CounterForensicCleaner
                 {
                     if (!File.Exists(segPath)) continue;
                     long alignedSeg = segLen & ~4095L;
-                    if (OperatingSystem.IsWindows() && alignedSeg >= WipeBufferBytes &&
+                    if (SupportsDirectDmaHostOs() && alignedSeg >= WipeBufferBytes &&
                         TryDirectDmaOverwriteExistingFile(segPath, alignedSeg, pat, delta =>
                         {
                             long curWritten = Interlocked.Add(ref freePassBytesWritten, delta);
@@ -1491,7 +1519,7 @@ public static class CounterForensicCleaner
             }
 
             Task.WaitAll(workers);
-            _ = FlushFileBuffers(asyncHandle);
+            try { RandomAccess.FlushToDisk(asyncHandle); } catch { }
         }
         catch (AggregateException aex)
         {
@@ -1516,17 +1544,21 @@ public static class CounterForensicCleaner
         PassPattern pat,
         Action<long>? onDelta)
     {
-        if (!OperatingSystem.IsWindows() || alignedTargetLen < WipeBufferBytes || (alignedTargetLen & 4095L) != 0)
+        if (!SupportsDirectDmaHostOs() || alignedTargetLen < WipeBufferBytes || (alignedTargetLen & 4095L) != 0)
             return false;
 
         try
         {
+            FileOptions opts = OperatingSystem.IsWindows()
+                ? (FileOptions.Asynchronous | WinFileFlagNoBuffering)
+                : FileOptions.Asynchronous;
             using SafeFileHandle h = File.OpenHandle(
                 filePath,
                 FileMode.Open,
                 FileAccess.ReadWrite,
                 FileShare.None,
-                FileOptions.Asynchronous | WinFileFlagNoBuffering);
+                opts);
+            TryEnableLinuxDirectIoOnHandle(h);
             StreamAlignedDmaQueueDepth8(h, alignedTargetLen, pat, OperationProgressContext.CancellationToken, onDelta);
             return true;
         }
@@ -1548,19 +1580,23 @@ public static class CounterForensicCleaner
         Action<long>? onDelta)
     {
         long alignedTarget = targetLen & ~4095L;
-        if (OperatingSystem.IsWindows() && alignedTarget >= WipeBufferBytes)
+        if (SupportsDirectDmaHostOs() && alignedTarget >= WipeBufferBytes)
         {
             long dmaWritten = 0;
             try
             {
+                FileOptions opts = OperatingSystem.IsWindows()
+                    ? (FileOptions.Asynchronous | WinFileFlagNoBuffering)
+                    : FileOptions.Asynchronous;
                 using (SafeFileHandle h = File.OpenHandle(
                     segPath,
                     FileMode.CreateNew,
                     FileAccess.ReadWrite,
                     FileShare.None,
-                    FileOptions.Asynchronous | WinFileFlagNoBuffering,
+                    opts,
                     preallocationSize: alignedTarget))
                 {
+                    TryEnableLinuxDirectIoOnHandle(h);
                     StreamAlignedDmaQueueDepth8(
                         h,
                         alignedTarget,
@@ -1881,23 +1917,44 @@ public static class CounterForensicCleaner
                 }
             }
 
-            if (opts.FlushDnsCache && OperatingSystem.IsWindows())
+            if (opts.FlushDnsCache)
             {
-                OperationProgressContext.Report(96, "Flushing Windows DNS resolver cache…");
-                try
+                if (OperatingSystem.IsWindows())
                 {
-                    var psi = new ProcessStartInfo("ipconfig.exe")
+                    OperationProgressContext.Report(96, "Flushing Windows DNS resolver cache…");
+                    try
                     {
-                        UseShellExecute = false,
-                        CreateNoWindow = true,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true,
-                    };
-                    psi.ArgumentList.Add("/flushdns");
-                    using var p = Process.Start(psi);
-                    p?.WaitForExit(4000);
+                        var psi = new ProcessStartInfo("ipconfig.exe")
+                        {
+                            UseShellExecute = false,
+                            CreateNoWindow = true,
+                            RedirectStandardOutput = true,
+                            RedirectStandardError = true,
+                        };
+                        psi.ArgumentList.Add("/flushdns");
+                        using var p = Process.Start(psi);
+                        p?.WaitForExit(4000);
+                    }
+                    catch { }
                 }
-                catch { }
+                else if (OperatingSystem.IsLinux())
+                {
+                    OperationProgressContext.Report(96, "Flushing Linux systemd-resolved DNS cache…");
+                    try
+                    {
+                        var psi = new ProcessStartInfo("resolvectl")
+                        {
+                            UseShellExecute = false,
+                            CreateNoWindow = true,
+                            RedirectStandardOutput = true,
+                            RedirectStandardError = true,
+                        };
+                        psi.ArgumentList.Add("flush-caches");
+                        using var p = Process.Start(psi);
+                        p?.WaitForExit(3000);
+                    }
+                    catch { }
+                }
             }
 
             sw.Stop();
@@ -2361,6 +2418,12 @@ public static class CounterForensicCleaner
         bool ScrubAds,
         bool VerifyFinalPass);
 
+    private static bool CanUseLinuxPolkitElevation() =>
+        OperatingSystem.IsLinux() &&
+        (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("DISPLAY")) ||
+         !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("WAYLAND_DISPLAY"))) &&
+        (File.Exists("/usr/bin/pkexec") || File.Exists("/bin/pkexec"));
+
     private static SanitizationReport RunElevatedWorkerViaUacBridge(
         bool isDriveWipe,
         string driveTarget,
@@ -2372,17 +2435,25 @@ public static class CounterForensicCleaner
         bool verifyFinalPass)
     {
         string selfExe = Environment.ProcessPath
-            ?? throw new InvalidOperationException("Cannot resolve QubitVault executable path for UAC elevation.");
+            ?? throw new InvalidOperationException("Cannot resolve QubitVault executable path for administrator elevation.");
         string selfStem = Path.GetFileNameWithoutExtension(selfExe);
         if (selfStem.Equals("dotnet", StringComparison.OrdinalIgnoreCase) ||
             selfStem.Equals("testhost", StringComparison.OrdinalIgnoreCase))
         {
-            throw new InvalidOperationException("UAC elevation bridge requires compiled QubitVault.exe / qz.exe binary.");
+            throw new InvalidOperationException("Privilege elevation bridge requires compiled QubitVault.exe / qz binary.");
         }
 
         string ipcToken = Convert.ToHexStringLower(CryptoEngine.GenerateConditionedSeed(16, "ELEVATED-WIPE-IPC-TOKEN"));
         string ipcDir = Path.Combine(Path.GetTempPath(), $"qv_wipe_ipc_{ipcToken}");
         Directory.CreateDirectory(ipcDir);
+        if (!OperatingSystem.IsWindows())
+        {
+            try
+            {
+                File.SetUnixFileMode(ipcDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            }
+            catch { }
+        }
 
         string reqPath = Path.Combine(ipcDir, "request.json");
         string progPath = Path.Combine(ipcDir, "progress.txt");
@@ -2403,15 +2474,30 @@ public static class CounterForensicCleaner
                 verifyFinalPass);
             File.WriteAllText(reqPath, JsonSerializer.Serialize(job), Encoding.UTF8);
 
-            OperationProgressContext.Report(3, "Requesting Windows Administrator permission (UAC) to sanitize protected drive/folders…");
-
-            // Note: ipcDir is inside %TEMP%\qv_wipe_ipc_<hex> (no trailing backslash -> zero CommandLineToArgvW quote-escape hazard!)
-            var psi = new ProcessStartInfo(selfExe)
+            ProcessStartInfo psi;
+            if (OperatingSystem.IsWindows())
             {
-                UseShellExecute = true,
-                Verb = "runas",
-                Arguments = $"--elevated-wipe-worker \"{ipcDir}\"",
-            };
+                OperationProgressContext.Report(3, "Requesting Windows Administrator permission (UAC) to sanitize protected drive/folders…");
+                // Note: ipcDir is inside %TEMP%\qv_wipe_ipc_<hex> (no trailing backslash -> zero CommandLineToArgvW quote-escape hazard!)
+                psi = new ProcessStartInfo(selfExe)
+                {
+                    UseShellExecute = true,
+                    Verb = "runas",
+                    Arguments = $"--elevated-wipe-worker \"{ipcDir}\"",
+                };
+            }
+            else
+            {
+                OperationProgressContext.Report(3, "Requesting Linux Administrator permission (Polkit pkexec) to sanitize protected drive/folders…");
+                psi = new ProcessStartInfo("pkexec")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                };
+                psi.ArgumentList.Add(selfExe);
+                psi.ArgumentList.Add("--elevated-wipe-worker");
+                psi.ArgumentList.Add(ipcDir);
+            }
 
             Process? proc;
             try
@@ -2459,7 +2545,7 @@ public static class CounterForensicCleaner
                     }
                 }
 
-                if (proc.ExitCode == 130 || OperationProgressContext.IsCancellationRequested)
+                if (proc.ExitCode == 130 || (!OperatingSystem.IsWindows() && proc.ExitCode == 126) || OperationProgressContext.IsCancellationRequested)
                     throw new OperationCanceledException("Sanitization cancelled cleanly by operator.");
 
                 if (proc.ExitCode == 0 && File.Exists(resPath))

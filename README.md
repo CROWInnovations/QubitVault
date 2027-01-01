@@ -3,7 +3,7 @@
 
   <p>
     <a href="https://crowinnovations.com"><img src="https://img.shields.io/badge/Engineered_by-CROW_Innovations-683AD7?style=flat-square" alt="CROW Innovations" /></a>
-    <img src="https://img.shields.io/badge/Version-2.5.2-5324B4?style=flat-square" alt="Version 2.5.2" />
+    <img src="https://img.shields.io/badge/Version-2.5.3-5324B4?style=flat-square" alt="Version 2.5.3" />
     <img src="https://img.shields.io/badge/NIST_PQC-FIPS_203_%7C_204_%7C_205-0F766E?style=flat-square" alt="NIST FIPS 203 204 205" />
     <img src="https://img.shields.io/badge/Platform-Windows_x64_%7C_Linux_x64-1D4ED8?style=flat-square" alt="Windows and Linux" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-334155?style=flat-square" alt="Apache-2.0 License" /></a>
@@ -22,7 +22,7 @@
 
 QUBIT VAULT opens cleanly with **no pre-loaded default directory**—pick any directory or file(s) via the top action buttons (or drag-and-drop) to inspect them in the structured bottom target table (`Drive`, `Directory Location`, `Selected Folder / File Name(s)`, `Files / Type`, `Total Size`, `Modified`), while right-clicking any file in Explorer or Linux opens an instant standalone **PQC Hash Popup Window**:
 
-![Qubit Vault 2.5.2 Create Archive with Selected Targets](docs/images/ui_main_light.png)
+![Qubit Vault 2.5.3 Create Archive with Selected Targets](docs/images/ui_main_light.png)
 
 | Right-Click Standalone PQC Hash Popup (`BLAKE3` / `SHA-384` / `CRC-32`) | Local User vs Everyone Installer Prompt (`QubitVault-Setup.exe`) |
 | --- | --- |
@@ -32,15 +32,15 @@ QUBIT VAULT opens cleanly with **no pre-loaded default directory**—pick any di
 <summary><b>View Clean Startup, Dark Mode, Settings Scope &amp; About Popup Screenshots</b></summary>
 <br />
 
-![Qubit Vault 2.5.2 Clean Startup](docs/images/ui_clean_startup.png)
+![Qubit Vault 2.5.3 Clean Startup](docs/images/ui_clean_startup.png)
 
-![Qubit Vault 2.5.2 Dark Mode](docs/images/ui_main_dark.png)
+![Qubit Vault 2.5.3 Dark Mode](docs/images/ui_main_dark.png)
 
-![Qubit Vault 2.5.2 Counter-Forensic Cleaner Page](docs/images/ui_cleaner_page.png)
+![Qubit Vault 2.5.3 Counter-Forensic Cleaner Page](docs/images/ui_cleaner_page.png)
 
 ![USER vs SYSTEM Integration Scope](docs/images/ui_settings_scope.png)
 
-![About Qubit Vault 2.5.2](docs/images/ui_about_popup.png)
+![About Qubit Vault 2.5.3](docs/images/ui_about_popup.png)
 </details>
 
 ---
@@ -118,7 +118,12 @@ qz a backup_noscrt.qz ./Documents ./Report.pdf
 qz a -p backup.qz ./Documents ./Report.pdf
 
 $env:QZ_PW = "Replace-With-Strong-Passphrase"
-qz a -tqz -mx=5 -m0=ZSTD -par --passphrase-env QZ_PW backup.qz ./Documents ./Report.pdf
+qz a -tqz -mx5 -mm=ZSTD -md64m -mfb64 -ms2g -mmt=on -mhe=on -par --passphrase-env QZ_PW backup.qz ./Documents ./Report.pdf
+
+# 7-Zip wildcard excludes (-x!), includes (-i!), @listfiles, technical listings (l -slt), and auto-rename existing (-aot):
+qz a -x!*.tmp -x!node_modules -stl -bd -bso0 backup_clean.qz @targets.txt
+qz l -slt --passphrase-env QZ_PW backup.qz
+qz x -aot --passphrase-env QZ_PW backup.qz -o./Restored
 
 # Classic formats (-tzip, -t7z, -ttar.zst, -ttar) & multi-volume split archives (-v100m):
 qz a -tzip release.zip ./Documents

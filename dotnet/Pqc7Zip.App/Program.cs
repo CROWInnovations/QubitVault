@@ -71,8 +71,8 @@ public sealed class FortressAvaloniaApp : Application
 
 public static class Program
 {
-    public const string VersionString = "2.5.2";
-    public const string BannerLine = "QUBIT VAULT v2.5.2 · QZip (qz) Post-Quantum 7-Zip & Multi-USB Vault (CROW Innovations · https://crowinnovations.com)";
+    public const string VersionString = "2.5.3";
+    public const string BannerLine = "QUBIT VAULT v2.5.3 · QZip (qz) Post-Quantum 7-Zip & Multi-USB Vault (CROW Innovations · https://crowinnovations.com)";
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool AttachConsole(int dwProcessId);
@@ -164,12 +164,11 @@ public static class Program
             }
             ParseGuiArgs(args);
 
-            // When a user highlights multiple folders/files in Windows Explorer and clicks a QUBIT VAULT right-click verb,
-            // Explorer spawns N separate "%1" processes within milliseconds. Coalesce all N items into ONE batch window
-            // BEFORE initializing Avalonia so the user enters ONE password once and follower processes exit in < 5 ms!
-            if (OperatingSystem.IsWindows() &&
-                !string.IsNullOrEmpty(FortressAvaloniaApp.ShellActionFlag) &&
-                FortressAvaloniaApp.ShellTargetPaths.Count > 0 &&
+            // When a user highlights multiple folders/files in Windows Explorer (or a Linux file manager invoking '%f' once per item),
+            // multiple processes spawn within milliseconds. Coalesce all N single-target invocations into ONE batch window
+            // BEFORE initializing Avalonia (while '%F' / '"$@"' multi-arg invocations open immediately with 0 ms wait)!
+            if (!string.IsNullOrEmpty(FortressAvaloniaApp.ShellActionFlag) &&
+                FortressAvaloniaApp.ShellTargetPaths.Count == 1 &&
                 IsBatchableExplorerActionFlag(FortressAvaloniaApp.ShellActionFlag))
             {
                 var (isLeader, mergedPaths) = CoalesceConcurrentExplorerTargets(
@@ -204,11 +203,14 @@ public static class Program
     /// </summary>
     private static int RunUsbInsertionAutoLauncher()
     {
-        using var mutex = new Mutex(true, @"Local\QubitVaultUsbAutoWatcher_v2", out bool isSingleInstance);
+        string watcherMutexName = OperatingSystem.IsWindows()
+            ? @"Local\QubitVaultUsbAutoWatcher_v2"
+            : "QubitVaultUsbAutoWatcher_v2";
+        using var mutex = new Mutex(true, watcherMutexName, out bool isSingleInstance);
         if (!isSingleInstance)
             return 0;
 
-        string selfExe = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "QubitVault.exe");
+        string selfExe = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "QubitVault.exe" : "qz");
         string sysRoot = OperatingSystem.IsWindows()
             ? ((Environment.GetEnvironmentVariable("SystemDrive") ?? "C:").TrimEnd('\\') + "\\")
             : "/";
@@ -340,7 +342,8 @@ public static class Program
         File.Move(stageFile, finalItemFile, overwrite: true);
 
         string dirHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(inboxDir.ToLowerInvariant())))[..12];
-        string mutexName = $@"Local\QubitVault_ShellBatch_{actionKey}_{dirHash}";
+        string mutexPrefix = OperatingSystem.IsWindows() ? @"Local\" : "";
+        string mutexName = $"{mutexPrefix}QubitVault_ShellBatch_{actionKey}_{dirHash}";
 
         using var mutex = new Mutex(false, mutexName);
         bool isLeader;
@@ -883,6 +886,16 @@ public static class Program
         bool createSfx = false;
         bool deleteSource = false;
         bool createParity = false;
+        bool technicalListingSlt = false;
+        bool suppressHeadersBa = false;
+        bool setArchiveTimestampStl = false;
+        bool disableWildcardsSpd = false;
+        bool caseSensitiveSsc = !OperatingSystem.IsWindows();
+        ExtractPathMode? explicitPathModeSpf = null;
+        string? workingTempDir = null;
+        var includeWildcards = new List<string>();
+        var excludeWildcards = new List<string>();
+        var extraIncludedTargets = new List<string>();
         string? outDir = null;
         var overwriteMode = ExtractOverwriteMode.OverwriteExisting;
         string hashAlgo = "ALL";
@@ -892,6 +905,88 @@ public static class Program
         bool hwLock = false;
         var positionals = new List<string>();
         bool endOfSwitches = false;
+
+        static string Normalize7ZipMethodName(string rawMethod)
+        {
+            string up = rawMethod.Trim().ToUpperInvariant();
+            return up switch
+            {
+                "COPY" or "0" => "STORE",
+                "ZSTANDARD"   => "ZSTD",
+                _             => up,
+            };
+        }
+
+        static int Parse7ZipDictionaryToMb(string rawDict)
+        {
+            string s = rawDict.Trim().ToLowerInvariant();
+            var m = Regex.Match(s, @"^(\d+)([bkmg]?)$");
+            if (!m.Success) return 16;
+            long val = long.Parse(m.Groups[1].Value);
+            long mb = m.Groups[2].Value switch
+            {
+                "g" => val * 1024L,
+                "k" => Math.Max(1L, val / 1024L),
+                "b" => Math.Max(1L, val / (1024L * 1024L)),
+                _   => val,
+            };
+            return (int)Math.Clamp(mb, 1L, 512L);
+        }
+
+        static IEnumerable<string> ReadSafe7ZipListFile(string rawListFilePath, string flagName)
+        {
+            string fullList = Path.GetFullPath(ValidateCliPath(rawListFilePath, flagName));
+            var fi = new FileInfo(fullList);
+            if (!fi.Exists)
+                throw new FileNotFoundException($"7-Zip listfile not found ({flagName}): {fullList}");
+            if (fi.Length > 16L * 1024 * 1024)
+                throw new ArgumentException($"Listfile exceeds 16 MiB safety limit: {fullList}");
+
+            var items = new List<string>();
+            foreach (string rawLine in File.ReadLines(fullList, Encoding.UTF8))
+            {
+                string trimmed = rawLine.Trim().Trim('"').Trim();
+                if (string.IsNullOrEmpty(trimmed) || trimmed.StartsWith(';') || trimmed.StartsWith('#'))
+                    continue;
+                if (items.Count >= 250_000)
+                    throw new ArgumentException($"Listfile exceeds 250,000-entry safety cap: {fullList}");
+                items.Add(trimmed);
+            }
+            return items;
+        }
+
+        static void Parse7ZipFilterSwitchBody(string body, bool isExclude, List<string> patternSink, List<string> targetSink, string flagLabel)
+        {
+            // Supports 7-Zip syntax: -[x|i][r[-|0]]!wildcard  AND  -[x|i][r[-|0]]@listfile
+            string s = body;
+            if (s.StartsWith("r-", StringComparison.OrdinalIgnoreCase) || s.StartsWith("r0", StringComparison.OrdinalIgnoreCase))
+                s = s[2..];
+            else if (s.StartsWith("r", StringComparison.OrdinalIgnoreCase) && s.Length > 1 && (s[1] == '!' || s[1] == '@'))
+                s = s[1..];
+
+            if (s.StartsWith('!') && s.Length > 1)
+            {
+                string pat = s[1..].Trim();
+                if (!isExclude && (File.Exists(pat) || Directory.Exists(pat)) && pat.IndexOfAny(['*', '?']) < 0)
+                    targetSink.Add(ValidateCliPath(pat, flagLabel));
+                else
+                    patternSink.Add(pat);
+            }
+            else if (s.StartsWith('@') && s.Length > 1)
+            {
+                foreach (string entry in ReadSafe7ZipListFile(s[1..], flagLabel))
+                {
+                    if (!isExclude && (File.Exists(entry) || Directory.Exists(entry)) && entry.IndexOfAny(['*', '?']) < 0)
+                        targetSink.Add(ValidateCliPath(entry, flagLabel));
+                    else
+                        patternSink.Add(entry);
+                }
+            }
+            else
+            {
+                throw new ArgumentException($"Invalid 7-Zip filter switch '{flagLabel}' (expected !pattern or @listfile).");
+            }
+        }
 
         for (int i = 0; i < rest.Length; i++)
         {
@@ -913,34 +1008,38 @@ public static class Program
                 string v = a[3..].TrimStart('=');
                 level = string.IsNullOrEmpty(v) ? 9 : Math.Clamp(int.Parse(v), 0, 9);
             }
-            else if (a.StartsWith("-m0=", StringComparison.OrdinalIgnoreCase))
+            else if (a.StartsWith("-m0=", StringComparison.OrdinalIgnoreCase) || a.StartsWith("-mm=", StringComparison.OrdinalIgnoreCase))
             {
-                codec = a[4..].ToUpperInvariant();
+                codec = Normalize7ZipMethodName(a[4..]);
+                if (codec == "STORE") level = 0;
             }
-            else if (a.StartsWith("-md=", StringComparison.OrdinalIgnoreCase))
+            else if (a.StartsWith("-md", StringComparison.OrdinalIgnoreCase) && a.Length > 3 && (a[3] == '=' || char.IsDigit(a[3])))
             {
-                string d = a[4..].TrimEnd('m', 'M');
-                if (int.TryParse(d, out int dm)) dictMb = Math.Clamp(dm, 1, 512);
+                dictMb = Parse7ZipDictionaryToMb(a[3..].TrimStart('='));
             }
-            else if (a.StartsWith("-mfb=", StringComparison.OrdinalIgnoreCase))
+            else if (a.StartsWith("-mfb", StringComparison.OrdinalIgnoreCase) && a.Length > 4 && (a[4] == '=' || char.IsDigit(a[4])))
             {
-                if (int.TryParse(a[5..], out int fb)) wordSz = Math.Clamp(fb, 8, 273);
+                if (int.TryParse(a[4..].TrimStart('='), out int fb)) wordSz = Math.Clamp(fb, 8, 273);
             }
-            else if (a.StartsWith("-ms", StringComparison.OrdinalIgnoreCase))
+            else if (a.StartsWith("-ms", StringComparison.OrdinalIgnoreCase) && (a.Length == 3 || a[3] is '=' or '-' || char.IsDigit(a[3]) || a[3..].Equals("on", StringComparison.OrdinalIgnoreCase) || a[3..].Equals("off", StringComparison.OrdinalIgnoreCase)))
             {
                 string sv = a[3..].TrimStart('=');
-                solidMode = string.IsNullOrEmpty(sv) ? "on" : sv.ToLowerInvariant();
+                solidMode = sv == "-" ? "off" : (string.IsNullOrEmpty(sv) ? "on" : sv.ToLowerInvariant());
             }
             else if (a.StartsWith("-mmt", StringComparison.OrdinalIgnoreCase))
             {
                 string tv = a[4..].TrimStart('=');
                 threads = (string.IsNullOrEmpty(tv) || tv.Equals("on", StringComparison.OrdinalIgnoreCase)) ? 0
-                    : (tv.Equals("off", StringComparison.OrdinalIgnoreCase) ? 1 : Math.Max(0, int.Parse(tv)));
+                    : ((tv == "-" || tv.Equals("off", StringComparison.OrdinalIgnoreCase)) ? 1 : Math.Max(0, int.Parse(tv)));
             }
             else if (a.StartsWith("-mhe", StringComparison.OrdinalIgnoreCase))
             {
                 string hv = a[4..].TrimStart('=');
-                encryptNames = !hv.Equals("off", StringComparison.OrdinalIgnoreCase);
+                encryptNames = hv != "-" && !hv.Equals("off", StringComparison.OrdinalIgnoreCase);
+            }
+            else if (Regex.IsMatch(a, @"^-m(tc|tm|ta|qs|yx)(=.*|-)?$", RegexOptions.IgnoreCase))
+            {
+                // Standard 7-Zip timestamp/sorting/analysis modifiers (-mtc=on, -mtm=on, -mta=on, -mqs=on, -myx=5)
             }
             else if (a.StartsWith("-v", StringComparison.OrdinalIgnoreCase) && a.Length > 2 && char.IsDigit(a[2]))
             {
@@ -970,6 +1069,50 @@ public static class Program
             {
                 deleteSource = true;
             }
+            else if (a.Equals("-slt", StringComparison.OrdinalIgnoreCase))
+            {
+                technicalListingSlt = true;
+            }
+            else if (a.Equals("-stl", StringComparison.OrdinalIgnoreCase))
+            {
+                setArchiveTimestampStl = true;
+            }
+            else if (a.Equals("-spd", StringComparison.OrdinalIgnoreCase))
+            {
+                disableWildcardsSpd = true;
+            }
+            else if (a.Equals("-spf", StringComparison.OrdinalIgnoreCase))
+            {
+                explicitPathModeSpf = ExtractPathMode.FullPathnames;
+            }
+            else if (a.Equals("-spf2", StringComparison.OrdinalIgnoreCase))
+            {
+                explicitPathModeSpf = ExtractPathMode.CurrentPathnames;
+            }
+            else if (a.Equals("-ssc", StringComparison.OrdinalIgnoreCase))
+            {
+                caseSensitiveSsc = true;
+            }
+            else if (a.Equals("-ssc-", StringComparison.OrdinalIgnoreCase))
+            {
+                caseSensitiveSsc = false;
+            }
+            else if (a.Equals("-w", StringComparison.OrdinalIgnoreCase))
+            {
+                workingTempDir = Path.GetTempPath();
+            }
+            else if (a.StartsWith("-w", StringComparison.OrdinalIgnoreCase) && !a.StartsWith("--", StringComparison.Ordinal) && a.Length > 2)
+            {
+                workingTempDir = ValidateCliPath(a[2..], "-w");
+            }
+            else if (a.StartsWith("-x", StringComparison.OrdinalIgnoreCase) && !a.StartsWith("--", StringComparison.Ordinal) && a.Length > 3)
+            {
+                Parse7ZipFilterSwitchBody(a[2..], isExclude: true, excludeWildcards, extraIncludedTargets, a);
+            }
+            else if (a.StartsWith("-i", StringComparison.OrdinalIgnoreCase) && !a.StartsWith("--", StringComparison.Ordinal) && a.Length > 3)
+            {
+                Parse7ZipFilterSwitchBody(a[2..], isExclude: false, includeWildcards, extraIncludedTargets, a);
+            }
             else if (a.Equals("-o", StringComparison.Ordinal) && i + 1 < rest.Length)
             {
                 outDir = ValidateCliPath(rest[++i], "-o");
@@ -981,7 +1124,12 @@ public static class Program
             else if (a.Equals("-aoa", StringComparison.OrdinalIgnoreCase)) overwriteMode = ExtractOverwriteMode.OverwriteExisting;
             else if (a.Equals("-aos", StringComparison.OrdinalIgnoreCase)) overwriteMode = ExtractOverwriteMode.SkipExisting;
             else if (a.Equals("-aou", StringComparison.OrdinalIgnoreCase)) overwriteMode = ExtractOverwriteMode.AutoRename;
-            else if (a.Equals("-y", StringComparison.OrdinalIgnoreCase) || a.Equals("-r", StringComparison.OrdinalIgnoreCase)) { /* standard 7z recursive/yes */ }
+            else if (a.Equals("-aot", StringComparison.OrdinalIgnoreCase)) overwriteMode = ExtractOverwriteMode.AutoRenameExisting;
+            else if (Regex.IsMatch(a, @"^-(y|r[-0]?|ssw|snl|snh|bd|ba|bb[0-3]?|bs[oep][0-2])$", RegexOptions.IgnoreCase))
+            {
+                if (a.Equals("-ba", StringComparison.OrdinalIgnoreCase))
+                    suppressHeadersBa = true;
+            }
             else if (a.StartsWith("-scrc", StringComparison.OrdinalIgnoreCase))
             {
                 string ha = a[5..].Trim().ToUpperInvariant();
@@ -1004,19 +1152,53 @@ public static class Program
                 CryptoEngine.Zeroize(qbuf);
             }
             else if (a == "--hardware-lock") hwLock = true;
+            else if (a.StartsWith('@') && a.Length > 1)
+            {
+                foreach (string listedPath in ReadSafe7ZipListFile(a[1..], "@listfile"))
+                    positionals.Add(ValidateCliPath(listedPath, "@listfile"));
+            }
             else if (a.StartsWith('-'))
                 throw new ArgumentException($"Unknown or unsafe leading-dash switch: {a}");
             else
                 positionals.Add(ValidateCliPath(a, "path"));
         }
 
+        static List<string> Expand7ZipInputTargets(IEnumerable<string> rawTargets, bool disableWildcards)
+        {
+            var expanded = new List<string>();
+            foreach (string raw in rawTargets)
+            {
+                if (!disableWildcards && raw.IndexOfAny(['*', '?']) >= 0)
+                {
+                    string? dirPart = Path.GetDirectoryName(raw);
+                    string searchDir = string.IsNullOrEmpty(dirPart) ? Directory.GetCurrentDirectory() : Path.GetFullPath(dirPart);
+                    string pattern = Path.GetFileName(raw);
+                    if (Directory.Exists(searchDir) && !string.IsNullOrEmpty(pattern))
+                    {
+                        foreach (string match in Directory.EnumerateFileSystemEntries(searchDir, pattern).OrderBy(p => p, StringComparer.Ordinal))
+                            expanded.Add(match);
+                        continue;
+                    }
+                }
+                expanded.Add(raw);
+            }
+            return expanded;
+        }
+
+        using var cliFilterGuard = CodecsAndVolumes.PushCliFilterScope(
+            includeWildcards,
+            excludeWildcards,
+            caseSensitive: caseSensitiveSsc,
+            workingTempDir: workingTempDir);
+
         if (promptPassword && password is null)
             password = ReadHiddenConsolePassword("Enter QZip passphrase: ");
 
         if (verb == "h")
         {
-            if (positionals.Count == 0) throw new ArgumentException("Usage: qz h [-scrcBLAKE3|SHA384|SHA512|SHA256|CRC32|*] <files...>");
-            foreach (string fp in positionals)
+            var hashTargets = Expand7ZipInputTargets(positionals.Concat(extraIncludedTargets), disableWildcardsSpd);
+            if (hashTargets.Count == 0) throw new ArgumentException("Usage: qz h [-scrcBLAKE3|SHA384|SHA512|SHA256|CRC32|*] <files...>");
+            foreach (string fp in hashTargets)
             {
                 var rep = CodecsAndVolumes.ComputeFileChecksums(fp);
                 Console.WriteLine($"File: {rep.FilePath} ({rep.SizeBytes:N0} bytes)");
@@ -1041,12 +1223,23 @@ public static class Program
 
         if (verb is "a" or "u")
         {
-            if (positionals.Count < 2)
+            var resolvedInputs = Expand7ZipInputTargets(positionals.Skip(1).Concat(extraIncludedTargets), disableWildcardsSpd);
+            if (resolvedInputs.Count == 0)
                 throw new ArgumentException($"Usage: qz {verb} [switches] <archive.qz> <files_or_folders...>");
 
             string fmt = ResolveFormatForArchive(archivePath, explicitType);
             if (fmt == "qz" && !HasKnownArchiveExtension(archivePath))
                 archivePath += ".qz";
+
+            DateTime? newestInputUtc = null;
+            if (setArchiveTimestampStl)
+            {
+                foreach (var (_, fi) in CodecsAndVolumes.CollectInputFileList(resolvedInputs, archivePath))
+                {
+                    if (newestInputUtc is null || fi.LastWriteTimeUtc > newestInputUtc.Value)
+                        newestInputUtc = fi.LastWriteTimeUtc;
+                }
+            }
 
             var secOpts = new ArchiveSecurityOptions
             {
@@ -1072,7 +1265,16 @@ public static class Program
             };
 
             var res = CodecsAndVolumes.CreateArchiveWith7ZipOptions(
-                positionals.Skip(1).ToList(), archivePath, codec, level, secOpts, cOpts, splitBytes, createParity);
+                resolvedInputs, archivePath, codec, level, secOpts, cOpts, splitBytes, createParity);
+
+            if (newestInputUtc is DateTime stlUtc)
+            {
+                foreach (string part in res.Parts)
+                {
+                    try { File.SetLastWriteTimeUtc(part, stlUtc); } catch { }
+                }
+            }
+
             Console.WriteLine($"Creating archive: {res.Parts[0]} ({fmt.ToUpperInvariant()} · {res.Codec})");
             Console.WriteLine($"Items compressed: {res.FileCount} | Output: {res.TotalEncryptedBytes:N0} B | BLAKE3: {res.ContainerDigests.Blake3[..16]}..");
             Console.WriteLine("Everything is Ok");
@@ -1082,17 +1284,43 @@ public static class Program
         if (verb == "l")
         {
             var items = CodecsAndVolumes.ListArchiveEntriesUniversal(archivePath, password, recPriv, sigPub);
-            Console.WriteLine($"Listing archive: {Path.GetFullPath(archivePath)}");
-            Console.WriteLine("   Date      Time         Size  Integrity/CRC     Name");
-            Console.WriteLine("-------------------  ---------  ----------------  ------------------------");
+            if (technicalListingSlt)
+            {
+                if (!suppressHeadersBa)
+                {
+                    Console.WriteLine($"Path = {Path.GetFullPath(archivePath)}");
+                    Console.WriteLine($"Type = {ResolveFormatForArchive(archivePath, explicitType)}");
+                    Console.WriteLine("----------");
+                }
+                foreach (var it in items)
+                {
+                    Console.WriteLine($"Path = {it.RelPath}");
+                    Console.WriteLine($"Size = {it.SizeBytes}");
+                    Console.WriteLine($"Modified = {it.ModifiedUtc}");
+                    Console.WriteLine($"Encrypted = {(it.IsPqcEncrypted ? "+" : "-")}");
+                    Console.WriteLine($"CRC = {it.IntegrityDigest}");
+                    Console.WriteLine();
+                }
+                return 0;
+            }
+
+            if (!suppressHeadersBa)
+            {
+                Console.WriteLine($"Listing archive: {Path.GetFullPath(archivePath)}");
+                Console.WriteLine("   Date      Time         Size  Integrity/CRC     Name");
+                Console.WriteLine("-------------------  ---------  ----------------  ------------------------");
+            }
             long total = 0;
             foreach (var it in items)
             {
                 total += it.SizeBytes;
                 Console.WriteLine($"{it.ModifiedUtc,-19}  {it.SizeBytes,9:N0}  {it.IntegrityDigest,-16}  {it.RelPath}");
             }
-            Console.WriteLine("-------------------  ---------  ----------------  ------------------------");
-            Console.WriteLine($"Files: {items.Count} | Total Uncompressed: {total:N0} bytes");
+            if (!suppressHeadersBa)
+            {
+                Console.WriteLine("-------------------  ---------  ----------------  ------------------------");
+                Console.WriteLine($"Files: {items.Count} | Total Uncompressed: {total:N0} bytes");
+            }
             return 0;
         }
 
@@ -1126,7 +1354,9 @@ public static class Program
 
             JsonObject? hwPriv = null;
             try { (_, hwPriv) = CrossPlatformAuth.LoadThisDeviceUnsealedKemPrivate(); } catch { /* optional */ }
-            var pMode = verb == "e" ? ExtractPathMode.FlatNoPathnames : ExtractPathMode.FullPathnames;
+            var pMode = verb == "e"
+                ? ExtractPathMode.FlatNoPathnames
+                : (explicitPathModeSpf ?? ExtractPathMode.FullPathnames);
             var res = CodecsAndVolumes.ExtractArchiveWith7ZipOptions(
                 archivePath, targetOut, password, recPriv, hwPriv, pMode, overwriteMode,
                 trustedSignerPub: sigPub,
@@ -1259,14 +1489,20 @@ public static class Program
         Console.WriteLine();
         Console.WriteLine("<7-Zip & QZip Post-Quantum Switches>");
         Console.WriteLine("  -t{Type}               : Archive format: qz (default), pqc7z, 7z, zip, tar.zst, tar");
-        Console.WriteLine("  -mx={0..9}             : Compression level (0=Store, 5=Normal, 9=Ultra)");
-        Console.WriteLine("  -m0={Method}           : Method: ZSTD (default), LZMA2, LZMA, PPMd, BZip2, Deflate, Brotli, LZ4");
-        Console.WriteLine("  -md={N}m / -mfb={N}    : Dictionary size in MB & fast-bytes word size");
-        Console.WriteLine("  -ms={on|off|2g}        : Solid block size | -mmt={on|N} : CPU threads");
+        Console.WriteLine("  -mx[=]{0..9}           : Compression level (0=Store/Copy, 5=Normal, 9=Ultra)");
+        Console.WriteLine("  -m0={M} / -mm={M}      : Method: ZSTD (default), LZMA2, LZMA, PPMd, BZip2, Deflate, Brotli, LZ4, Copy");
+        Console.WriteLine("  -md[=]{N}[k|m|g]       : Dictionary size (e.g. -md64m, -md=128m) | -mfb[=]{N} : Word size");
+        Console.WriteLine("  -ms[=]{on|off|2g}      : Solid block size (-ms- for non-solid) | -mmt[=]{on|off|N} : CPU threads");
+        Console.WriteLine("  -mhe[=]{on|off}        : Encrypt archive file names & directory structure (-mhe- to disable)");
         Console.WriteLine("  -v{Size}[b|k|m|g]      : Create multi-volume split archives (e.g. -v100m, -v4092m)");
         Console.WriteLine("  -o{Directory}          : Set output directory for extraction");
         Console.WriteLine("  -p{Password} / -p      : Passphrase (or use --passphrase-env <VAR> to keep off argv)");
-        Console.WriteLine("  -ao{a|s|u}             : Overwrite mode (a=Overwrite, s=Skip, u=Auto-rename)");
+        Console.WriteLine("  -ao{a|s|u|t}           : Overwrite mode (a=Overwrite, s=Skip, u=Rename extracting, t=Rename existing)");
+        Console.WriteLine("  -x!{pat} / -x@{file}   : Exclude filenames/wildcards (also -xr!{pat}, -i!{pat}, -i@{file}, @listfile)");
+        Console.WriteLine("  -slt / -ba             : Show technical listing ('qz l -slt') / suppress table headers ('-ba')");
+        Console.WriteLine("  -spf / -spf2 / -spd    : Full/relative pathnames / disable wildcard matching");
+        Console.WriteLine("  -stl / -ssw / -w{Dir}  : Archive timestamp from newest file / shared read / working temp dir");
+        Console.WriteLine("  -y / -r / -bd / -bso0  : Assume Yes / recurse / disable percentage / script log verbosity (-bb0..3)");
         Console.WriteLine("  -sdel / -sfx / -par    : Delete source after compression / SFX (.7z) / Reed-Solomon .par");
         Console.WriteLine("  -scrc{BLAKE3|SHA384|*} : Hash algorithm for 'qz h'");
         Console.WriteLine("  --aead <Profile>       : CASCADE-AES256GCM-CHACHA20 (default), AES-256-GCM, CHACHA20-POLY1305");

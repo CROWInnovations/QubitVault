@@ -2,6 +2,15 @@
 
 All notable changes to **QUBIT VAULT (`QZip` · `qz`)** are documented in this file.
 
+## [2.5.3] - 2027-01-01
+### Improved & Cross-Platform Parity
+- **100% Linux Upgrade Parity (`qz-linux-x64`)**:
+  - **Linux `O_DIRECT` + `Queue Depth 8` Direct-DMA NVMe / USB4 Wiper**: Enabled `64 KiB`-aligned pinned `AlignedDmaBuffer` `Queue Depth 8` async `pwrite64` + POSIX `fcntl(..., O_DIRECT)` + `RandomAccess.FlushToDisk` (`fsync`) on Linux (`x86_64` & `arm64`), matching Windows `FILE_FLAG_NO_BUFFERING` NVMe throughput with graceful fallback on `tmpfs`.
+  - **Linux Polkit (`pkexec`) Elevation Bridge & `0700` IPC Containment**: Extended the protected-folder / removable-mount sanitization elevation bridge to Desktop Linux via `pkexec` with `0700`-isolated `/tmp/qv_wipe_ipc_*` progress & cooperative cancel forwarding, plus `systemd-resolved` (`resolvectl flush-caches`) DNS trace scrubbing.
+  - **Full Linux File-Manager Right-Click Verb & Multi-Select Parity**: Added `Extract files...`, `Open / Setup QUBIT VAULT USB Drive`, and `Wipe Drive / Free Space... (Cleaner)` across GNOME Nautilus, KDE Dolphin (`kio/servicemenus`), and Cinnamon Nemo (`%F` / `"$@"` multi-item batching + POSIX-safe single-target mutex coalescing + XDG USB auto-watcher).
+- **Expanded 7-Zip (`7z`) CLI Switch Compatibility (Windows `qz.exe` & Linux `qz`)**:
+  - Added drop-in support for `7z` compact & extended method switches (`-mm={Method}` alongside `-m0=`, `-mm=Copy` -> `STORE`, `-md64m` & `-md=64m`, `-mfb64` & `-mfb=64`, `-ms-`, `-mmt8` / `-mmt-`, `-mhe-`, `-mtc`/`-mtm`/`-mta`/`-mqs`/`-myx`), overwrite mode **`-aot`** (auto-rename existing file on disk), **`-x!{wildcard}` / `-xr!{wildcard}` / `-x@{listfile}`** excludes, **`-i!{wildcard}` / `-i@{listfile}`** includes, **`@listfile`** target lists, **`qz l -slt`** technical listings (`-ba` headerless mode), **`-spf` / `-spf2` / `-spd` / `-stl` / `-ssw` / `-ssc` / `-ssc-` / `-w{Dir}`**, and automation log flags (`-bd`, `-bb0..3`, `-bso0`/`-bse0`/`-bsp0`).
+
 ## [2.5.2] - 2027-01-01
 ### Improved
 - **Auto-Hide Big Main Window During Progress & Auto-Exit on Right-Click Quick Actions (7-Zip Standard)**:

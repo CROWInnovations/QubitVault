@@ -37,6 +37,7 @@ public enum ExtractOverwriteMode
     OverwriteExisting,
     SkipExisting,
     AutoRename,
+    AutoRenameExisting, // 7-Zip '-aot': renames the existing file on disk before extracting the new file
 }
 
 public sealed record Classic7ZipOptions
@@ -634,9 +635,92 @@ public static class CodecsAndVolumes
         return removed;
     }
 
+    private sealed record CliFilterScopeState(
+        IReadOnlyList<Regex> IncludeRegexes,
+        IReadOnlyList<Regex> ExcludeRegexes,
+        bool CaseSensitive,
+        string? WorkingTempDir);
+
+    private static readonly AsyncLocal<CliFilterScopeState?> ActiveCliFilterScope = new();
+
+    private sealed class ActionOnDispose(Action onDispose) : IDisposable
+    {
+        private int _disposed;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                onDispose();
+        }
+    }
+
+    public static IDisposable PushCliFilterScope(
+        IReadOnlyList<string>? includeWildcards = null,
+        IReadOnlyList<string>? excludeWildcards = null,
+        bool caseSensitive = false,
+        string? workingTempDir = null)
+    {
+        var opts = caseSensitive ? RegexOptions.Compiled : (RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        var inc = (includeWildcards ?? []).Where(s => !string.IsNullOrWhiteSpace(s)).Select(p => Compile7ZipWildcard(p, opts)).ToList();
+        var exc = (excludeWildcards ?? []).Where(s => !string.IsNullOrWhiteSpace(s)).Select(p => Compile7ZipWildcard(p, opts)).ToList();
+        string? workDir = string.IsNullOrWhiteSpace(workingTempDir) ? null : Path.GetFullPath(workingTempDir);
+        if (workDir is not null)
+            Directory.CreateDirectory(workDir);
+
+        var prev = ActiveCliFilterScope.Value;
+        ActiveCliFilterScope.Value = new CliFilterScopeState(inc, exc, caseSensitive, workDir);
+        return new ActionOnDispose(() => ActiveCliFilterScope.Value = prev);
+    }
+
+    private static Regex Compile7ZipWildcard(string pattern, RegexOptions opts)
+    {
+        string norm = pattern.Trim().Replace('\\', '/').TrimStart('/');
+        var sb = new StringBuilder("^");
+        foreach (char c in norm)
+        {
+            if (c == '*') sb.Append(".*");
+            else if (c == '?') sb.Append("[^/]");
+            else sb.Append(Regex.Escape(c.ToString()));
+        }
+        sb.Append('$');
+        return new Regex(sb.ToString(), opts);
+    }
+
+    private static bool IsPathAllowedByCliFilter(string normRel, string fileName)
+    {
+        var scope = ActiveCliFilterScope.Value;
+        if (scope is null || (scope.IncludeRegexes.Count == 0 && scope.ExcludeRegexes.Count == 0))
+            return true;
+
+        string[] segments = normRel.Split('/', StringSplitOptions.RemoveEmptyEntries);
+
+        static bool MatchesAny(IReadOnlyList<Regex> rxList, string fullRel, string leafName, string[] segs)
+        {
+            foreach (var rx in rxList)
+            {
+                if (rx.IsMatch(leafName) || rx.IsMatch(fullRel))
+                    return true;
+                for (int i = 0; i < segs.Length; i++)
+                {
+                    if (rx.IsMatch(segs[i]))
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        if (scope.ExcludeRegexes.Count > 0 && MatchesAny(scope.ExcludeRegexes, normRel, fileName, segments))
+            return false;
+        if (scope.IncludeRegexes.Count > 0 && !MatchesAny(scope.IncludeRegexes, normRel, fileName, segments))
+            return false;
+        return true;
+    }
+
     private static string CreateTempStagingPath(string targetDirOrFile, string prefix)
     {
-        string? dir = Directory.Exists(targetDirOrFile) ? targetDirOrFile : Path.GetDirectoryName(Path.GetFullPath(targetDirOrFile));
+        string? overrideWorkDir = prefix != "qz_file" ? ActiveCliFilterScope.Value?.WorkingTempDir : null;
+        string? dir = !string.IsNullOrEmpty(overrideWorkDir)
+            ? overrideWorkDir
+            : (Directory.Exists(targetDirOrFile) ? targetDirOrFile : Path.GetDirectoryName(Path.GetFullPath(targetDirOrFile)));
         if (!string.IsNullOrEmpty(dir))
         {
             try
@@ -740,11 +824,16 @@ public static class CodecsAndVolumes
     {
         string? excludedFull = string.IsNullOrWhiteSpace(excludeOutputArchive) ? null : Path.GetFullPath(excludeOutputArchive);
         var collected = new List<(string RelPath, FileInfo Info)>();
-        var seenRelpaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var cmpRel = ActiveCliFilterScope.Value?.CaseSensitive == true
+            ? StringComparer.Ordinal
+            : StringComparer.OrdinalIgnoreCase;
+        var seenRelpaths = new HashSet<string>(cmpRel);
 
         void AddCandidate(string rel, FileInfo fi)
         {
             string normRel = rel.Replace('\\', '/');
+            if (!IsPathAllowedByCliFilter(normRel, fi.Name))
+                return;
             if (!seenRelpaths.Add(normRel))
                 throw new ArgumentException($"Duplicate relative path '{normRel}' in input selection — place identically named files inside distinct parent folders.");
             collected.Add((normRel, fi));
@@ -1476,6 +1565,17 @@ public static class CodecsAndVolumes
                     while (File.Exists(target))
                         target = Path.Combine(dir, $"{stem}_{n++}{ext}");
                 }
+                else if (_overwriteMode == ExtractOverwriteMode.AutoRenameExisting)
+                {
+                    string dir = Path.GetDirectoryName(target)!;
+                    string stem = Path.GetFileNameWithoutExtension(target);
+                    string ext = Path.GetExtension(target);
+                    int n = 1;
+                    string backupExisting = Path.Combine(dir, $"{stem}_{n}{ext}");
+                    while (File.Exists(backupExisting))
+                        backupExisting = Path.Combine(dir, $"{stem}_{++n}{ext}");
+                    File.Move(target, backupExisting);
+                }
             }
 
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);
@@ -1773,6 +1873,17 @@ public static class CodecsAndVolumes
                             int n = 1;
                             while (File.Exists(target))
                                 target = Path.Combine(dir, $"{stem}_{n++}{ext}");
+                        }
+                        else if (overwriteMode == ExtractOverwriteMode.AutoRenameExisting)
+                        {
+                            string dir = Path.GetDirectoryName(target)!;
+                            string stem = Path.GetFileNameWithoutExtension(target);
+                            string ext = Path.GetExtension(target);
+                            int n = 1;
+                            string backupExisting = Path.Combine(dir, $"{stem}_{n}{ext}");
+                            while (File.Exists(backupExisting))
+                                backupExisting = Path.Combine(dir, $"{stem}_{++n}{ext}");
+                            File.Move(target, backupExisting);
                         }
                     }
 
