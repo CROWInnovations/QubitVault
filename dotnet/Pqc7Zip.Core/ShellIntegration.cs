@@ -244,18 +244,40 @@ public static class ShellIntegration
         }
         catch { /* non-fatal */ }
 
+        // When installing system-wide (HKLM), clear any stale per-user (HKCU) QubitVault shell keys so Windows HKCR
+        // never shadows the newly installed Program Files binary with an older AppData\Local\Programs binary!
+        if (systemWide)
+        {
+            TryDeleteTree(Registry.CurrentUser, $@"Software\Classes\*\shell\{WinMenuKeyName}");
+            TryDeleteTree(Registry.CurrentUser, $@"Software\Classes\Directory\shell\{WinMenuKeyName}");
+            TryDeleteTree(Registry.CurrentUser, $@"Software\Classes\Directory\Background\shell\{WinMenuKeyName}");
+            TryDeleteTree(Registry.CurrentUser, $@"Software\Classes\Drive\shell\{WinMenuKeyName}");
+            TryDeleteTree(Registry.CurrentUser, $@"Software\Classes\{WinProgId}");
+            try
+            {
+                using var cuQz = Registry.CurrentUser.OpenSubKey(@"Software\Classes\.qz");
+                if (string.Equals(cuQz?.GetValue("") as string, WinProgId, StringComparison.OrdinalIgnoreCase))
+                    TryDeleteTree(Registry.CurrentUser, @"Software\Classes\.qz");
+                using var cuPqc = Registry.CurrentUser.OpenSubKey(@"Software\Classes\.pqc7z");
+                if (string.Equals(cuPqc?.GetValue("") as string, WinProgId, StringComparison.OrdinalIgnoreCase))
+                    TryDeleteTree(Registry.CurrentUser, @"Software\Classes\.pqc7z");
+                using var cuRun = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", writable: true);
+                cuRun?.DeleteValue("QubitVaultUsbWatcher", throwOnMissingValue: false);
+            }
+            catch { /* non-fatal */ }
+        }
+
         if (addCliToPath)
         {
             string? cliDir = Path.GetDirectoryName(cliExe);
             if (!string.IsNullOrEmpty(cliDir))
             {
                 string curPath = Environment.GetEnvironmentVariable("PATH", pathTarget) ?? "";
-                var parts = curPath.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
-                if (!parts.Contains(cliDir, StringComparer.OrdinalIgnoreCase))
-                {
-                    parts.Add(cliDir);
-                    Environment.SetEnvironmentVariable("PATH", string.Join(";", parts), pathTarget);
-                }
+                var parts = curPath.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                                   .Where(p => !string.Equals(p, cliDir, StringComparison.OrdinalIgnoreCase))
+                                   .ToList();
+                parts.Insert(0, cliDir);
+                Environment.SetEnvironmentVariable("PATH", string.Join(";", parts), pathTarget);
             }
         }
 

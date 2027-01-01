@@ -2,6 +2,12 @@
 
 All notable changes to **QUBIT VAULT (`QZip` · `qz`)** are documented in this file.
 
+## [2.5.5] - 2027-01-01
+### Fixed
+- **Windows Dual-Scope (`USER` -> `SYSTEM`) Installer & Explorer Context-Menu Shadowing Fix**:
+  - Fixed a Windows registry precedence issue where installing QUBIT VAULT for **Everyone (`SYSTEM` / `HKLM`)** after an older **Local User (`USER` / `HKCU`)** installation left stale `HKCU\Software\Classes` context-menu keys and `%LOCALAPPDATA%\Programs\QubitVault` binaries in place—causing Windows Explorer (`HKCR`) to keep launching the older per-user binary on right-click.
+  - System-wide installs (`QubitVault-Setup.exe` & `qz context-menu --install --system`) now automatically retire stale per-user `HKCU` shadow shell keys, duplicate per-user shortcuts/PATH entries, and older `%LOCALAPPDATA%\Programs\QubitVault` binaries, and prepend the active installation directory to the front of `PATH`.
+
 ## [2.5.4] - 2027-01-01
 ### Fixed & Hardened
 - **Mandatory `DESTROY-MY-DRIVE` Typed Confirmation Gate on Entire-Drive Wipe**:

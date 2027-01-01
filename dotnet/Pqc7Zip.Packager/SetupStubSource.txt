@@ -20,13 +20,13 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("QUBIT VAULT (QZip)")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 CROW Innovations. Original 7-Zip attribution: Igor Pavlov (Apache-2.0).")]
 [assembly: AssemblyTrademark("QUBIT VAULT / QZip")]
-[assembly: AssemblyVersion("2.5.4.0")]
-[assembly: AssemblyFileVersion("2.5.4.0")]
-[assembly: AssemblyInformationalVersion("2.5.4")]
+[assembly: AssemblyVersion("2.5.5.0")]
+[assembly: AssemblyFileVersion("2.5.5.0")]
+[assembly: AssemblyInformationalVersion("2.5.5")]
 
 internal static class QubitVaultSetupProgram
 {
-    internal const string AppVersion = "2.5.4";
+    internal const string AppVersion = "2.5.5";
     private const string MagicFooterV3 = "QVSETUP3";
     private const int FooterSizeV3 = 64; // [8B zipLen] + [48B SHA-384] + [8B "QVSETUP3"]
     internal const string UninstallRegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\QubitVault";
@@ -612,6 +612,46 @@ internal static class QubitVaultSetupProgram
             int stopped = StopRunningInstancesInDirectory(fullDir);
             if (stopped > 0)
                 actions.Add("Stopped " + stopped + " running QUBIT VAULT process(es) for clean upgrade");
+
+            // When upgrading/switching to System-Wide (All Users), retire any older Local-User install so Windows HKCR,
+            // Start Menu, Desktop shortcuts, and User PATH never shadow Program Files with a stale AppData binary!
+            string staleUserDir = NormalizeInstallDir(DefaultUserInstallDir());
+            if (systemScope && registerShell && !string.Equals(fullDir, staleUserDir, StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    StopRunningInstancesInDirectory(staleUserDir);
+                    CleanupShellRegistryFallback(Registry.CurrentUser, staleUserDir, EnvironmentVariableTarget.User, actions);
+                    try { Registry.CurrentUser.DeleteSubKeyTree(UninstallRegKey, false); } catch { }
+                    string[] dupUserLinks = new string[]
+                    {
+                        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "QUBIT VAULT (QZip).lnk"),
+                        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Uninstall QUBIT VAULT.lnk"),
+                        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "QUBIT VAULT (QZip).lnk"),
+                    };
+                    foreach (string ul in dupUserLinks)
+                    {
+                        try { if (File.Exists(ul)) File.Delete(ul); } catch { }
+                    }
+                    if (Directory.Exists(staleUserDir))
+                    {
+                        string[] staleOwned = { "QubitVault.exe", "qz.exe", "Uninstall.exe", "qubit_vault.ico", "LICENSE", "NOTICE" };
+                        foreach (string sfn in staleOwned)
+                        {
+                            string sfp = Path.Combine(staleUserDir, sfn);
+                            try { if (File.Exists(sfp)) File.Delete(sfp); } catch { }
+                        }
+                        try
+                        {
+                            if (Directory.GetFileSystemEntries(staleUserDir).Length == 0)
+                                Directory.Delete(staleUserDir, false);
+                        }
+                        catch { }
+                        actions.Add("Retired older Local-User copy in " + staleUserDir + " so System-Wide install takes precedence");
+                    }
+                }
+                catch { }
+            }
 
             // 2. Snapshot existing binaries to .qv_prev.bak for automatic transactional rollback if disk extraction fails mid-way!
             string[] managedTargets = new string[] { "QubitVault.exe", "qz.exe", "Uninstall.exe", "LICENSE", "NOTICE" };
