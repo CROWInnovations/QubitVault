@@ -11,7 +11,7 @@ using Pqc7Zip.Core;
 namespace Pqc7Zip.App;
 
 /// <summary>
-/// Dedicated Passphrase, Confirmation, Alert & Live Streaming Progress Modal Dialogs for Qubit Vault 2.4.0.
+/// Dedicated Passphrase, Confirmation, Alert & Live Streaming Progress Modal Dialogs for Qubit Vault 2.4.1.
 /// Every modal properly awaits Window.ShowDialog(owner) so owner Win32 HWND focus is 100% restored before
 /// sequential modals open, and RunWithProgressModalAsync guarantees every operation (whether 5 ms or 50 GB)
 /// displays a live 0–100% progress bar and stays on screen with a clear success or error summary until closed.
@@ -25,23 +25,24 @@ public static class StepDialogs
         string title,
         string subtitle,
         bool requireConfirm,
-        string primaryLabel)
+        string primaryLabel,
+        bool allowEmptyPassphrase = false)
     {
-        var dlg = CreateShell(owner, preset, cfg, title, width: 440);
+        var dlg = CreateShell(owner, preset, cfg, title, width: 455);
 
         var root = new StackPanel { Spacing = 12, Margin = new Thickness(24, 22) };
         root.Children.Add(Txt(title, 20, FontWeight.Bold, preset.TxtPrimary));
         root.Children.Add(Txt(subtitle, 13, FontWeight.Normal, preset.TxtSecondary, wrap: true));
 
-        root.Children.Add(FieldLbl("Passphrase", preset));
-        var pass1 = MakeBox("", "Enter passphrase", preset, password: true);
+        root.Children.Add(FieldLbl(allowEmptyPassphrase ? "Passphrase (optional — leave blank for no password)" : "Passphrase", preset));
+        var pass1 = MakeBox("", allowEmptyPassphrase ? "Enter passphrase or leave blank" : "Enter passphrase", preset, password: true);
         root.Children.Add(pass1);
 
         TextBox? pass2 = null;
         if (requireConfirm)
         {
             root.Children.Add(FieldLbl("Confirm passphrase", preset));
-            pass2 = MakeBox("", "Re-enter passphrase", preset, password: true);
+            pass2 = MakeBox("", allowEmptyPassphrase ? "Re-enter passphrase (leave blank if none)" : "Re-enter passphrase", preset, password: true);
             root.Children.Add(pass2);
         }
 
@@ -69,13 +70,20 @@ public static class StepDialogs
         void Submit()
         {
             string p1 = pass1.Text ?? "";
-            if (string.IsNullOrEmpty(p1))
+            string p2 = pass2?.Text ?? "";
+            if (string.IsNullOrEmpty(p1) && (!requireConfirm || string.IsNullOrEmpty(p2)))
             {
+                if (allowEmptyPassphrase)
+                {
+                    result = "";
+                    dlg.Close();
+                    return;
+                }
                 errTxt.Text = "Please enter a passphrase.";
                 errTxt.IsVisible = true;
                 return;
             }
-            if (requireConfirm && p1 != (pass2?.Text ?? ""))
+            if (requireConfirm && p1 != p2)
             {
                 errTxt.Text = "Passphrases do not match.";
                 errTxt.IsVisible = true;

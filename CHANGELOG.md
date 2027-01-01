@@ -2,6 +2,12 @@
 
 All notable changes to **QUBIT VAULT (`QZip` · `qz`)** are documented in this file.
 
+## [2.4.1] - 2027-01-01
+### Added & Improved
+- **Passwordless Space-Saving `.qz` Archives (7-Zip Parity — GUI, Right-Click & CLI)**:
+  - You can now create compressed `.qz` (and `.pqc7z`) archives **without setting a password** whenever you simply want to shrink a directory or bundle files—either by selecting **`None · No Password (Compress Only)`** under `Access method` on the `Add` page, leaving the passphrase dialog blank when clicking **`Create Archive`** or right-clicking **`Quick Seal to .qz`**, or running `qz a archive.qz ./MyFolder` on the CLI without `-p`.
+  - Passwordless `.qz` archives retain full 64-bit ZSTD/LZMA2 compression, dual `SHA-384 + BLAKE3-256` integrity digests, split multi-volumes, `.par` Reed-Solomon recovery parity, and optional FIPS 204/205 PQC digital signatures, and open/browse/test/extract immediately without prompting for a password—while encrypted `.qz` archives remain cryptographically fail-closed against header-slot downgrade tampering.
+
 ## [2.4.0] - 2027-01-01
 ### Added
 - **Dedicated Counter-Forensic `Cleaner` Page & 9-Standard Multi-Pass Sanitization Engine**:

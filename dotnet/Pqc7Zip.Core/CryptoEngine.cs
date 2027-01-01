@@ -1158,8 +1158,12 @@ public static class CryptoEngine
             throw new ArgumentException("Output container stream must be writable and seekable.");
         if (!AeadProfiles.Contains(opts.AeadProfile))
             throw new ArgumentException($"Unsupported AEAD profile: {opts.AeadProfile}");
-        if (string.IsNullOrEmpty(opts.Passphrase) && opts.RecipientKemPub is null && opts.HardwareKemPub is null)
-            throw new ArgumentException("At least one encryption factor (passphrase, PQC recipient key, or hardware device lock) is required.");
+
+        bool isUnencryptedCompressOnly =
+            string.IsNullOrEmpty(opts.Passphrase) &&
+            opts.RecipientKemPub is null &&
+            opts.HardwareKemPub is null &&
+            (opts.ExtraFactorSecret is null || opts.ExtraFactorSecret.Length == 0);
 
         byte[] dek = GenerateConditionedSeed(32, "QUBITVAULT-ARCHIVE-DEK-256B");
         var wrapFactors = new List<(string Label, byte[] Secret)>();
@@ -1167,6 +1171,11 @@ public static class CryptoEngine
 
         try
         {
+            if (isUnencryptedCompressOnly)
+            {
+                wrapFactors.Add(("unencrypted_compress_only", "pqc7z-open-compress-only-v1"u8.ToArray()));
+                headerSlots["unencrypted_compress_only"] = new JsonObject { ["mode"] = "compress_only_no_password" };
+            }
             if (!string.IsNullOrEmpty(opts.Passphrase))
             {
                 byte[] pwSalt = GenerateConditionedSeed(32, "QUBITVAULT-ARGON2ID-SALT-256B");
@@ -1467,6 +1476,12 @@ public static class CryptoEngine
             throw new InvalidDataException("Empty key slots in PQC7Z header.");
 
         var wrapFactors = new List<(string Label, byte[] Secret)>();
+        if (slots.ContainsKey("unencrypted_compress_only"))
+        {
+            if (slots.Count != 1)
+                throw new InvalidDataException("Malformed PQC7Z header: unencrypted_compress_only cannot be combined with secret key slots.");
+            wrapFactors.Add(("unencrypted_compress_only", "pqc7z-open-compress-only-v1"u8.ToArray()));
+        }
         if (slots.ContainsKey("argon2id"))
         {
             if (string.IsNullOrEmpty(passphrase))

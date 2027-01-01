@@ -1413,7 +1413,7 @@ public sealed class Pqc7ZipCrossPlatformTests
         var fvi = FileVersionInfo.GetVersionInfo(setupExe);
         Assert.Contains("CROW Innovations", fvi.CompanyName ?? "");
         Assert.Contains("QUBIT VAULT", fvi.ProductName ?? "");
-        Assert.Equal("2.4.0.0", fvi.FileVersion);
+        Assert.Equal("2.4.1.0", fvi.FileVersion);
 
         // 2. Verify embedded Win32 RT_MANIFEST (Windows 10/11 GUID + PerMonitorV2 + asInvoker) is present in PE resources
         string setupAscii = Encoding.UTF8.GetString(File.ReadAllBytes(setupExe), 0, (int)Math.Min(1024 * 1024, new FileInfo(setupExe).Length));
@@ -1437,7 +1437,7 @@ public sealed class Pqc7ZipCrossPlatformTests
             Assert.True(File.Exists(Path.Combine(instDir, "LICENSE")));
             Assert.True(File.Exists(Path.Combine(instDir, "NOTICE")));
             Assert.Contains("Igor Pavlov", File.ReadAllText(Path.Combine(instDir, "NOTICE")));
-            Assert.Equal("2.4.0.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
+            Assert.Equal("2.4.1.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
 
             // 4. NEGATIVE CORRUPTION TEST: Flip 1 bit in the embedded payload of a copied QubitVault-Setup.exe!
             //    Must fail SHA-384 verification (exit code != 0) AND leave the existing installed QubitVault.exe 100% untouched!
@@ -1711,6 +1711,102 @@ public sealed class Pqc7ZipCrossPlatformTests
             int cliExit = Program.RunCli(["shred", "--standard", "DOD-3PASS", "-i", cliTarget]);
             Assert.Equal(0, cliExit);
             Assert.False(File.Exists(cliTarget));
+        }
+        finally
+        {
+            try { Directory.Delete(td, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Test22_PasswordlessQz_Create_List_Test_Update_Rename_Delete_PqcSigned_And_HeaderDowngradeTamperRejection()
+    {
+        string td = Directory.CreateTempSubdirectory("qv_nopass_qz22_").FullName;
+        try
+        {
+            string srcDir = Path.Combine(td, "SpaceSaverDir");
+            Directory.CreateDirectory(srcDir);
+            string f1 = Path.Combine(srcDir, "log1.txt");
+            string f2 = Path.Combine(srcDir, "log2.txt");
+            string f3 = Path.Combine(srcDir, "log3.txt");
+            string repeatableText = string.Concat(Enumerable.Repeat("QUBIT VAULT Space-Saving ZSTD Compression Without Password!\n", 500));
+            File.WriteAllText(f1, repeatableText);
+            File.WriteAllText(f2, "File Two Content");
+            File.WriteAllText(f3, "File Three Content");
+
+            // 1. CLI 'qz a' with ZERO password flags creates a compressed passwordless .qz immediately (like 7-Zip!)
+            string plainQz = Path.Combine(td, "compressed_no_pw.qz");
+            Assert.Equal(0, Program.RunCli(["a", "-mx=7", "-par", plainQz, srcDir]));
+            Assert.True(File.Exists(plainQz));
+            Assert.True(File.Exists(plainQz + ".par"));
+            Assert.True(new FileInfo(plainQz).Length < repeatableText.Length / 2); // Verified real ZSTD space reduction
+
+            var slots = CodecsAndVolumes.InspectQZipHeaderSlots(plainQz);
+            Assert.True(slots.ContainsKey("unencrypted_compress_only"));
+            Assert.False(slots.ContainsKey("argon2id"));
+
+            var listed = CodecsAndVolumes.ListArchiveEntriesUniversal(plainQz);
+            Assert.Equal(3, listed.Count);
+            Assert.All(listed, item => Assert.False(item.IsPqcEncrypted));
+
+            // 2. Full passwordless CLI lifecycle: 'qz l', 'qz t', 'qz u', 'qz rn', 'qz d', 'qz x' — zero password prompts!
+            Assert.Equal(0, Program.RunCli(["l", plainQz]));
+            Assert.Equal(0, Program.RunCli(["t", plainQz]));
+
+            File.WriteAllText(f2, "File Two Updated Without Password!");
+            File.SetLastWriteTimeUtc(f2, DateTime.UtcNow.AddSeconds(10));
+            Assert.Equal(0, Program.RunCli(["u", plainQz, srcDir]));
+            Assert.Equal(0, Program.RunCli(["rn", plainQz, "SpaceSaverDir/log2.txt", "SpaceSaverDir/log2_v2.txt"]));
+            Assert.Equal(0, Program.RunCli(["d", plainQz, "SpaceSaverDir/log3.txt"]));
+
+            string extDir = Path.Combine(td, "restored_no_pw");
+            Assert.Equal(0, Program.RunCli(["x", $"-o{extDir}", plainQz]));
+            Assert.Equal(repeatableText, File.ReadAllText(Path.Combine(extDir, "SpaceSaverDir", "log1.txt")));
+            Assert.Equal("File Two Updated Without Password!", File.ReadAllText(Path.Combine(extDir, "SpaceSaverDir", "log2_v2.txt")));
+            Assert.False(File.Exists(Path.Combine(extDir, "SpaceSaverDir", "log3.txt")));
+
+            // 3. Passwordless .qz + FIPS 204 ML-DSA Digital Signature (publicly extractable release bundle with tamper-proof PQC signature!)
+            var (sigPub, sigPriv) = CryptoEngine.GenerateSignatureKeypair("MLDSA65-ED25519");
+            string signedNoPwQz = Path.Combine(td, "public_signed_release.qz");
+            CodecsAndVolumes.CreateArchiveWith7ZipOptions(
+                [f1],
+                signedNoPwQz,
+                "ZSTD",
+                5,
+                new ArchiveSecurityOptions { SignerPriv = sigPriv },
+                new Classic7ZipOptions { ArchiveFormat = "qz", VerifyAfterCreation = true });
+            var (_, _, sigSummary) = CodecsAndVolumes.TestArchiveIntegrity(signedNoPwQz, passphrase: null, trustedSignerPub: sigPub, requireSignature: true);
+            Assert.Contains("PQC Signature", sigSummary);
+
+            // 4. NEGATIVE DOWNGRADE / HEADER-SWAP EXPLOIT TEST:
+            //    An encrypted .qz MUST still reject null/blank passwords, AND swapping its public JSON header slot
+            //    to "unencrypted_compress_only" MUST fail AEAD unwrapping closed!
+            string encQz = Path.Combine(td, "secret_encrypted.qz");
+            CodecsAndVolumes.CreatePqc7zArchive([f1], encQz, "ZSTD", 5, new ArchiveSecurityOptions { Passphrase = "Real-Secret-Password-2027!" });
+            Assert.Throws<UnauthorizedAccessException>(() =>
+                CodecsAndVolumes.ExtractPqc7zArchive(encQz, Path.Combine(td, "unauth1"), passphrase: null));
+
+            // Attempt header slot downgrade tamper on disk
+            byte[] rawEnc = File.ReadAllBytes(encQz);
+            uint origHdrLen = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(rawEnc.AsSpan(8, 4));
+            var tamperedHdr = JsonNode.Parse(Encoding.UTF8.GetString(rawEnc, 12, (int)origHdrLen))!.AsObject();
+            tamperedHdr["slots"] = new JsonObject
+            {
+                ["unencrypted_compress_only"] = new JsonObject { ["mode"] = "compress_only_no_password" },
+            };
+            byte[] newHdrBytes = CryptoEngine.CanonicalJsonBytes(tamperedHdr);
+            string downgradedQz = Path.Combine(td, "downgrade_attack.qz");
+            using (var dfs = new FileStream(downgradedQz, FileMode.Create, FileAccess.Write))
+            {
+                dfs.Write(rawEnc, 0, 8);
+                Span<byte> u32 = stackalloc byte[4];
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(u32, (uint)newHdrBytes.Length);
+                dfs.Write(u32);
+                dfs.Write(newHdrBytes);
+                dfs.Write(rawEnc, 12 + (int)origHdrLen, rawEnc.Length - (12 + (int)origHdrLen));
+            }
+            Assert.Throws<UnauthorizedAccessException>(() =>
+                CodecsAndVolumes.ExtractPqc7zArchive(downgradedQz, Path.Combine(td, "unauth2"), passphrase: null));
         }
         finally
         {

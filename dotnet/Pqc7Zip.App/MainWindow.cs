@@ -15,7 +15,7 @@ using AvPath = Avalonia.Controls.Shapes.Path;
 namespace Pqc7Zip.App;
 
 /// <summary>
-/// Qubit Vault 2.4.0 Native Cross-Platform Desktop Interface (Windows & Linux).
+/// Qubit Vault 2.4.1 Native Cross-Platform Desktop Interface (Windows & Linux).
 /// - Full-width spacious pages with flush hairline sections (NO cramped 400 px right sidebar, NO bulky boxes).
 /// - ZERO default directory pre-loaded on startup; targets are chosen explicitly via "Select Directory..."
 ///   or "Select File(s)..." buttons (or drag-and-drop / Explorer right-click) and displayed in a structured
@@ -137,7 +137,8 @@ public sealed class MainWindow : Window
 
     private static readonly ComboOption[] AccessMethodOptions =
     [
-        new("Passphrase",    "Passphrase (Argon2id)"),
+        new("Passphrase",    "Passphrase (Argon2id · Optional)"),
+        new("NoPassword",    "None · No Password (Compress Only)"),
         new("RecipientKey",  "Recipient PQC key (ML-KEM-1024)"),
         new("HardwareLock",  "System Lock (This PC's Hardware-ID)"),
         new("Passphrase+HW", "Passphrase + System Lock (Dual Factor)"),
@@ -406,8 +407,23 @@ public sealed class MainWindow : Window
                     break;
                 case "--open-archive":
                     _activeMode = "Browse";
-                    if (File.Exists(full) && !CodecsAndVolumes.IsQZipContainerPath(full))
-                        TryLoadArchiveEntries(full, null);
+                    if (File.Exists(full))
+                    {
+                        if (!CodecsAndVolumes.IsQZipContainerPath(full))
+                        {
+                            TryLoadArchiveEntries(full, null);
+                        }
+                        else
+                        {
+                            try
+                            {
+                                var slots = CodecsAndVolumes.InspectQZipHeaderSlots(full);
+                                if (!slots.ContainsKey("argon2id"))
+                                    TryLoadArchiveEntries(full, null);
+                            }
+                            catch { /* encrypted archive requiring user unlock */ }
+                        }
+                    }
                     break;
                 default:
                     _activeMode = "Add";
@@ -1333,10 +1349,12 @@ public sealed class MainWindow : Window
             };
 
             var cipherCombo = MakeOptionCombo(CipherOptions, _draftCipher);
+            cipherCombo.IsEnabled = _draftAccess != "NoPassword";
             cipherCombo.SelectionChanged += (_, _) => { if (cipherCombo.SelectedItem is ComboOption c) _draftCipher = c.Value; };
             right.Children.Add(TwoColumnFields("Access method", accessCombo, "Authenticated cipher", cipherCombo));
 
             var kdfCombo = MakeOptionCombo(KdfOptions, _draftKdf);
+            kdfCombo.IsEnabled = _draftAccess is "Passphrase" or "Passphrase+HW";
             kdfCombo.SelectionChanged += (_, _) => { if (kdfCombo.SelectedItem is ComboOption c) _draftKdf = c.Value; };
 
             var sigList = new List<ComboOption> { new("", "Unsigned") };
@@ -1346,7 +1364,11 @@ public sealed class MainWindow : Window
             sigCombo.SelectionChanged += (_, _) => { if (sigCombo.SelectedItem is ComboOption c) _draftSignatureKeyId = c.Value; };
             right.Children.Add(TwoColumnFields("Password KDF", kdfCombo, "Digital signature (FIPS 204/205)", sigCombo));
 
-            if (_draftAccess == "RecipientKey")
+            if (_draftAccess == "NoPassword")
+            {
+                right.Children.Add(NotePill("Compress-only .qz mode: creates a space-saving .qz archive immediately with NO password required to browse or extract (SHA-384 + BLAKE3 integrity still verified)."));
+            }
+            else if (_draftAccess == "RecipientKey")
             {
                 var savedKem = LoadSavedKeys().Where(k => k.Kind == "KEM").ToList();
                 if (savedKem.Count == 0)
@@ -1373,10 +1395,12 @@ public sealed class MainWindow : Window
             }
             else
             {
-                right.Children.Add(NotePill("Passphrase is collected securely in a confirmation dialog when you click Create Archive."));
+                right.Children.Add(NotePill("Passphrase is collected when you click Create Archive (or leave it blank / choose 'None · No Password' to compress without a password)."));
             }
 
-            right.Children.Add(MakeCheckRow("Encrypt archive file names and directory structure", _draftEncryptNames, v => _draftEncryptNames = v));
+            var encNamesChk = MakeCheckRow("Encrypt archive file names and directory structure", _draftAccess != "NoPassword" && _draftEncryptNames, v => _draftEncryptNames = v);
+            encNamesChk.IsEnabled = _draftAccess != "NoPassword";
+            right.Children.Add(encNamesChk);
         }
         else
         {
@@ -1424,13 +1448,22 @@ public sealed class MainWindow : Window
             {
                 if (_draftAccess is "Passphrase" or "Passphrase+HW")
                 {
-                    passphrase = await StepDialogs.PromptPassphraseAsync(
+                    bool allowBlank = _draftAccess == "Passphrase";
+                    string? entered = await StepDialogs.PromptPassphraseAsync(
                         this, _preset, _settings,
-                        "Set archive passphrase",
-                        $"Seal {Path.GetFileName(outPath)} with Argon2id + {_draftCipher} Post-Quantum encryption.",
+                        allowBlank ? "Set archive passphrase (optional)" : "Set archive passphrase",
+                        allowBlank
+                            ? $"Enter a passphrase to seal {Path.GetFileName(outPath)} with Argon2id + {_draftCipher}, or leave blank to create a compressed .qz archive without a password."
+                            : $"Seal {Path.GetFileName(outPath)} with Argon2id + {_draftCipher} + Hardware-ID dual-factor encryption.",
                         requireConfirm: true,
-                        primaryLabel: "Create Archive");
-                    if (passphrase is null) return;
+                        primaryLabel: "Create Archive",
+                        allowEmptyPassphrase: allowBlank);
+                    if (entered is null) return;
+                    passphrase = string.IsNullOrEmpty(entered) ? null : entered;
+                }
+                else if (_draftAccess == "NoPassword")
+                {
+                    passphrase = null;
                 }
                 else if (_draftAccess == "RecipientKey")
                 {
@@ -1481,15 +1514,21 @@ public sealed class MainWindow : Window
         long splitBytes = long.Parse(_draftSplit) * 1024L * 1024L;
         bool makeParity = _draftParity;
 
+        bool isUnencryptedQz = isPqc && string.IsNullOrEmpty(passphrase) && recPub is null && hwPub is null;
+        string securityModeDesc = !isPqc
+            ? $"Legacy .{_draftFormat}"
+            : (isUnencryptedQz ? "Compressed Only (No Password)" : $"PQC Encrypted ({_draftCipher})");
+
         var (ok, res, _) = await StepDialogs.RunWithProgressModalAsync(
             this,
             _preset,
             _settings,
             $"Creating {Path.GetFileName(outPath)}…",
-            "Archive Sealed & Verified",
+            isUnencryptedQz ? "Archive Compressed & Verified" : "Archive Sealed & Verified",
             "Archive Creation Failed",
             r => $"Output Archive : {r.Parts[0]}" +
                  (r.Parts.Count > 1 ? $" ({r.Parts.Count} split volumes)" : "") + "\n" +
+                 $"Protection     : {securityModeDesc}\n" +
                  $"Files Packed   : {r.FileCount:N0} file(s)\n" +
                  $"Input Size     : {FormatHumanBytes(r.UncompressedBytes)}\n" +
                  $"Archive Size   : {FormatHumanBytes(r.TotalEncryptedBytes)} ({r.Codec})\n" +

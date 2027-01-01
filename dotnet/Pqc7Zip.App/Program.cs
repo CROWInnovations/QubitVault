@@ -65,8 +65,8 @@ public sealed class FortressAvaloniaApp : Application
 
 public static class Program
 {
-    public const string VersionString = "2.4.0";
-    public const string BannerLine = "QUBIT VAULT v2.4.0 · QZip (qz) Post-Quantum 7-Zip & Multi-USB Vault (CROW Innovations · https://crowinnovations.com)";
+    public const string VersionString = "2.4.1";
+    public const string BannerLine = "QUBIT VAULT v2.4.1 · QZip (qz) Post-Quantum 7-Zip & Multi-USB Vault (CROW Innovations · https://crowinnovations.com)";
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool AttachConsole(int dwProcessId);
@@ -817,18 +817,6 @@ public static class Program
             string fmt = ResolveFormatForArchive(archivePath, explicitType);
             if (fmt == "qz" && !HasKnownArchiveExtension(archivePath))
                 archivePath += ".qz";
-
-            bool isPqc = fmt is "qz" or "pqc7z";
-            if (isPqc && string.IsNullOrEmpty(password) && recPub is null && hwPub is null)
-            {
-                if (!Console.IsInputRedirected)
-                {
-                    string entered = ReadHiddenConsolePassword("Enter QZip (.qz) passphrase: ");
-                    if (!string.IsNullOrEmpty(entered)) password = entered;
-                }
-                if (string.IsNullOrEmpty(password) && recPub is null && hwPub is null)
-                    throw new ArgumentException("QZip (.qz) requires a PQC encryption factor: pass --passphrase-env <VAR>, -p<pass>, --recipient-pub <key.pub.json>, or --hardware-lock (or use -tzip / -ttar.zst for unencrypted archives).");
-            }
 
             var secOpts = new ArchiveSecurityOptions
             {

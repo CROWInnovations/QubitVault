@@ -385,8 +385,8 @@ public sealed class QuickShellWindow : Window
     {
         string defaultOut = DefaultOutputArchiveForTarget(_targetPath, ".qz");
         var outBox = MakeInput(defaultOut);
-        var pass1 = MakeInput("", "Enter Post-Quantum archive passphrase...", password: true);
-        var pass2 = MakeInput("", "Confirm passphrase...", password: true);
+        var pass1 = MakeInput("", "Enter passphrase (or leave blank for no password)...", password: true);
+        var pass2 = MakeInput("", "Confirm passphrase (leave blank if none)...", password: true);
         var hwChk = new CheckBox
         {
             IsChecked = false,
@@ -408,18 +408,18 @@ public sealed class QuickShellWindow : Window
             try
             {
                 string pw = pass1.Text ?? "";
-                if (!string.IsNullOrEmpty(pw) && pw != (pass2.Text ?? ""))
+                string pw2 = pass2.Text ?? "";
+                if (pw != pw2)
                     throw new ArgumentException("Passphrases do not match.");
-                if (string.IsNullOrEmpty(pw) && hwChk.IsChecked != true)
-                    throw new ArgumentException("Enter a passphrase or check Hardware-ID System Lock.");
 
                 bool useHw = hwChk.IsChecked == true;
                 bool usePar = parChk.IsChecked == true;
+                bool hasEncryption = !string.IsNullOrEmpty(pw) || useHw;
                 string outTarget = (outBox.Text ?? defaultOut).Trim();
                 sealBtn.IsEnabled = false;
                 progTrack.IsVisible = true;
                 SetInlineProgress(progFill, 5, _preset.BtnBg);
-                SetStatus(status, "Streaming & encrypting .qz archive…", false);
+                SetStatus(status, hasEncryption ? "Streaming & PQC-encrypting .qz archive…" : "Streaming & compressing .qz archive (no password)…", false);
 
                 using var sink = OperationProgressContext.PushSink((pct, msg) =>
                     Avalonia.Threading.Dispatcher.UIThread.Post(() =>
@@ -467,8 +467,8 @@ public sealed class QuickShellWindow : Window
             Children =
             {
                 Field("Source Target", Txt(_targetPath, 11.5, FontWeight.Normal, _preset.TxtSecondary, mono: true)),
-                Field("Output QZip Archive (.qz · PQC-Enabled)", outBox),
-                Field("Passphrase (Argon2id + Cascade AES-256-GCM + ChaCha20)", pass1),
+                Field("Output QZip Archive (.qz)", outBox),
+                Field("Passphrase (Optional — leave blank to compress without password)", pass1),
                 Field("Confirm Passphrase", pass2),
                 hwChk,
                 parChk,
@@ -514,6 +514,15 @@ public sealed class QuickShellWindow : Window
     private Control BuildExtractOrTestCard()
     {
         bool isQzip = CodecsAndVolumes.IsQZipContainerPath(_targetPath);
+        bool qzipNeedsPassphrase = false;
+        if (isQzip && File.Exists(_targetPath))
+        {
+            try
+            {
+                qzipNeedsPassphrase = CodecsAndVolumes.InspectQZipHeaderSlots(_targetPath).ContainsKey("argon2id");
+            }
+            catch { qzipNeedsPassphrase = true; }
+        }
         string parentDir = Path.GetDirectoryName(_targetPath) ?? ".";
         string stem = CodecsAndVolumes.GetCleanArchiveStemName(_targetPath);
 
@@ -613,7 +622,7 @@ public sealed class QuickShellWindow : Window
             stack.Children.Add(Field("Destination Folder", Txt(destDir, 11.5, FontWeight.Normal, _preset.TxtSecondary, mono: true)));
             if (isQzip) stack.Children.Add(Field("Overwrite Mode (7-Zip Standard)", overwriteCombo));
         }
-        if (isQzip) stack.Children.Add(Field("QZip Passphrase", passBox));
+        if (isQzip && qzipNeedsPassphrase) stack.Children.Add(Field("QZip Passphrase", passBox));
         stack.Children.Add(opProgTrack);
         stack.Children.Add(status);
         stack.Children.Add(BtnRow(closeBtn, goBtn));

@@ -1441,7 +1441,7 @@ public static class CodecsAndVolumes
             try
             {
                 result = CreatePqc7zArchive(effectiveInputs, outFull, codec, level, mergedSecOpts, splitSizeBytes, createParity);
-                if (opts7z.VerifyAfterCreation && mergedSecOpts.RecipientKemPub is null && (!string.IsNullOrEmpty(mergedSecOpts.Passphrase) || mergedSecOpts.HardwareKemPub is not null))
+                if (opts7z.VerifyAfterCreation && mergedSecOpts.RecipientKemPub is null)
                 {
                     _ = TestArchiveIntegrity(outFull, mergedSecOpts.Passphrase, recipientKemPriv: null);
                 }
@@ -2054,6 +2054,8 @@ public static class CodecsAndVolumes
             trustedSignerPub: trustedSignerPub,
             requireSignature: trustedSignerPub is not null,
             listOnly: true);
+        bool isEncryptedContainer = !(res.SecurityAudit["slots_used"]?.AsArray()
+            .Any(n => string.Equals(n?.GetValue<string>(), "unencrypted_compress_only", StringComparison.Ordinal)) == true);
         var items = new List<ArchiveListingItem>();
         foreach (var node in res.Manifest["files"]?.AsArray() ?? [])
         {
@@ -2067,7 +2069,7 @@ public static class CodecsAndVolumes
                 JsonInt64(fo["size"]),
                 mt,
                 b3.Length >= 16 ? b3[..16] : b3,
-                true));
+                isEncryptedContainer));
         }
         return items;
     }
