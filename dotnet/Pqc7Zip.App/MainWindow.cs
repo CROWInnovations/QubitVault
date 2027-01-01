@@ -15,7 +15,7 @@ using AvPath = Avalonia.Controls.Shapes.Path;
 namespace Pqc7Zip.App;
 
 /// <summary>
-/// Qubit Vault 2.3.5 Native Cross-Platform Desktop Interface (Windows & Linux).
+/// Qubit Vault 2.3.6 Native Cross-Platform Desktop Interface (Windows & Linux).
 /// - Full-width spacious pages with flush hairline sections (NO cramped 400 px right sidebar, NO bulky boxes).
 /// - ZERO default directory pre-loaded on startup; targets are chosen explicitly via "Select Directory..."
 ///   or "Select File(s)..." buttons (or drag-and-drop / Explorer right-click) and displayed in a structured
@@ -953,22 +953,33 @@ public sealed class MainWindow : Window
     {
         string? pw = await PromptPassphraseIfNeededAsync(archivePath, $"Unlock {Path.GetFileName(archivePath)}");
         if (pw == "__CANCELLED__") return;
-        try
+        var recKey = FindMatchingRecipientPrivateKey();
+
+        var (ok, loaded, _) = await StepDialogs.RunWithProgressModalAsync(
+            this,
+            _preset,
+            _settings,
+            $"Loading {Path.GetFileName(archivePath)}…",
+            "Archive Loaded",
+            "Cannot Browse Archive",
+            entries => $"Archive: {archivePath}\nEntries loaded: {entries.Count:N0}",
+            () => Task.Run(() =>
+            {
+                OperationProgressContext.Report(25, $"Authenticating & reading manifest from {Path.GetFileName(archivePath)}…");
+                var list = CodecsAndVolumes.ListArchiveEntriesUniversal(archivePath, pw, recKey).ToList();
+                OperationProgressContext.Report(95, $"Loaded {list.Count:N0} entries.");
+                return list;
+            }),
+            SetFooterStatus);
+
+        if (ok && loaded is not null)
         {
-            SetFooterStatus($"Loading entries from {Path.GetFileName(archivePath)}…");
-            var recKey = FindMatchingRecipientPrivateKey();
-            var loaded = await Task.Run(() => CodecsAndVolumes.ListArchiveEntriesUniversal(archivePath, pw, recKey).ToList());
             _browsedArchiveEntries = loaded;
             _browsingArchivePath = archivePath;
             _browsingArchivePassphraseInMem = pw;
             _selectedArchiveEntryPaths.Clear();
             SetFooterStatus($"Loaded {_browsedArchiveEntries.Count} entries from {Path.GetFileName(archivePath)}.");
             RebuildUi();
-        }
-        catch (Exception ex)
-        {
-            SetFooterStatus($"Browse error: {ex.Message}");
-            await StepDialogs.ConfirmAsync(this, _preset, _settings, "Cannot browse archive", ex.Message, "Close");
         }
     }
 
@@ -1324,8 +1335,8 @@ public sealed class MainWindow : Window
     {
         if (_selectedTargets.Count == 0)
         {
-            await StepDialogs.ConfirmAsync(this, _preset, _settings, "No directory or files selected",
-                "Click '+ Select Directory…' or '+ Select File(s)…' at the top right to choose what you want to archive.", "OK");
+            await StepDialogs.ShowAlertAsync(this, _preset, _settings, "No directory or files selected",
+                "Click '+ Add' on the toolbar or '+ Select Directory…' / '+ Select File(s)…' / 'Enter Path…' at the top right to choose what you want to archive.", "OK");
             return;
         }
 
@@ -1371,47 +1382,65 @@ public sealed class MainWindow : Window
                 if (!string.IsNullOrEmpty(_draftSignatureKeyId))
                     sigPriv = LoadKeyJson(_draftSignatureKeyId, ".priv.json");
             }
-
-            var targetPaths = _selectedTargets.Select(t => t.FullPath).ToList();
-            string method = _draftMethod;
-            int level = int.Parse(_draftLevel);
-            var secOpts = new ArchiveSecurityOptions
-            {
-                AeadProfile = _draftCipher,
-                Passphrase = passphrase,
-                Argon2MemoryKiB = int.Parse(_draftKdf),
-                RecipientKemPub = recPub,
-                SignerPriv = sigPriv,
-                HardwareKemPub = hwPub,
-            };
-            var classicOpts = new Classic7ZipOptions
-            {
-                ArchiveFormat = _draftFormat,
-                UpdateMode = Enum.Parse<ArchiveUpdateMode>(_draftUpdate),
-                DictionarySizeMb = int.Parse(_draftDict),
-                WordSize = int.Parse(_draftWord),
-                SolidBlockMode = _draftSolid,
-                CpuThreads = int.Parse(_draftThreads),
-                EncryptFileNames = _draftEncryptNames,
-                VerifyAfterCreation = _draftTestAfterCreate,
-                CreateSfx = _draftFormat == "7z" && _draftSfx,
-                DeleteSourceAfterArchiving = _draftDeleteSource,
-            };
-            long splitBytes = long.Parse(_draftSplit) * 1024L * 1024L;
-            bool makeParity = _draftParity;
-
-            SetFooterStatus($"Streaming & sealing {Path.GetFileName(outPath)} (64-bit disk streaming · no size limit)…");
-            var res = await Task.Run(() => CodecsAndVolumes.CreateArchiveWith7ZipOptions(
-                targetPaths, outPath, method, level, secOpts, classicOpts, splitBytes, makeParity));
-
-            SetFooterStatus($"Created {Path.GetFileName(res.Parts[0])} · {res.FileCount} file(s) · {FormatHumanBytes(res.TotalEncryptedBytes)}");
-            await StepDialogs.ConfirmAsync(this, _preset, _settings, "Archive sealed & verified",
-                $"Created {res.Parts[0]}\nFiles packed: {res.FileCount:N0} ({FormatHumanBytes(res.TotalEncryptedBytes)})\nBLAKE3-256: {res.ContainerDigests.Blake3[..24]}…", "Done");
         }
         catch (Exception ex)
         {
             SetFooterStatus($"Archive error: {ex.Message}");
-            await StepDialogs.ConfirmAsync(this, _preset, _settings, "Archive creation failed", ex.Message, "Close");
+            await StepDialogs.ShowAlertAsync(this, _preset, _settings, "Archive creation failed", ex.Message, "Close", isError: true);
+            return;
+        }
+
+        var targetPaths = _selectedTargets.Select(t => t.FullPath).ToList();
+        string method = _draftMethod;
+        int level = int.Parse(_draftLevel);
+        var secOpts = new ArchiveSecurityOptions
+        {
+            AeadProfile = _draftCipher,
+            Passphrase = passphrase,
+            Argon2MemoryKiB = int.Parse(_draftKdf),
+            RecipientKemPub = recPub,
+            SignerPriv = sigPriv,
+            HardwareKemPub = hwPub,
+        };
+        var classicOpts = new Classic7ZipOptions
+        {
+            ArchiveFormat = _draftFormat,
+            UpdateMode = Enum.Parse<ArchiveUpdateMode>(_draftUpdate),
+            DictionarySizeMb = int.Parse(_draftDict),
+            WordSize = int.Parse(_draftWord),
+            SolidBlockMode = _draftSolid,
+            CpuThreads = int.Parse(_draftThreads),
+            EncryptFileNames = _draftEncryptNames,
+            VerifyAfterCreation = _draftTestAfterCreate,
+            CreateSfx = _draftFormat == "7z" && _draftSfx,
+            DeleteSourceAfterArchiving = _draftDeleteSource,
+        };
+        long splitBytes = long.Parse(_draftSplit) * 1024L * 1024L;
+        bool makeParity = _draftParity;
+
+        var (ok, res, _) = await StepDialogs.RunWithProgressModalAsync(
+            this,
+            _preset,
+            _settings,
+            $"Creating {Path.GetFileName(outPath)}…",
+            "Archive Sealed & Verified",
+            "Archive Creation Failed",
+            r => $"Output Archive : {r.Parts[0]}" +
+                 (r.Parts.Count > 1 ? $" ({r.Parts.Count} split volumes)" : "") + "\n" +
+                 $"Files Packed   : {r.FileCount:N0} file(s)\n" +
+                 $"Input Size     : {FormatHumanBytes(r.UncompressedBytes)}\n" +
+                 $"Archive Size   : {FormatHumanBytes(r.TotalEncryptedBytes)} ({r.Codec})\n" +
+                 $"BLAKE3-256     : {r.ContainerDigests.Blake3}\n" +
+                 $"SHA-384        : {r.ContainerDigests.Sha384[..36]}…" +
+                 (r.ParityFile is not null ? $"\nParity (.par)  : {r.ParityFile}" : ""),
+            () => Task.Run(() => CodecsAndVolumes.CreateArchiveWith7ZipOptions(
+                targetPaths, outPath, method, level, secOpts, classicOpts, splitBytes, makeParity)),
+            SetFooterStatus);
+
+        if (ok && res is not null)
+        {
+            SetFooterStatus($"Created {Path.GetFileName(res.Parts[0])} · {res.FileCount} file(s) · {FormatHumanBytes(res.TotalEncryptedBytes)}");
+            RebuildUi();
         }
     }
 
@@ -1482,50 +1511,52 @@ public sealed class MainWindow : Window
         extractBtn.Click += async (_, _) =>
         {
             if (selArc is null) return;
+            string dest = string.IsNullOrWhiteSpace(_draftExtractDest)
+                ? Path.Combine(Path.GetDirectoryName(selArc) ?? ".", CodecsAndVolumes.GetCleanArchiveStemName(selArc))
+                : _draftExtractDest.Trim();
+
+            string? pw = await PromptPassphraseIfNeededAsync(selArc, "Unlock archive to extract");
+            if (pw == "__CANCELLED__") return;
+
+            var overwrite = _draftExtractCollision == "Ask"
+                ? ExtractOverwriteMode.OverwriteExisting
+                : Enum.Parse<ExtractOverwriteMode>(_draftExtractCollision);
+
+            if (_draftExtractCollision == "Ask" && Directory.Exists(dest) && Directory.EnumerateFiles(dest, "*", CodecsAndVolumes.SafeRecursiveEnumOpts).Any())
+            {
+                bool confirmOw = await StepDialogs.ConfirmAsync(this, _preset, _settings, "Overwrite existing files?",
+                    $"Destination '{dest}' already contains files. Overwrite colliding files?", "Extract & Overwrite");
+                if (!confirmOw) return;
+            }
+
+            extractBtn.IsEnabled = false;
             try
             {
-                string dest = string.IsNullOrWhiteSpace(_draftExtractDest)
-                    ? Path.Combine(Path.GetDirectoryName(selArc) ?? ".", CodecsAndVolumes.GetCleanArchiveStemName(selArc))
-                    : _draftExtractDest.Trim();
-
-                string? pw = await PromptPassphraseIfNeededAsync(selArc, "Unlock archive to extract");
-                if (pw == "__CANCELLED__") return;
-
-                var overwrite = _draftExtractCollision == "Ask"
-                    ? ExtractOverwriteMode.OverwriteExisting
-                    : Enum.Parse<ExtractOverwriteMode>(_draftExtractCollision);
-
-                if (_draftExtractCollision == "Ask" && Directory.Exists(dest) && Directory.EnumerateFiles(dest, "*", CodecsAndVolumes.SafeRecursiveEnumOpts).Any())
-                {
-                    bool ok = await StepDialogs.ConfirmAsync(this, _preset, _settings, "Overwrite existing files?",
-                        $"Destination '{dest}' already contains files. Overwrite colliding files?", "Extract & Overwrite");
-                    if (!ok) return;
-                }
-
-                extractBtn.IsEnabled = false;
-                SetFooterStatus($"Streaming & verifying {Path.GetFileName(selArc)}…");
                 var recKey = FindMatchingRecipientPrivateKey();
                 var pMode = Enum.Parse<ExtractPathMode>(_draftExtractPaths);
                 bool isQz = CodecsAndVolumes.IsQZipContainerPath(selArc);
 
-                int extractedCount = await Task.Run(() =>
-                {
-                    if (!isQz)
-                        return CodecsAndVolumes.ExtractLegacyArchiveCrossPlatform(selArc, dest).Count;
-                    JsonObject? hwPriv = null;
-                    try { (_, hwPriv) = CrossPlatformAuth.LoadThisDeviceUnsealedKemPrivate(); } catch { }
-                    return CodecsAndVolumes.ExtractArchiveWith7ZipOptions(
-                        selArc, dest, pw, recKey, hwPriv, pMode, overwrite).ExtractedFiles.Count;
-                });
+                var (ok, extractedCount, _) = await StepDialogs.RunWithProgressModalAsync(
+                    this,
+                    _preset,
+                    _settings,
+                    $"Extracting {Path.GetFileName(selArc)}…",
+                    "Extraction Complete",
+                    "Extraction Failed",
+                    cnt => $"Source Archive : {selArc}\nDestination    : {dest}\nFiles Extracted: {cnt:N0} verified file(s)",
+                    () => Task.Run(() =>
+                    {
+                        if (!isQz)
+                            return CodecsAndVolumes.ExtractLegacyArchiveCrossPlatform(selArc, dest).Count;
+                        JsonObject? hwPriv = null;
+                        try { (_, hwPriv) = CrossPlatformAuth.LoadThisDeviceUnsealedKemPrivate(); } catch { }
+                        return CodecsAndVolumes.ExtractArchiveWith7ZipOptions(
+                            selArc, dest, pw, recKey, hwPriv, pMode, overwrite).ExtractedFiles.Count;
+                    }),
+                    SetFooterStatus);
 
-                SetFooterStatus($"Extracted {extractedCount} file(s) -> {dest}");
-                await StepDialogs.ConfirmAsync(this, _preset, _settings, "Extraction complete",
-                    $"Verified and extracted {extractedCount:N0} file(s) into:\n{dest}", "Done");
-            }
-            catch (Exception ex)
-            {
-                SetFooterStatus($"Extraction error: {ex.Message}");
-                await StepDialogs.ConfirmAsync(this, _preset, _settings, "Extraction failed", ex.Message, "Close");
+                if (ok)
+                    SetFooterStatus($"Extracted {extractedCount} file(s) -> {dest}");
             }
             finally
             {
@@ -1566,24 +1597,33 @@ public sealed class MainWindow : Window
         testBtn.Click += async (_, _) =>
         {
             if (selArc is null) return;
-            try
+            string? pw = await PromptPassphraseIfNeededAsync(selArc, "Unlock archive for integrity test");
+            if (pw == "__CANCELLED__") return;
+            testBtn.IsEnabled = false;
+            var recKey = FindMatchingRecipientPrivateKey();
+
+            var (ok, rep, err) = await StepDialogs.RunWithProgressModalAsync(
+                this,
+                _preset,
+                _settings,
+                $"Verifying {Path.GetFileName(selArc)}…",
+                "Cryptographic Integrity Verified",
+                "Integrity Verification Failed",
+                r => $"Archive : {selArc}\nResult  : {r.Summary}",
+                () => Task.Run(() => CodecsAndVolumes.TestArchiveIntegrity(selArc, pw, recKey)),
+                SetFooterStatus);
+
+            if (ok)
             {
-                string? pw = await PromptPassphraseIfNeededAsync(selArc, "Unlock archive for integrity test");
-                if (pw == "__CANCELLED__") return;
-                testBtn.IsEnabled = false;
-                SetFooterStatus($"Verifying cryptographic integrity of {Path.GetFileName(selArc)}…");
-                var recKey = FindMatchingRecipientPrivateKey();
-                var (_, _, summary) = await Task.Run(() => CodecsAndVolumes.TestArchiveIntegrity(selArc, pw, recKey));
-                _lastTestOutput = summary;
-                SetFooterStatus(summary);
-                RebuildUi();
+                _lastTestOutput = rep.Summary;
+                SetFooterStatus(rep.Summary);
             }
-            catch (Exception ex)
+            else if (err is not null)
             {
-                _lastTestOutput = $"Integrity verification FAILED:\n{ex.Message}";
+                _lastTestOutput = $"Integrity verification FAILED:\n{err.Message}";
                 SetFooterStatus("Integrity verification FAILED.");
-                RebuildUi();
             }
+            RebuildUi();
         };
         left.Children.Add(testBtn);
 
@@ -1711,35 +1751,43 @@ public sealed class MainWindow : Window
             {
                 if (_selectedArchiveEntryPaths.Count != 1)
                 {
-                    await StepDialogs.ConfirmAsync(this, _preset, _settings, "Select one entry to rename",
+                    await StepDialogs.ShowAlertAsync(this, _preset, _settings, "Select one entry to rename",
                         "Check exactly one archive entry in the list above before clicking Rename.", "OK");
                     return;
                 }
                 string oldRel = _selectedArchiveEntryPaths.First();
                 string? newRel = await StepDialogs.PromptTextAsync(this, _preset, _settings, "Rename entry", "New path inside archive", oldRel, "Rename");
                 if (string.IsNullOrWhiteSpace(newRel) || newRel == oldRel) return;
+
+                renBtn.IsEnabled = false;
                 try
                 {
-                    renBtn.IsEnabled = false;
                     string arcSnap = _browsingArchivePath;
                     string? pwSnap = _browsingArchivePassphraseInMem;
                     var recKey = FindMatchingRecipientPrivateKey();
-                    SetFooterStatus($"Renaming '{oldRel}' -> '{newRel}'…");
-                    var updated = await Task.Run(() =>
+                    var (ok, updated, _) = await StepDialogs.RunWithProgressModalAsync(
+                        this,
+                        _preset,
+                        _settings,
+                        $"Renaming Entry in {Path.GetFileName(arcSnap)}…",
+                        "Entry Renamed & Re-Sealed",
+                        "Rename Failed",
+                        list => $"Archive : {arcSnap}\nRenamed : '{oldRel}' -> '{newRel}'\nEntries : {list.Count:N0}",
+                        () => Task.Run(() =>
+                        {
+                            CodecsAndVolumes.RenameEntriesInArchive(arcSnap, [(oldRel, newRel)],
+                                new ArchiveSecurityOptions { Passphrase = pwSnap }, recKey);
+                            return CodecsAndVolumes.ListArchiveEntriesUniversal(arcSnap, pwSnap, recKey).ToList();
+                        }),
+                        SetFooterStatus);
+
+                    if (ok && updated is not null)
                     {
-                        CodecsAndVolumes.RenameEntriesInArchive(arcSnap, [(oldRel, newRel)],
-                            new ArchiveSecurityOptions { Passphrase = pwSnap }, recKey);
-                        return CodecsAndVolumes.ListArchiveEntriesUniversal(arcSnap, pwSnap, recKey).ToList();
-                    });
-                    _browsedArchiveEntries = updated;
-                    _selectedArchiveEntryPaths.Clear();
-                    SetFooterStatus($"Renamed '{oldRel}' -> '{newRel}'.");
-                    RebuildUi();
-                }
-                catch (Exception ex)
-                {
-                    SetFooterStatus(ex.Message);
-                    await StepDialogs.ConfirmAsync(this, _preset, _settings, "Rename failed", ex.Message, "Close");
+                        _browsedArchiveEntries = updated;
+                        _selectedArchiveEntryPaths.Clear();
+                        SetFooterStatus($"Renamed '{oldRel}' -> '{newRel}'.");
+                        RebuildUi();
+                    }
                 }
                 finally
                 {
@@ -1753,36 +1801,44 @@ public sealed class MainWindow : Window
             {
                 if (_selectedArchiveEntryPaths.Count == 0)
                 {
-                    await StepDialogs.ConfirmAsync(this, _preset, _settings, "No entries selected",
+                    await StepDialogs.ShowAlertAsync(this, _preset, _settings, "No entries selected",
                         "Check one or more archive entries in the list above before clicking Delete.", "OK");
                     return;
                 }
-                bool ok = await StepDialogs.ConfirmAsync(this, _preset, _settings, "Delete entries?",
+                bool confirmDel = await StepDialogs.ConfirmAsync(this, _preset, _settings, "Delete entries?",
                     $"Delete {_selectedArchiveEntryPaths.Count} selected entry/entries from {Path.GetFileName(_browsingArchivePath)}?", "Delete", destructive: true);
-                if (!ok) return;
+                if (!confirmDel) return;
+
+                delBtn.IsEnabled = false;
                 try
                 {
-                    delBtn.IsEnabled = false;
                     string arcSnap = _browsingArchivePath;
                     string? pwSnap = _browsingArchivePassphraseInMem;
                     var toDelete = _selectedArchiveEntryPaths.ToList();
                     var recKey = FindMatchingRecipientPrivateKey();
-                    SetFooterStatus($"Removing {toDelete.Count} entry/entries from {Path.GetFileName(arcSnap)}…");
-                    var updated = await Task.Run(() =>
+                    var (ok, updated, _) = await StepDialogs.RunWithProgressModalAsync(
+                        this,
+                        _preset,
+                        _settings,
+                        $"Updating {Path.GetFileName(arcSnap)}…",
+                        "Entries Deleted & Re-Sealed",
+                        "Delete Failed",
+                        list => $"Archive : {arcSnap}\nDeleted : {toDelete.Count:N0} entry/entries\nRemaining: {list.Count:N0}",
+                        () => Task.Run(() =>
+                        {
+                            CodecsAndVolumes.DeleteEntriesFromArchive(arcSnap, toDelete,
+                                new ArchiveSecurityOptions { Passphrase = pwSnap }, recKey);
+                            return CodecsAndVolumes.ListArchiveEntriesUniversal(arcSnap, pwSnap, recKey).ToList();
+                        }),
+                        SetFooterStatus);
+
+                    if (ok && updated is not null)
                     {
-                        CodecsAndVolumes.DeleteEntriesFromArchive(arcSnap, toDelete,
-                            new ArchiveSecurityOptions { Passphrase = pwSnap }, recKey);
-                        return CodecsAndVolumes.ListArchiveEntriesUniversal(arcSnap, pwSnap, recKey).ToList();
-                    });
-                    _browsedArchiveEntries = updated;
-                    _selectedArchiveEntryPaths.Clear();
-                    SetFooterStatus($"Deleted {toDelete.Count} entry/entries from {Path.GetFileName(arcSnap)}.");
-                    RebuildUi();
-                }
-                catch (Exception ex)
-                {
-                    SetFooterStatus(ex.Message);
-                    await StepDialogs.ConfirmAsync(this, _preset, _settings, "Delete failed", ex.Message, "Close");
+                        _browsedArchiveEntries = updated;
+                        _selectedArchiveEntryPaths.Clear();
+                        SetFooterStatus($"Deleted {toDelete.Count} entry/entries from {Path.GetFileName(arcSnap)}.");
+                        RebuildUi();
+                    }
                 }
                 finally
                 {
@@ -1829,40 +1885,51 @@ public sealed class MainWindow : Window
             runBtn.IsEnabled = false;
             string algo = _draftHashAlgo;
             var targetsSnap = _selectedTargets.ToList();
-            SetFooterStatus("Computing streaming cryptographic digests…");
-            _lastChecksumOutput = await Task.Run(() =>
-            {
-                var sb = new StringBuilder();
-                foreach (var t in targetsSnap)
+
+            var (ok, outputText, _) = await StepDialogs.RunWithProgressModalAsync(
+                this,
+                _preset,
+                _settings,
+                "Computing Post-Quantum Digests…",
+                "Cryptographic Digests Computed",
+                "Checksum Error",
+                txt => txt,
+                () => Task.Run(() =>
                 {
-                    if (!t.IsDirectory && File.Exists(t.FullPath))
+                    var sb = new StringBuilder();
+                    var allFiles = new List<(string DisplayName, string FullPath)>();
+                    foreach (var t in targetsSnap)
                     {
-                        var rep = CodecsAndVolumes.ComputeFileChecksums(t.FullPath);
-                        sb.AppendLine($"{Path.GetFileName(t.FullPath)} ({rep.SizeBytes:N0} B)");
+                        if (!t.IsDirectory && File.Exists(t.FullPath))
+                            allFiles.Add((Path.GetFileName(t.FullPath), t.FullPath));
+                        else if (t.IsDirectory && Directory.Exists(t.FullPath))
+                        {
+                            foreach (string f in Directory.EnumerateFiles(t.FullPath, "*", CodecsAndVolumes.SafeRecursiveEnumOpts).OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
+                                allFiles.Add(($"{Path.GetFileName(t.FullPath)}/{Path.GetRelativePath(t.FullPath, f).Replace('\\', '/')}", f));
+                        }
+                    }
+
+                    for (int i = 0; i < allFiles.Count; i++)
+                    {
+                        var (disp, fp) = allFiles[i];
+                        OperationProgressContext.Report(5 + (i * 90) / Math.Max(1, allFiles.Count), $"Hashing ({i + 1}/{allFiles.Count}): {disp}");
+                        var rep = CodecsAndVolumes.ComputeFileChecksums(fp);
+                        sb.AppendLine($"{disp} ({rep.SizeBytes:N0} B)");
                         if (algo is "ALL" or "BLAKE3") sb.AppendLine($"  BLAKE3-256 : {rep.Blake3Hex}");
                         if (algo is "ALL" or "SHA384") sb.AppendLine($"  SHA-384    : {rep.Sha384Hex}");
                         if (algo == "SHA512")          sb.AppendLine($"  SHA-512    : {rep.Sha512Hex}");
                         if (algo == "SHA256")          sb.AppendLine($"  SHA-256    : {rep.Sha256Hex}");
                         if (algo is "ALL" or "CRC32")  sb.AppendLine($"  CRC-32     : {rep.Crc32Hex}");
                     }
-                    else if (t.IsDirectory && Directory.Exists(t.FullPath))
-                    {
-                        foreach (string f in Directory.EnumerateFiles(t.FullPath, "*", CodecsAndVolumes.SafeRecursiveEnumOpts).OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
-                        {
-                            var rep = CodecsAndVolumes.ComputeFileChecksums(f);
-                            string rel = Path.GetRelativePath(t.FullPath, f).Replace('\\', '/');
-                            sb.AppendLine($"{Path.GetFileName(t.FullPath)}/{rel} ({rep.SizeBytes:N0} B)");
-                            if (algo is "ALL" or "BLAKE3") sb.AppendLine($"  BLAKE3-256 : {rep.Blake3Hex}");
-                            if (algo is "ALL" or "SHA384") sb.AppendLine($"  SHA-384    : {rep.Sha384Hex}");
-                            if (algo == "SHA512")          sb.AppendLine($"  SHA-512    : {rep.Sha512Hex}");
-                            if (algo == "SHA256")          sb.AppendLine($"  SHA-256    : {rep.Sha256Hex}");
-                            if (algo is "ALL" or "CRC32")  sb.AppendLine($"  CRC-32     : {rep.Crc32Hex}");
-                        }
-                    }
-                }
-                return sb.Length > 0 ? sb.ToString().TrimEnd() : "No regular files found in selection.";
-            });
-            SetFooterStatus("Computed cryptographic digests.");
+                    return sb.Length > 0 ? sb.ToString().TrimEnd() : "No regular files found in selection.";
+                }),
+                SetFooterStatus);
+
+            if (ok && outputText is not null)
+            {
+                _lastChecksumOutput = outputText;
+                SetFooterStatus("Computed cryptographic digests.");
+            }
             RebuildUi();
         };
         left.Children.Add(runBtn);
@@ -2151,33 +2218,41 @@ public sealed class MainWindow : Window
                     if (string.IsNullOrEmpty(vaultSeed)) return;
                     var creds = await StepDialogs.PromptUsbVaultUnlockAsync(this, _preset, _settings, posture);
                     if (creds is null) return;
-                    try
-                    {
-                        unlockBtn.IsEnabled = false;
-                        SetFooterStatus($"Unsealing {posture.VaultLabel}…");
-                        var (dek, info, listed) = await Task.Run(() =>
+
+                    unlockBtn.IsEnabled = false;
+                    var (ok, unlockedRes, _) = await StepDialogs.RunWithProgressModalAsync(
+                        this,
+                        _preset,
+                        _settings,
+                        $"Unsealing {posture.VaultLabel}…",
+                        "USB Vault Unlocked",
+                        "USB Vault Authentication Failed",
+                        u => $"Vault Label : {posture.VaultLabel}\nTopology    : {u.Info["member_count"]}-Drive Quantum RAID-0 (Epoch #{u.Info["pfs_ratchet_epoch"]})\nFiles Ready : {u.Listed.Count:N0} encrypted file(s)",
+                        () => Task.Run(() =>
                         {
                             var (d, inf) = UsbVaultEngine.AuthenticateUsbVault(
                                 vaultSeed, creds.Passphrase, creds.TotpCode, creds.SsoSubject, extraSearchRoots: extraSearchRoots);
+                            OperationProgressContext.Report(85, "Reading & verifying encrypted RAID-0 index…");
                             var fl = UsbVaultEngine.VaultListFiles(vaultSeed, d, extraSearchRoots).ToList();
-                            return (d, inf, fl);
-                        });
+                            return (Dek: d, Info: inf, Listed: fl);
+                        }),
+                        SetFooterStatus);
+
+                    if (ok)
+                    {
                         _openUsbVaultSeedRoot = vaultSeed;
-                        _openUsbVaultArrayUuid = info["array_uuid"]?.GetValue<string>() ?? posture.ArrayUuid;
-                        _openUsbVaultMemberCount = info["member_count"]?.GetValue<int>() ?? posture.MemberCount;
-                        _openUsbVaultDek = dek;
-                        _openUsbVaultEpoch = info["pfs_ratchet_epoch"]?.GetValue<int>() ?? 1;
-                        _openUsbVaultFiles = listed;
+                        _openUsbVaultArrayUuid = unlockedRes.Info["array_uuid"]?.GetValue<string>() ?? posture.ArrayUuid;
+                        _openUsbVaultMemberCount = unlockedRes.Info["member_count"]?.GetValue<int>() ?? posture.MemberCount;
+                        _openUsbVaultDek = unlockedRes.Dek;
+                        _openUsbVaultEpoch = unlockedRes.Info["pfs_ratchet_epoch"]?.GetValue<int>() ?? 1;
+                        _openUsbVaultFiles = unlockedRes.Listed;
                         SetFooterStatus($"Unlocked {posture.VaultLabel} ({_openUsbVaultFiles.Count} encrypted file(s)).");
-                        RebuildUi();
                     }
-                    catch (Exception ex)
+                    else
                     {
                         RefreshDetectedUsbDrives();
-                        SetFooterStatus($"USB Vault authentication failed: {ex.Message}");
-                        RebuildUi();
-                        await StepDialogs.ConfirmAsync(this, _preset, _settings, "USB Vault authentication failed", ex.Message, "Close");
                     }
+                    RebuildUi();
                 };
                 left.Children.Add(unlockBtn);
             }
@@ -2200,21 +2275,33 @@ public sealed class MainWindow : Window
                         string seedSnap = _openUsbVaultSeedRoot;
                         byte[] dekSnap = _openUsbVaultDek;
                         var pathsList = pickedPaths.ToList();
-                        SetFooterStatus($"Streaming & striping {pathsList.Count} item(s) across {posture.MemberCount} USB drive(s)…");
-                        var (added, listed) = await Task.Run(() =>
+
+                        var (ok, storeRes, _) = await StepDialogs.RunWithProgressModalAsync(
+                            this,
+                            _preset,
+                            _settings,
+                            $"Striping Files Across {posture.MemberCount} USB Drive(s)…",
+                            "Files Encrypted into USB Vault",
+                            "USB Vault Store Failed",
+                            r => $"Vault Label  : {posture.VaultLabel}\nRAID-0 Drives: {posture.MemberCount}\nVault Files  : {r.Listed.Count:N0} total encrypted file(s)",
+                            () => Task.Run(() =>
+                            {
+                                int a = UsbVaultEngine.VaultStoreFiles(seedSnap, dekSnap, pathsList, extraSearchRoots);
+                                var fl = UsbVaultEngine.VaultListFiles(seedSnap, dekSnap, extraSearchRoots).ToList();
+                                return (Added: a, Listed: fl);
+                            }),
+                            SetFooterStatus);
+
+                        if (ok)
                         {
-                            int a = UsbVaultEngine.VaultStoreFiles(seedSnap, dekSnap, pathsList, extraSearchRoots);
-                            var fl = UsbVaultEngine.VaultListFiles(seedSnap, dekSnap, extraSearchRoots).ToList();
-                            return (a, fl);
-                        });
-                        _openUsbVaultFiles = listed;
-                        SetFooterStatus($"Encrypted and striped {added} file(s) across {posture.MemberCount} USB drive(s).");
-                        RebuildUi();
-                    }
-                    catch (Exception ex)
-                    {
-                        addVaultFilesBtn.IsEnabled = true;
-                        await StepDialogs.ConfirmAsync(this, _preset, _settings, "Store failed", ex.Message, "Close");
+                            _openUsbVaultFiles = storeRes.Listed;
+                            SetFooterStatus($"Encrypted and striped {storeRes.Added} file(s) across {posture.MemberCount} USB drive(s).");
+                            RebuildUi();
+                        }
+                        else
+                        {
+                            addVaultFilesBtn.IsEnabled = true;
+                        }
                     }
                     finally
                     {
@@ -2235,13 +2322,20 @@ public sealed class MainWindow : Window
                         extractVaultBtn.IsEnabled = false;
                         string seedSnap = _openUsbVaultSeedRoot;
                         byte[] dekSnap = _openUsbVaultDek;
-                        SetFooterStatus($"Reassembling & verifying RAID-0 stripes from {posture.VaultLabel}…");
-                        var extracted = await Task.Run(() => UsbVaultEngine.VaultExtractFiles(seedSnap, dekSnap, destPath, extraSearchRoots: extraSearchRoots));
-                        SetFooterStatus($"Extracted {extracted.Count} file(s) from {posture.VaultLabel}.");
-                    }
-                    catch (Exception ex)
-                    {
-                        await StepDialogs.ConfirmAsync(this, _preset, _settings, "Extract failed", ex.Message, "Close");
+
+                        var (ok, extracted, _) = await StepDialogs.RunWithProgressModalAsync(
+                            this,
+                            _preset,
+                            _settings,
+                            $"Decrypting Stripes from {posture.VaultLabel}…",
+                            "USB Vault Extraction Complete",
+                            "USB Vault Extraction Failed",
+                            list => $"Vault Label    : {posture.VaultLabel}\nDestination    : {destPath}\nFiles Extracted: {list.Count:N0} verified file(s)",
+                            () => Task.Run(() => UsbVaultEngine.VaultExtractFiles(seedSnap, dekSnap, destPath, extraSearchRoots: extraSearchRoots)),
+                            SetFooterStatus);
+
+                        if (ok && extracted is not null)
+                            SetFooterStatus($"Extracted {extracted.Count} file(s) from {posture.VaultLabel}.");
                     }
                     finally
                     {
@@ -2400,36 +2494,43 @@ public sealed class MainWindow : Window
                 previewCfg);
             if (approval is null) return;
 
-            try
+            LockOpenUsbVaultSession(rebuild: false);
+            var finalCfg = previewCfg with
             {
-                LockOpenUsbVaultSession(rebuild: false);
-                var finalCfg = previewCfg with
+                Passphrase = approval.Passphrase,
+                DuressPassphrase = approval.DuressPassphrase,
+                SelfDestruct = previewCfg.SelfDestruct with
                 {
-                    Passphrase = approval.Passphrase,
-                    DuressPassphrase = approval.DuressPassphrase,
-                    SelfDestruct = previewCfg.SelfDestruct with
-                    {
-                        DuressPasswordEnabled = !string.IsNullOrEmpty(approval.DuressPassphrase),
-                    },
-                };
-                initBtn.IsEnabled = false;
-                SetFooterStatus($"Initializing {selectedForInit.Count}-drive encrypted USB vault '{finalCfg.VaultLabel}'…");
-                var rootsToInit = selectedForInit.Select(d => d.Root).ToList();
-                var info = await Task.Run(() => UsbVaultEngine.InitializeUsbPqcVault(rootsToInit, finalCfg));
-                RefreshDetectedUsbDrives();
-                string totpNote = info["totp_secret_base32"]?.GetValue<string>() is { Length: > 0 } sec
-                    ? $"\n\nSave your 2FA Authenticator Secret:\n{sec}"
-                    : "";
+                    DuressPasswordEnabled = !string.IsNullOrEmpty(approval.DuressPassphrase),
+                },
+            };
+            initBtn.IsEnabled = false;
+            var rootsToInit = selectedForInit.Select(d => d.Root).ToList();
+
+            var (ok, info, _) = await StepDialogs.RunWithProgressModalAsync(
+                this,
+                _preset,
+                _settings,
+                $"Initializing {selectedForInit.Count}-Drive USB Vault…",
+                "USB Vault Initialized",
+                "USB Vault Setup Failed",
+                inf =>
+                {
+                    string totpNote = inf["totp_secret_base32"]?.GetValue<string>() is { Length: > 0 } sec
+                        ? $"\n2FA Secret  : {sec} (save in your Authenticator app)"
+                        : "";
+                    return $"Vault Label : {finalCfg.VaultLabel}\n" +
+                           $"Array UUID  : {inf["array_uuid"]}\n" +
+                           $"RAID-0 Mode : {selectedForInit.Count}-of-{selectedForInit.Count} USB drive(s) required\n" +
+                           $"Drives      : {string.Join(", ", rootsToInit)}{totpNote}";
+                },
+                () => Task.Run(() => UsbVaultEngine.InitializeUsbPqcVault(rootsToInit, finalCfg)),
+                SetFooterStatus);
+
+            RefreshDetectedUsbDrives();
+            if (ok)
                 SetFooterStatus($"Initialized {selectedForInit.Count}-drive encrypted USB vault '{finalCfg.VaultLabel}'.");
-                RebuildUi();
-                await StepDialogs.ConfirmAsync(this, _preset, _settings, "USB Vault Initialized",
-                    $"Created {selectedForInit.Count}-of-{selectedForInit.Count} Post-Quantum USB Vault '{finalCfg.VaultLabel}'.{totpNote}", "Done");
-            }
-            catch (Exception ex)
-            {
-                SetFooterStatus($"USB Vault initialization failed: {ex.Message}");
-                await StepDialogs.ConfirmAsync(this, _preset, _settings, "USB Vault setup failed", ex.Message, "Close");
-            }
+            RebuildUi();
         };
         right.Children.Add(initBtn);
 
@@ -2498,25 +2599,45 @@ public sealed class MainWindow : Window
 
         var genBtn = MakePrimaryButton("Generate NIST PQC Keypair");
         genBtn.Margin = new Thickness(0, 8, 0, 0);
-        genBtn.Click += (_, _) =>
+        genBtn.Click += async (_, _) =>
         {
-            try
+            genBtn.IsEnabled = false;
+            string purposeSnap = _draftKeyPurpose;
+            string profSnap = _draftKeyProfile;
+            string lblSnap = _draftKeyLabel ?? "key";
+
+            var (ok, kid, _) = await StepDialogs.RunWithProgressModalAsync(
+                this,
+                _preset,
+                _settings,
+                $"Generating {profSnap} Keypair…",
+                "Post-Quantum Keypair Generated",
+                "Key Generation Failed",
+                id => $"Key ID      : {id}\nPurpose     : {(purposeSnap == "KEM" ? "Recipient Encryption (FIPS 203 KEM)" : "Digital Signature (FIPS 204/205)")}\nProfile     : {profSnap}\nPublic Key  : {Path.Combine(_keyringDir, id + ".pub.json")}\nPrivate Key : {Path.Combine(_keyringDir, id + ".priv.json")}",
+                () => Task.Run(() =>
+                {
+                    OperationProgressContext.Report(25, $"Sampling conditioned NIST SP 800-90A DRBG seed for {profSnap}…");
+                    string cleanLbl = new string(lblSnap.Where(c => char.IsLetterOrDigit(c) || c is '-' or '_').Take(24).ToArray());
+                    if (string.IsNullOrEmpty(cleanLbl)) cleanLbl = "key";
+                    var (pub, priv) = purposeSnap == "KEM"
+                        ? CryptoEngine.GenerateHybridKemKeypair(profSnap)
+                        : CryptoEngine.GenerateSignatureKeypair(profSnap);
+                    string id = $"{cleanLbl}-{pub["key_id"]!.GetValue<string>()[..8]}";
+                    pub["key_id"] = id; priv["key_id"] = id;
+                    OperationProgressContext.Report(85, "Saving public & private keypair atomically to local keyring…");
+                    CodecsAndVolumes.AtomicWrite(Path.Combine(_keyringDir, $"{id}.pub.json"), CryptoEngine.CanonicalJsonBytes(pub));
+                    CodecsAndVolumes.AtomicWrite(Path.Combine(_keyringDir, $"{id}.priv.json"), CryptoEngine.CanonicalJsonBytes(priv));
+                    return id;
+                }),
+                SetFooterStatus);
+
+            if (ok && kid is not null)
             {
-                string cleanLbl = new string((_draftKeyLabel ?? "key").Where(c => char.IsLetterOrDigit(c) || c is '-' or '_').Take(24).ToArray());
-                if (string.IsNullOrEmpty(cleanLbl)) cleanLbl = "key";
-                var (pub, priv) = _draftKeyPurpose == "KEM"
-                    ? CryptoEngine.GenerateHybridKemKeypair(_draftKeyProfile)
-                    : CryptoEngine.GenerateSignatureKeypair(_draftKeyProfile);
-                string kid = $"{cleanLbl}-{pub["key_id"]!.GetValue<string>()[..8]}";
-                pub["key_id"] = kid; priv["key_id"] = kid;
-                CodecsAndVolumes.AtomicWrite(Path.Combine(_keyringDir, $"{kid}.pub.json"), CryptoEngine.CanonicalJsonBytes(pub));
-                CodecsAndVolumes.AtomicWrite(Path.Combine(_keyringDir, $"{kid}.priv.json"), CryptoEngine.CanonicalJsonBytes(priv));
-                if (_draftKeyPurpose == "KEM") _draftRecipientKeyId = kid;
+                if (purposeSnap == "KEM") _draftRecipientKeyId = kid;
                 else _draftSignatureKeyId = kid;
-                SetFooterStatus($"Generated {_draftKeyProfile} keypair '{kid}'.");
-                RebuildUi();
+                SetFooterStatus($"Generated {profSnap} keypair '{kid}'.");
             }
-            catch (Exception ex) { SetFooterStatus($"Key generation error: {ex.Message}"); }
+            RebuildUi();
         };
         left.Children.Add(genBtn);
 
@@ -2524,18 +2645,25 @@ public sealed class MainWindow : Window
         importBtn.Click += async (_, _) =>
         {
             var r = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions { AllowMultiple = false, Title = "Import Public Key" });
-            if (r.Count == 0) return;
+            if (r.Count == 0 || StepDialogs.ResolveStorageLocalPath(r[0]) is not { Length: > 0 } keyPath) return;
             try
             {
-                var obj = JsonNode.Parse(File.ReadAllText(r[0].Path.LocalPath))?.AsObject() ?? throw new ArgumentException("Invalid key JSON.");
+                var obj = JsonNode.Parse(File.ReadAllText(keyPath))?.AsObject() ?? throw new ArgumentException("Invalid key JSON.");
                 string kid = obj["key_id"]?.GetValue<string>() ?? Path.GetFileNameWithoutExtension(r[0].Name);
                 string cleanKid = new string(kid.Where(ch => char.IsLetterOrDigit(ch) || ch is '-' or '_').Take(48).ToArray());
                 obj["key_id"] = cleanKid;
-                CodecsAndVolumes.AtomicWrite(Path.Combine(_keyringDir, $"{cleanKid}.pub.json"), CryptoEngine.CanonicalJsonBytes(obj));
+                string dstPath = Path.Combine(_keyringDir, $"{cleanKid}.pub.json");
+                CodecsAndVolumes.AtomicWrite(dstPath, CryptoEngine.CanonicalJsonBytes(obj));
                 SetFooterStatus($"Imported public key '{cleanKid}'.");
                 RebuildUi();
+                await StepDialogs.ShowAlertAsync(this, _preset, _settings, "Public Key Imported",
+                    $"Imported key '{cleanKid}' into keyring:\n{dstPath}", "Done");
             }
-            catch (Exception ex) { SetFooterStatus($"Import failed: {ex.Message}"); }
+            catch (Exception ex)
+            {
+                SetFooterStatus($"Import failed: {ex.Message}");
+                await StepDialogs.ShowAlertAsync(this, _preset, _settings, "Key import failed", ex.Message, "Close", isError: true);
+            }
         };
         left.Children.Add(importBtn);
 
@@ -2571,16 +2699,31 @@ public sealed class MainWindow : Window
         benchBtn.Click += async (_, _) =>
         {
             benchBtn.IsEnabled = false;
-            SetFooterStatus("Running multi-core PQC & ZSTD benchmark…");
-            var rep = await Task.Run(CodecsAndVolumes.RunRealSystemBenchmark);
-            _lastToolOutput =
-                $"QUBIT VAULT Benchmark ({rep.CpuLogicalCores} Logical CPU Cores)\n" +
-                $"• ZSTD Compression         : {rep.ZstdCompressMBps,8:F1} MB/s\n" +
-                $"• ZSTD Decompression       : {rep.ZstdDecompressMBps,8:F1} MB/s\n" +
-                $"• Cascade 256-Bit AEAD     : {rep.Aes256GcmCascadeMBps,8:F1} MB/s\n" +
-                $"• FIPS 203 ML-KEM-1024     : {rep.MlKem1024OpsPerSec,8:F0} ops/sec\n" +
-                $"• FIPS 204 ML-DSA-87       : {rep.MlDsa87OpsPerSec,8:F0} ops/sec";
-            SetFooterStatus($"Benchmark complete · ZSTD {rep.ZstdCompressMBps:F0} MB/s · Cascade AEAD {rep.Aes256GcmCascadeMBps:F0} MB/s");
+            var (ok, outTxt, _) = await StepDialogs.RunWithProgressModalAsync(
+                this,
+                _preset,
+                _settings,
+                "Running Multi-Core PQC & ZSTD Benchmark…",
+                "Benchmark Complete",
+                "Benchmark Failed",
+                txt => txt,
+                () => Task.Run(() =>
+                {
+                    OperationProgressContext.Report(25, "Measuring ZSTD compression, Cascade AEAD, FIPS 203 ML-KEM-1024 & FIPS 204 ML-DSA-87…");
+                    var rep = CodecsAndVolumes.RunRealSystemBenchmark();
+                    OperationProgressContext.Report(95, "Formatting benchmark throughput report…");
+                    return (Report: rep, Text:
+                        $"QUBIT VAULT Benchmark ({rep.CpuLogicalCores} Logical CPU Cores)\n" +
+                        $"• ZSTD Compression         : {rep.ZstdCompressMBps,8:F1} MB/s\n" +
+                        $"• ZSTD Decompression       : {rep.ZstdDecompressMBps,8:F1} MB/s\n" +
+                        $"• Cascade 256-Bit AEAD     : {rep.Aes256GcmCascadeMBps,8:F1} MB/s\n" +
+                        $"• FIPS 203 ML-KEM-1024     : {rep.MlKem1024OpsPerSec,8:F0} ops/sec\n" +
+                        $"• FIPS 204 ML-DSA-87       : {rep.MlDsa87OpsPerSec,8:F0} ops/sec");
+                }).ContinueWith(t => t.GetAwaiter().GetResult().Text),
+                SetFooterStatus);
+
+            if (ok && outTxt is not null)
+                _lastToolOutput = outTxt;
             RebuildUi();
         };
         left.Children.Add(benchBtn);
@@ -2589,30 +2732,39 @@ public sealed class MainWindow : Window
         repairBtn.Click += async (_, _) =>
         {
             var picked = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions { AllowMultiple = false, Title = "Select Archive or .par File" });
-            if (picked.Count == 0) return;
-            string target = picked[0].Path.LocalPath;
+            if (picked.Count == 0 || StepDialogs.ResolveStorageLocalPath(picked[0]) is not { Length: > 0 } target) return;
             string parPath = target.EndsWith(".par", StringComparison.OrdinalIgnoreCase) ? target : target + ".par";
             string dataPath = target.EndsWith(".par", StringComparison.OrdinalIgnoreCase) ? target[..^4] : target;
             if (!File.Exists(parPath) || !File.Exists(dataPath))
             {
-                _lastToolOutput = $"Missing companion file: both '{Path.GetFileName(dataPath)}' and '{Path.GetFileName(parPath)}' must be present.";
+                string missingMsg = $"Missing companion file: both '{Path.GetFileName(dataPath)}' and '{Path.GetFileName(parPath)}' must be present.";
+                _lastToolOutput = missingMsg;
                 RebuildUi();
+                await StepDialogs.ShowAlertAsync(this, _preset, _settings, "Missing .par or archive file", missingMsg, "Close", isError: true);
                 return;
             }
-            try
-            {
-                repairBtn.IsEnabled = false;
-                SetFooterStatus("Streaming GF(2^8) Reed-Solomon parity recovery…");
-                long healedLen = await Task.Run(() => CodecsAndVolumes.RepairFileWithParityOnDisk(dataPath, parPath));
+
+            repairBtn.IsEnabled = false;
+            var (ok, healedLen, err) = await StepDialogs.RunWithProgressModalAsync(
+                this,
+                _preset,
+                _settings,
+                $"Repairing {Path.GetFileName(dataPath)} via Reed-Solomon Parity…",
+                "Archive Repaired & Verified",
+                "Parity Repair Failed",
+                len => $"Repaired Archive : {dataPath}\nParity File      : {parPath}\nRestored Size    : {len:N0} bytes (SHA-384 + BLAKE3 verified)",
+                () => Task.Run(() =>
+                {
+                    OperationProgressContext.Report(20, $"Decoding GF(2^8) Reed-Solomon parity blocks for {Path.GetFileName(dataPath)}…");
+                    return CodecsAndVolumes.RepairFileWithParityOnDisk(dataPath, parPath);
+                }),
+                SetFooterStatus);
+
+            if (ok)
                 _lastToolOutput = $"Successfully healed '{dataPath}' ({healedLen:N0} bytes) via GF(2^8) Reed-Solomon parity.";
-                SetFooterStatus("Reed-Solomon parity repair succeeded.");
-                RebuildUi();
-            }
-            catch (Exception ex)
-            {
-                _lastToolOutput = $"Parity repair failed: {ex.Message}";
-                RebuildUi();
-            }
+            else if (err is not null)
+                _lastToolOutput = $"Parity repair failed: {err.Message}";
+            RebuildUi();
         };
         left.Children.Add(repairBtn);
 
@@ -2702,14 +2854,18 @@ public sealed class MainWindow : Window
                     if (OperatingSystem.IsWindows() && !sysWide)
                         SetWindowsUsbWatcherRegistration(wantUsbWatch);
                 }
-                SetFooterStatus($"Applied preferences ({(sysWide ? "SYSTEM" : "USER")} scope).");
+                string doneScope = sysWide ? "Everyone / SYSTEM" : "Current User / USER";
+                SetFooterStatus($"Applied preferences ({doneScope} scope).");
+                RebuildUi();
+                await StepDialogs.ShowAlertAsync(this, _preset, _settings, "Preferences Saved & Applied",
+                    $"Theme, typography ({_settings.FontBodyPx} px), and OS integration ({doneScope} scope) were applied successfully.", "Done");
             }
             catch (Exception ex)
             {
                 SetFooterStatus($"Saved UI preferences ({ex.Message})");
-                await StepDialogs.ConfirmAsync(this, _preset, _settings, "Integration notice", ex.Message, "OK");
+                RebuildUi();
+                await StepDialogs.ShowAlertAsync(this, _preset, _settings, "Integration notice", ex.Message, "OK", isError: true);
             }
-            RebuildUi();
         };
         right.Children.Add(saveBtn);
 

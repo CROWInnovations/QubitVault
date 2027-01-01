@@ -493,9 +493,17 @@ public static class CodecsAndVolumes
         byte[] buf = new byte[IoBufSize];
         long currentOffset = 0;
         DualDigest? singleDig = null;
+        long expectedTotalIn = 0;
+        foreach (var (_, fi) in files) expectedTotalIn += Math.Max(0L, fi.Length);
+        int fileOrdinal = 0;
 
         foreach (var (normRel, fi) in files)
         {
+            fileOrdinal++;
+            OperationProgressContext.Report(
+                4 + (int)((currentOffset * 30L) / Math.Max(1L, expectedTotalIn)),
+                $"Packing ({fileOrdinal:N0}/{files.Count:N0}): {normRel}");
+
             using var fileSha384 = IncrementalHash.CreateHash(HashAlgorithmName.SHA384);
             var fileB3 = new Org.BouncyCastle.Crypto.Digests.Blake3Digest(256);
             long fileLen = 0;
@@ -515,6 +523,11 @@ public static class CodecsAndVolumes
                         blobB3!.BlockUpdate(buf, 0, read);
                     }
                     fileLen += read;
+                    if (expectedTotalIn > 4 * 1024 * 1024)
+                    {
+                        int p = 4 + (int)Math.Min(30L, ((currentOffset + fileLen) * 30L) / expectedTotalIn);
+                        OperationProgressContext.Report(p, $"Streaming {normRel} ({(currentOffset + fileLen) / (1024 * 1024):N0} / {expectedTotalIn / (1024 * 1024):N0} MB)…");
+                    }
                 }
             }
 
@@ -749,6 +762,7 @@ public static class CodecsAndVolumes
             CheckFat32SingleFileLimit(outFull, uncompressedLen, splitSizeBytes);
 
             string effectiveCodec = level <= 0 ? "STORE" : codec.ToUpperInvariant();
+            OperationProgressContext.Report(36, $"Compressing payload with {effectiveCodec} (level {level})…");
             long compressedLen;
             using (var rawRead = new FileStream(tmpRaw, FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.SequentialScan))
             using (var compFs = new FileStream(tmpComp, FileMode.CreateNew, FileAccess.Write, FileShare.None, IoBufSize))
@@ -771,6 +785,7 @@ public static class CodecsAndVolumes
                 ["files"] = entries,
             };
 
+            OperationProgressContext.Report(52, $"Deriving Post-Quantum keys & sealing {secOpts.AeadProfile} envelope…");
             long sealedLen;
             DualDigest containerDigests;
             using (var compRead = new FileStream(tmpComp, FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.SequentialScan))
@@ -778,6 +793,7 @@ public static class CodecsAndVolumes
             {
                 CryptoEngine.SealPqc7zContainerStream(manifest, compRead, sealFs, secOpts);
                 sealedLen = sealFs.Length;
+                OperationProgressContext.Report(91, "Computing dual SHA-384 + BLAKE3-256 container digests…");
                 sealFs.Seek(0, SeekOrigin.Begin);
                 containerDigests = CryptoEngine.ComputeDualDigestStream(sealFs);
             }
@@ -969,6 +985,7 @@ public static class CodecsAndVolumes
 
         try
         {
+            OperationProgressContext.Report(6, $"Opening & authenticating {Path.GetFileName(archivePath)}…");
             JsonObject manifest;
             JsonObject audit;
             long compLen;
@@ -992,6 +1009,7 @@ public static class CodecsAndVolumes
             EnsureSufficientDiskSpace(destRoot, declaredUncomp);
 
             string codec = manifest["codec"]?.GetValue<string>() ?? "ZSTD";
+            OperationProgressContext.Report(66, $"Decompressing {codec} stream & verifying SHA-384 + BLAKE3 digests…");
             var expDig = manifest["blob_digests"]?.AsObject();
             var filesArr = manifest["files"]?.AsArray() ?? [];
 
@@ -2231,7 +2249,9 @@ public static class CodecsAndVolumes
     public static FileChecksumReport ComputeFileChecksums(string filePath)
     {
         string full = Path.GetFullPath(filePath);
+        string shortName = Path.GetFileName(full);
         using var fs = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.SequentialScan);
+        long fileLen = Math.Max(1L, fs.Length);
         using var h256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         using var h384 = IncrementalHash.CreateHash(HashAlgorithmName.SHA384);
         using var h512 = IncrementalHash.CreateHash(HashAlgorithmName.SHA512);
@@ -2239,6 +2259,7 @@ public static class CodecsAndVolumes
 
         uint crc = 0xFFFFFFFFu;
         long totalBytes = 0;
+        long chunkTick = 0;
         byte[] buf = new byte[65536];
         int read;
         while ((read = fs.Read(buf, 0, buf.Length)) > 0)
@@ -2251,6 +2272,12 @@ public static class CodecsAndVolumes
             hb3.BlockUpdate(buf, 0, read);
             foreach (byte b in span)
                 crc = (crc >> 8) ^ Crc32Lookup[(crc ^ b) & 0xFF];
+
+            if ((chunkTick++ & 0xF) == 0)
+            {
+                int pct = 5 + (int)Math.Min(93L, (totalBytes * 93L) / fileLen);
+                OperationProgressContext.Report(pct, $"Hashing {shortName} ({totalBytes / (1024 * 1024):N0} / {fileLen / (1024 * 1024):N0} MB)…");
+            }
         }
         crc = ~crc;
         byte[] b3Out = new byte[32];

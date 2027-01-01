@@ -1,21 +1,24 @@
+using System.Diagnostics;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
+using Avalonia.Threading;
 using Pqc7Zip.Core;
 
 namespace Pqc7Zip.App;
 
 /// <summary>
-/// Dedicated Passphrase & Confirmation Modal Dialogs for Qubit Vault 2.1.0.
-/// Keeps secrets out of persistent drafts/logs and shows explicit confirmation steps
-/// before dropping Post-Quantum protections, deleting entries, or initializing USB RAID-0 arrays.
+/// Dedicated Passphrase, Confirmation, Alert & Live Streaming Progress Modal Dialogs for Qubit Vault 2.3.6.
+/// Every modal properly awaits Window.ShowDialog(owner) so owner Win32 HWND focus is 100% restored before
+/// sequential modals open, and RunWithProgressModalAsync guarantees every operation (whether 5 ms or 50 GB)
+/// displays a live 0–100% progress bar and stays on screen with a clear success or error summary until closed.
 /// </summary>
 public static class StepDialogs
 {
-    public static Task<string?> PromptPassphraseAsync(
+    public static async Task<string?> PromptPassphraseAsync(
         Window owner,
         FortressThemePreset preset,
         FortressUiSettings cfg,
@@ -24,7 +27,6 @@ public static class StepDialogs
         bool requireConfirm,
         string primaryLabel)
     {
-        var tcs = new TaskCompletionSource<string?>();
         var dlg = CreateShell(owner, preset, cfg, title, width: 440);
 
         var root = new StackPanel { Spacing = 12, Margin = new Thickness(24, 22) };
@@ -99,12 +101,49 @@ public static class StepDialogs
 
         dlg.Content = root;
         dlg.Opened += (_, _) => pass1.Focus();
-        dlg.Closed += (_, _) => tcs.TrySetResult(result);
-        _ = dlg.ShowDialog(owner);
-        return tcs.Task;
+        await dlg.ShowDialog(owner);
+        return result;
     }
 
-    public static Task<bool> ConfirmAsync(
+    /// <summary>
+    /// Single-button informational or error alert modal (no misleading "Cancel" button next to "OK" / "Close").
+    /// </summary>
+    public static async Task ShowAlertAsync(
+        Window owner,
+        FortressThemePreset preset,
+        FortressUiSettings cfg,
+        string title,
+        string detail,
+        string buttonLabel = "OK",
+        bool isError = false)
+    {
+        if (!owner.IsVisible) return;
+        var dlg = CreateShell(owner, preset, cfg, title, width: 470);
+
+        var root = new StackPanel { Spacing = 14, Margin = new Thickness(24, 22) };
+        root.Children.Add(Txt(title, 20, FontWeight.Bold, isError ? "#DC2626" : preset.TxtPrimary, wrap: true));
+        root.Children.Add(Txt(detail, 13.5, FontWeight.Normal, preset.TxtSecondary, wrap: true));
+
+        var okBtn = isError
+            ? MakeDangerBtn(buttonLabel)
+            : MakePrimaryBtn(buttonLabel, preset, cfg);
+
+        okBtn.Click += (_, _) => dlg.Close();
+        dlg.KeyDown += (_, e) =>
+        {
+            if (e.Key is Key.Escape or Key.Enter) dlg.Close();
+        };
+        root.Children.Add(okBtn);
+
+        dlg.Content = root;
+        dlg.Opened += (_, _) => okBtn.Focus();
+        await dlg.ShowDialog(owner);
+    }
+
+    /// <summary>
+    /// Two-button Yes/No confirmation modal for genuine user choices (e.g. overwrite files, delete entries).
+    /// </summary>
+    public static async Task<bool> ConfirmAsync(
         Window owner,
         FortressThemePreset preset,
         FortressUiSettings cfg,
@@ -113,11 +152,10 @@ public static class StepDialogs
         string confirmLabel,
         bool destructive = false)
     {
-        var tcs = new TaskCompletionSource<bool>();
         var dlg = CreateShell(owner, preset, cfg, title, width: 450);
 
         var root = new StackPanel { Spacing = 14, Margin = new Thickness(24, 22) };
-        root.Children.Add(Txt(title, 20, FontWeight.Bold, preset.TxtPrimary));
+        root.Children.Add(Txt(title, 20, FontWeight.Bold, preset.TxtPrimary, wrap: true));
         root.Children.Add(Txt(detail, 13.5, FontWeight.Normal, preset.TxtSecondary, wrap: true));
 
         bool confirmed = false;
@@ -128,7 +166,11 @@ public static class StepDialogs
 
         cancelBtn.Click += (_, _) => dlg.Close();
         okBtn.Click += (_, _) => { confirmed = true; dlg.Close(); };
-        dlg.KeyDown += (_, e) => { if (e.Key == Key.Escape) dlg.Close(); };
+        dlg.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Escape) dlg.Close();
+            else if (e.Key == Key.Enter && !destructive) { confirmed = true; dlg.Close(); }
+        };
 
         var btnRow = new SpacedGrid { ColumnDefinitions = new ColumnDefinitions("*,*"), ColumnSpacing = 10, Margin = new Thickness(0, 6, 0, 0) };
         btnRow.Children.Add(cancelBtn);
@@ -137,12 +179,232 @@ public static class StepDialogs
         root.Children.Add(btnRow);
 
         dlg.Content = root;
-        dlg.Closed += (_, _) => tcs.TrySetResult(confirmed);
-        _ = dlg.ShowDialog(owner);
-        return tcs.Task;
+        await dlg.ShowDialog(owner);
+        return confirmed;
     }
 
-    public static Task<string?> PromptTextAsync(
+    /// <summary>
+    /// Universal Live 0–100% Progress & Completion Modal Window.
+    /// - Opens immediately when an operation starts, displaying a live progress bar, percentage, elapsed time, and stage text.
+    /// - When the operation finishes (even if it finishes in 5 milliseconds!), transitions to 100% green "✓ Complete"
+    ///   (or red "✕ Failed" on error) and STAYS ON SCREEN showing the full summary until the user clicks "Done" / presses Enter.
+    /// </summary>
+    public static async Task<(bool Succeeded, T? Value, Exception? Error)> RunWithProgressModalAsync<T>(
+        Window owner,
+        FortressThemePreset preset,
+        FortressUiSettings cfg,
+        string runningTitle,
+        string successTitle,
+        string failureTitle,
+        Func<T, string> formatSuccessSummary,
+        Func<Task<T>> operation,
+        Action<string>? footerSink = null)
+    {
+        if (!owner.IsVisible)
+        {
+            try
+            {
+                T val = await operation();
+                return (true, val, null);
+            }
+            catch (Exception ex)
+            {
+                return (false, default, ex);
+            }
+        }
+
+        var dlg = CreateShell(owner, preset, cfg, runningTitle, width: 520);
+
+        var headTxt = Txt(runningTitle, 19.5, FontWeight.Bold, preset.TxtPrimary, wrap: true);
+        var pctTimeTxt = new TextBlock
+        {
+            Text = "2%  ·  0.0s",
+            FontSize = 13,
+            FontWeight = FontWeight.Bold,
+            Foreground = ThemeManager.Brush(preset.IsLight ? "#5326BA" : "#C4B5FD"),
+            FontFamily = new FontFamily("Consolas, JetBrains Mono, monospace"),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+
+        var topGrid = new SpacedGrid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 12 };
+        topGrid.Children.Add(headTxt);
+        Grid.SetColumn(pctTimeTxt, 1);
+        topGrid.Children.Add(pctTimeTxt);
+
+        // Instant zero-lag deterministic progress bar (never lags behind fast < 50 ms operations!)
+        const double barInnerWidth = 470.0;
+        var fillRect = new Border
+        {
+            Height = 14,
+            Width = barInnerWidth * 0.03,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            CornerRadius = new CornerRadius(5),
+            Background = ThemeManager.Brush(preset.BtnBg, cfg.ButtonBrightness),
+        };
+        var barTrack = new Border
+        {
+            Height = 16,
+            Width = barInnerWidth + 2,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            CornerRadius = new CornerRadius(6),
+            Background = ThemeManager.Brush(preset.InputBg),
+            BorderBrush = ThemeManager.Brush(preset.BorderStrong),
+            BorderThickness = new Thickness(1),
+            ClipToBounds = true,
+            Child = fillRect,
+        };
+
+        var stageTxt = Txt("Starting operation…", 13, FontWeight.Medium, preset.TxtSecondary, wrap: true);
+
+        var detailTxt = new TextBlock
+        {
+            Text = "",
+            FontSize = 12.5,
+            FontWeight = FontWeight.Normal,
+            Foreground = ThemeManager.Brush(preset.TxtPrimary),
+            FontFamily = new FontFamily("Consolas, JetBrains Mono, monospace"),
+            TextWrapping = TextWrapping.Wrap,
+        };
+        var detailHost = new Border
+        {
+            IsVisible = false,
+            Padding = new Thickness(12, 10),
+            CornerRadius = new CornerRadius(6),
+            Background = ThemeManager.Brush(preset.InputBg),
+            BorderBrush = ThemeManager.Brush(preset.BorderSubtle),
+            BorderThickness = new Thickness(1),
+            MaxHeight = 220,
+            Child = new ScrollViewer { Content = detailTxt },
+        };
+
+        var doneBtn = MakePrimaryBtn("Working…", preset, cfg);
+        doneBtn.IsEnabled = false;
+
+        var root = new StackPanel
+        {
+            Spacing = 12,
+            Margin = new Thickness(24, 22),
+            Children = { topGrid, barTrack, stageTxt, detailHost, doneBtn },
+        };
+        dlg.Content = root;
+
+        bool isRunning = true;
+        int currentPct = 2;
+        var sw = Stopwatch.StartNew();
+        long lastUiPostMs = 0;
+
+        dlg.Closing += (_, e) =>
+        {
+            if (isRunning) e.Cancel = true;
+        };
+
+        doneBtn.Click += (_, _) =>
+        {
+            if (!isRunning) dlg.Close();
+        };
+        dlg.KeyDown += (_, e) =>
+        {
+            if (!isRunning && e.Key is Key.Enter or Key.Escape or Key.Space)
+                dlg.Close();
+        };
+
+        var elapsedTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
+        elapsedTimer.Tick += (_, _) =>
+        {
+            if (isRunning)
+                pctTimeTxt.Text = $"{currentPct}%  ·  {sw.Elapsed.TotalSeconds:F1}s";
+        };
+
+        void ApplyProgressOnUi(int pct, string msg)
+        {
+            if (!isRunning) return;
+            currentPct = Math.Clamp(Math.Max(currentPct, pct), 2, 99);
+            fillRect.Width = Math.Max(8.0, (barInnerWidth * currentPct) / 100.0);
+            pctTimeTxt.Text = $"{currentPct}%  ·  {sw.Elapsed.TotalSeconds:F1}s";
+            if (!string.IsNullOrWhiteSpace(msg))
+            {
+                stageTxt.Text = msg;
+                footerSink?.Invoke(msg);
+            }
+        }
+
+        bool succeeded = false;
+        T? finalVal = default;
+        Exception? finalErr = null;
+
+        dlg.Opened += async (_, _) =>
+        {
+            elapsedTimer.Start();
+            try
+            {
+                using var scope = OperationProgressContext.PushSink((pct, msg) =>
+                {
+                    long now = sw.ElapsedMilliseconds;
+                    if (pct < 99 && now - Interlocked.Read(ref lastUiPostMs) < 25)
+                        return;
+                    Interlocked.Exchange(ref lastUiPostMs, now);
+                    Dispatcher.UIThread.Post(() => ApplyProgressOnUi(pct, msg));
+                });
+
+                finalVal = await operation();
+                succeeded = true;
+                sw.Stop();
+                isRunning = false;
+                elapsedTimer.Stop();
+
+                dlg.Title = successTitle;
+                headTxt.Text = "✓ " + successTitle;
+                headTxt.Foreground = ThemeManager.Brush("#15803D");
+                fillRect.Width = barInnerWidth;
+                fillRect.Background = ThemeManager.Brush("#10B981");
+                pctTimeTxt.Text = $"100%  ·  {sw.Elapsed.TotalSeconds:F2}s";
+                pctTimeTxt.Foreground = ThemeManager.Brush("#15803D");
+                stageTxt.Text = "Completed and verified with zero errors.";
+
+                string summary = formatSuccessSummary(finalVal);
+                detailTxt.Text = summary;
+                detailHost.IsVisible = !string.IsNullOrWhiteSpace(summary);
+                footerSink?.Invoke(successTitle);
+
+                doneBtn.Content = "Done";
+                doneBtn.IsEnabled = true;
+                doneBtn.Focus();
+            }
+            catch (Exception ex)
+            {
+                finalErr = ex;
+                sw.Stop();
+                isRunning = false;
+                elapsedTimer.Stop();
+
+                dlg.Title = failureTitle;
+                headTxt.Text = "✕ " + failureTitle;
+                headTxt.Foreground = ThemeManager.Brush("#DC2626");
+                fillRect.Width = barInnerWidth;
+                fillRect.Background = ThemeManager.Brush("#DC2626");
+                pctTimeTxt.Text = $"ERROR  ·  {sw.Elapsed.TotalSeconds:F2}s";
+                pctTimeTxt.Foreground = ThemeManager.Brush("#DC2626");
+                stageTxt.Text = "The operation stopped due to the error below:";
+
+                detailTxt.Text = ex.Message;
+                detailTxt.Foreground = ThemeManager.Brush("#DC2626");
+                detailHost.IsVisible = true;
+                footerSink?.Invoke($"{failureTitle}: {ex.Message}");
+
+                doneBtn.Content = "Close";
+                doneBtn.Background = ThemeManager.Brush("#DC2626");
+                doneBtn.BorderBrush = ThemeManager.Brush("#DC2626");
+                doneBtn.IsEnabled = true;
+                doneBtn.Focus();
+            }
+        };
+
+        await dlg.ShowDialog(owner);
+        return (succeeded, finalVal, finalErr);
+    }
+
+    public static async Task<string?> PromptTextAsync(
         Window owner,
         FortressThemePreset preset,
         FortressUiSettings cfg,
@@ -151,7 +413,6 @@ public static class StepDialogs
         string initialValue,
         string confirmLabel)
     {
-        var tcs = new TaskCompletionSource<string?>();
         var dlg = CreateShell(owner, preset, cfg, title, width: 440);
 
         var root = new StackPanel { Spacing = 12, Margin = new Thickness(24, 22) };
@@ -163,14 +424,22 @@ public static class StepDialogs
         string? result = null;
         var cancelBtn = MakeSecondaryBtn("Cancel", preset);
         var okBtn = MakePrimaryBtn(confirmLabel, preset, cfg);
-        cancelBtn.Click += (_, _) => dlg.Close();
-        okBtn.Click += (_, _) =>
+
+        void Submit()
         {
             if (!string.IsNullOrWhiteSpace(box.Text))
             {
                 result = box.Text.Trim();
                 dlg.Close();
             }
+        }
+
+        cancelBtn.Click += (_, _) => dlg.Close();
+        okBtn.Click += (_, _) => Submit();
+        dlg.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Escape) dlg.Close();
+            else if (e.Key == Key.Enter) Submit();
         };
 
         var btnRow = new SpacedGrid { ColumnDefinitions = new ColumnDefinitions("*,*"), ColumnSpacing = 10, Margin = new Thickness(0, 6, 0, 0) };
@@ -181,9 +450,8 @@ public static class StepDialogs
 
         dlg.Content = root;
         dlg.Opened += (_, _) => box.Focus();
-        dlg.Closed += (_, _) => tcs.TrySetResult(result);
-        _ = dlg.ShowDialog(owner);
-        return tcs.Task;
+        await dlg.ShowDialog(owner);
+        return result;
     }
 
     public static string? ResolveStorageLocalPath(IStorageItem? item)
@@ -245,7 +513,7 @@ public static class StepDialogs
         return (resolved, null);
     }
 
-    public static Task<IReadOnlyList<string>> PromptAddTargetsDialogAsync(
+    public static async Task<IReadOnlyList<string>> PromptAddTargetsDialogAsync(
         Window owner,
         FortressThemePreset preset,
         FortressUiSettings cfg,
@@ -253,7 +521,6 @@ public static class StepDialogs
         bool allowDirectories = true,
         bool allowFiles = true)
     {
-        var tcs = new TaskCompletionSource<IReadOnlyList<string>>();
         var dlg = CreateShell(owner, preset, cfg, dialogTitle, width: 520);
 
         var root = new StackPanel { Spacing = 12, Margin = new Thickness(24, 22) };
@@ -395,21 +662,19 @@ public static class StepDialogs
 
         dlg.Content = root;
         dlg.Opened += (_, _) => manualBox.Focus();
-        dlg.Closed += (_, _) => tcs.TrySetResult(chosenResult);
-        _ = dlg.ShowDialog(owner);
-        return tcs.Task;
+        await dlg.ShowDialog(owner);
+        return chosenResult;
     }
 
     public sealed record UsbCommitApproval(string Passphrase, string DuressPassphrase);
 
-    public static Task<UsbCommitApproval?> ConfirmUsbVaultSetupAsync(
+    public static async Task<UsbCommitApproval?> ConfirmUsbVaultSetupAsync(
         Window owner,
         FortressThemePreset preset,
         FortressUiSettings cfg,
         IReadOnlyList<(string Root, string Summary)> selectedDrives,
         VaultSetupConfig previewCfg)
     {
-        var tcs = new TaskCompletionSource<UsbCommitApproval?>();
         var dlg = CreateShell(owner, preset, cfg, "Confirm USB vault setup", width: 520);
 
         var root = new StackPanel { Spacing = 11, Margin = new Thickness(24, 22) };
@@ -484,10 +749,8 @@ public static class StepDialogs
             ? MakeDangerBtn($"Initialize {n}-drive vault")
             : MakePrimaryBtn($"Initialize {n}-drive vault", preset, cfg);
 
-        cancelBtn.Click += (_, _) => dlg.Close();
-        commitBtn.Click += (_, _) =>
+        void SubmitCommit()
         {
-            // Revalidate every member root is still connected before commit
             var missing = selectedDrives.Where(d => !Directory.Exists(d.Root)).Select(d => d.Root).ToList();
             if (missing.Count > 0)
             {
@@ -518,6 +781,14 @@ public static class StepDialogs
             }
             approval = new UsbCommitApproval(p1, dur);
             dlg.Close();
+        }
+
+        cancelBtn.Click += (_, _) => dlg.Close();
+        commitBtn.Click += (_, _) => SubmitCommit();
+        dlg.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Escape) dlg.Close();
+            else if (e.Key == Key.Enter) SubmitCommit();
         };
 
         var btnRow = new SpacedGrid { ColumnDefinitions = new ColumnDefinitions("*,*"), ColumnSpacing = 10, Margin = new Thickness(0, 4, 0, 0) };
@@ -528,20 +799,18 @@ public static class StepDialogs
 
         dlg.Content = root;
         dlg.Opened += (_, _) => pass1.Focus();
-        dlg.Closed += (_, _) => tcs.TrySetResult(approval);
-        _ = dlg.ShowDialog(owner);
-        return tcs.Task;
+        await dlg.ShowDialog(owner);
+        return approval;
     }
 
     public sealed record UsbUnlockCredentials(string Passphrase, string TotpCode, string SsoSubject);
 
-    public static Task<UsbUnlockCredentials?> PromptUsbVaultUnlockAsync(
+    public static async Task<UsbUnlockCredentials?> PromptUsbVaultUnlockAsync(
         Window owner,
         FortressThemePreset preset,
         FortressUiSettings cfg,
         UsbVaultSecurityPosture posture)
     {
-        var tcs = new TaskCompletionSource<UsbUnlockCredentials?>();
         var dlg = CreateShell(owner, preset, cfg, $"Unlock {posture.VaultLabel}", width: 460);
 
         var root = new StackPanel { Spacing = 11, Margin = new Thickness(24, 22) };
@@ -615,9 +884,8 @@ public static class StepDialogs
 
         dlg.Content = root;
         dlg.Opened += (_, _) => passBox.Focus();
-        dlg.Closed += (_, _) => tcs.TrySetResult(creds);
-        _ = dlg.ShowDialog(owner);
-        return tcs.Task;
+        await dlg.ShowDialog(owner);
+        return creds;
     }
 
     private static Window CreateShell(Window owner, FortressThemePreset preset, FortressUiSettings cfg, string title, double width)

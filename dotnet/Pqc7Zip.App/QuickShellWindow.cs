@@ -397,6 +397,7 @@ public sealed class QuickShellWindow : Window
             IsChecked = false,
             Content = Txt("Create Reed-Solomon Recovery Parity (.qz.par)", 12, FontWeight.Normal, _preset.TxtPrimary),
         };
+        var (progTrack, progFill) = MakeInlineProgressBar();
         var status = MakeStatus();
 
         var cancelBtn = MakeBtn("Cancel", primary: false);
@@ -416,7 +417,16 @@ public sealed class QuickShellWindow : Window
                 bool usePar = parChk.IsChecked == true;
                 string outTarget = (outBox.Text ?? defaultOut).Trim();
                 sealBtn.IsEnabled = false;
-                SetStatus(status, "Streaming & encrypting .qz archive on background thread…", false);
+                progTrack.IsVisible = true;
+                SetInlineProgress(progFill, 5, _preset.BtnBg);
+                SetStatus(status, "Streaming & encrypting .qz archive…", false);
+
+                using var sink = OperationProgressContext.PushSink((pct, msg) =>
+                    Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+                    {
+                        SetInlineProgress(progFill, pct, _preset.BtnBg);
+                        if (!string.IsNullOrWhiteSpace(msg)) SetStatus(status, $"{pct}% — {msg}", false);
+                    }));
 
                 var res = await Task.Run(() =>
                 {
@@ -438,12 +448,15 @@ public sealed class QuickShellWindow : Window
                         createParity: usePar);
                 });
 
-                SetStatus(status, $"Sealed {res.FileCount} file(s) -> {Path.GetFileName(res.Parts[0])} ({res.TotalEncryptedBytes:N0} B · BLAKE3 {res.ContainerDigests.Blake3[..12]}..)", false);
+                SetInlineProgress(progFill, 100, "#10B981");
+                SetStatus(status, $"✓ 100% — Sealed {res.FileCount} file(s) -> {Path.GetFileName(res.Parts[0])} ({res.TotalEncryptedBytes:N0} B · BLAKE3 {res.ContainerDigests.Blake3[..12]}..)", false);
                 cancelBtn.Content = "Done";
             }
             catch (Exception ex)
             {
                 sealBtn.IsEnabled = true;
+                progTrack.IsVisible = true;
+                SetInlineProgress(progFill, 100, "#DC2626");
                 SetStatus(status, ex.Message, true);
             }
         };
@@ -459,6 +472,7 @@ public sealed class QuickShellWindow : Window
                 Field("Confirm Passphrase", pass2),
                 hwChk,
                 parChk,
+                progTrack,
                 status,
                 BtnRow(cancelBtn, sealBtn),
             },
@@ -468,6 +482,9 @@ public sealed class QuickShellWindow : Window
     private Control BuildQuickZipCard()
     {
         string outZip = DefaultOutputArchiveForTarget(_targetPath, ".zip");
+        var (zipProgTrack, zipProgFill) = MakeInlineProgressBar();
+        zipProgTrack.IsVisible = true;
+        SetInlineProgress(zipProgFill, 12, _preset.BtnBg);
         var status = MakeStatus();
         SetStatus(status, $"Streaming {_targetPath} -> {Path.GetFileName(outZip)}…", false);
         var closeBtn = MakeBtn("Close", primary: true);
@@ -481,15 +498,17 @@ public sealed class QuickShellWindow : Window
                     [_targetPath], outZip, "DEFLATE", 5,
                     new ArchiveSecurityOptions(),
                     new Classic7ZipOptions { ArchiveFormat = "zip" }));
-                SetStatus(status, $"Created {outZip} ({res.FileCount} item(s) · {res.TotalEncryptedBytes:N0} B).", false);
+                SetInlineProgress(zipProgFill, 100, "#10B981");
+                SetStatus(status, $"✓ 100% — Created {outZip} ({res.FileCount} item(s) · {res.TotalEncryptedBytes:N0} B).", false);
             }
             catch (Exception ex)
             {
+                SetInlineProgress(zipProgFill, 100, "#DC2626");
                 SetStatus(status, ex.Message, true);
             }
         };
 
-        return Card(new StackPanel { Spacing = 8, Children = { status, BtnRow(closeBtn) } });
+        return Card(new StackPanel { Spacing = 8, Children = { zipProgTrack, status, BtnRow(closeBtn) } });
     }
 
     private Control BuildExtractOrTestCard()
@@ -520,6 +539,7 @@ public sealed class QuickShellWindow : Window
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(5),
         };
+        var (opProgTrack, opProgFill) = MakeInlineProgressBar();
         var status = MakeStatus();
         var closeBtn = MakeBtn("Cancel", primary: false);
         closeBtn.Click += (_, _) => Close();
@@ -532,9 +552,18 @@ public sealed class QuickShellWindow : Window
             try
             {
                 goBtn.IsEnabled = false;
+                opProgTrack.IsVisible = true;
+                SetInlineProgress(opProgFill, 8, _preset.BtnBg);
                 string? pw = string.IsNullOrEmpty(passBox.Text) ? null : passBox.Text;
                 var oMode = Enum.Parse<ExtractOverwriteMode>(((ComboOption?)overwriteCombo.SelectedItem)?.Value ?? "OverwriteExisting");
-                SetStatus(status, "Streaming & verifying archive on background thread…", false);
+                SetStatus(status, "Streaming & verifying archive…", false);
+
+                using var sink = OperationProgressContext.PushSink((pct, msg) =>
+                    Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+                    {
+                        SetInlineProgress(opProgFill, pct, _preset.BtnBg);
+                        if (!string.IsNullOrWhiteSpace(msg)) SetStatus(status, $"{pct}% — {msg}", false);
+                    }));
 
                 string msg = await Task.Run(() =>
                 {
@@ -555,12 +584,15 @@ public sealed class QuickShellWindow : Window
                     return $"Verified & extracted {res.ExtractedFiles.Count} file(s) -> {destDir}";
                 });
 
-                SetStatus(status, msg, false);
+                SetInlineProgress(opProgFill, 100, "#10B981");
+                SetStatus(status, "✓ 100% — " + msg, false);
                 closeBtn.Content = "Done";
             }
             catch (Exception ex)
             {
                 goBtn.IsEnabled = true;
+                opProgTrack.IsVisible = true;
+                SetInlineProgress(opProgFill, 100, "#DC2626");
                 SetStatus(status, ex.Message, true);
             }
         }
@@ -582,9 +614,42 @@ public sealed class QuickShellWindow : Window
             if (isQzip) stack.Children.Add(Field("Overwrite Mode (7-Zip Standard)", overwriteCombo));
         }
         if (isQzip) stack.Children.Add(Field("QZip Passphrase", passBox));
+        stack.Children.Add(opProgTrack);
         stack.Children.Add(status);
         stack.Children.Add(BtnRow(closeBtn, goBtn));
         return Card(stack);
+    }
+
+    private (Border Track, Border Fill) MakeInlineProgressBar()
+    {
+        var fill = new Border
+        {
+            Height = 10,
+            Width = 12,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            CornerRadius = new CornerRadius(4),
+            Background = ThemeManager.Brush(_preset.BtnBg, _settings.ButtonBrightness),
+        };
+        var track = new Border
+        {
+            Height = 12,
+            Width = 462,
+            IsVisible = false,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            CornerRadius = new CornerRadius(5),
+            Background = ThemeManager.Brush(_preset.InputBg),
+            BorderBrush = ThemeManager.Brush(_preset.BorderStrong),
+            BorderThickness = new Thickness(1),
+            ClipToBounds = true,
+            Child = fill,
+        };
+        return (track, fill);
+    }
+
+    private static void SetInlineProgress(Border fill, int pct, string colorHex)
+    {
+        fill.Width = Math.Max(10.0, (460.0 * Math.Clamp(pct, 0, 100)) / 100.0);
+        fill.Background = ThemeManager.Brush(colorHex);
     }
 
     private Control Card(Control child) =>

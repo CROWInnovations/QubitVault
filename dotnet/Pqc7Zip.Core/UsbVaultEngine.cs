@@ -1401,6 +1401,7 @@ public static class UsbVaultEngine
         }
 
         int memberCount = memberRoots.Count;
+        OperationProgressContext.Report(8, $"Deriving Argon2id & NIST FIPS 203/204 keys for {memberCount}-drive USB Vault…");
         string arrayUuid = "ARR-" + Convert.ToHexString(CryptoEngine.GenerateConditionedSeed(12, "USB-RAID0-ARRAY-UUID-96B"));
         byte[] arraySalt = CryptoEngine.GenerateConditionedSeed(32, "USB-RAID0-ARRAY-SALT-256B");
         byte[] pwSalt = CryptoEngine.GenerateConditionedSeed(32, "USB-RAID0-ARGON2ID-SALT-256B");
@@ -1467,6 +1468,9 @@ public static class UsbVaultEngine
             for (int idx = 0; idx < memberCount; idx++)
             {
                 string mRoot = memberRoots[idx];
+                OperationProgressContext.Report(
+                    22 + (idx * 65) / Math.Max(1, memberCount),
+                    $"Provisioning USB #{idx + 1}/{memberCount} ({mRoot})…");
                 string vdir = Path.Combine(mRoot, VaultDirName);
                 Directory.CreateDirectory(Path.Combine(vdir, "blocks"));
                 if (OperatingSystem.IsWindows())
@@ -1717,6 +1721,7 @@ public static class UsbVaultEngine
 
         try
         {
+            OperationProgressContext.Report(15, "Deriving Argon2id master key & verifying hardware/2FA factors…");
             kPw = CryptoEngine.DeriveArgon2idKey(
                 passphrase,
                 CryptoEngine.B64D(argonCfg["salt"]?.GetValue<string>(), 64),
@@ -2301,8 +2306,13 @@ public static class UsbVaultEngine
 
         try
         {
+            int ingestIdx = 0;
             foreach (var (relpath, srcFi) in toIngest)
             {
+                ingestIdx++;
+                OperationProgressContext.Report(
+                    10 + ((ingestIdx - 1) * 82) / Math.Max(1, toIngest.Count),
+                    $"Encrypting & striping ({ingestIdx}/{toIngest.Count}): {relpath} across {nDrives} USB drive(s)…");
                 // Copy-on-Write: NEVER delete old stripes before the new stripes & new index.vault commit across all drives!
                 if (existingByRel.TryGetValue(relpath, out var oldEntry))
                     supersededEntries.Add(oldEntry);

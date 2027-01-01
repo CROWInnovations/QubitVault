@@ -18,6 +18,39 @@ using Org.BouncyCastle.Security;
 
 namespace Pqc7Zip.Core;
 
+/// <summary>
+/// Thread/Async-flow scoped real-time progress reporter (0..100% + active stage description)
+/// allowing streaming archive, checksum, parity, and Multi-USB RAID-0 engines to report
+/// real measured progress to GUI modals without breaking existing API signatures.
+/// </summary>
+public static class OperationProgressContext
+{
+    private static readonly AsyncLocal<Action<int, string>?> CurrentSink = new();
+
+    public static IDisposable PushSink(Action<int, string>? sink)
+    {
+        var prev = CurrentSink.Value;
+        CurrentSink.Value = sink;
+        return new ScopeReset(prev);
+    }
+
+    public static void Report(int percent, string stage)
+    {
+        var sink = CurrentSink.Value;
+        if (sink is null) return;
+        try
+        {
+            sink(Math.Clamp(percent, 0, 100), stage);
+        }
+        catch { /* never allow UI listener exceptions to disrupt crypto/file streams */ }
+    }
+
+    private sealed class ScopeReset(Action<int, string>? previous) : IDisposable
+    {
+        public void Dispose() => CurrentSink.Value = previous;
+    }
+}
+
 public sealed record DualDigest(string Sha384, string Blake3);
 
 public sealed record ArchiveSecurityOptions
@@ -1226,6 +1259,8 @@ public static class CryptoEngine
             Span<byte> aadTail = stackalloc byte[9];
 
             int curLen = ReadUpToChunk(compressedPayload, readBuf);
+            long totalCompLen = compressedPayload.CanSeek ? Math.Max(1L, compressedPayload.Length - compressedPayload.Position + curLen) : 0L;
+            long processedCompBytes = 0;
             ulong chunkIdx = 0;
             while (true)
             {
@@ -1246,7 +1281,14 @@ public static class CryptoEngine
                 frameHdr[4] = isFinal;
                 outContainer.Write(frameHdr);
                 outContainer.Write(ctChunk);
+                processedCompBytes += curLen;
                 chunkIdx++;
+
+                if (totalCompLen > 0 && (chunkIdx == 1 || isFinal == 1 || (chunkIdx & 0x7) == 0))
+                {
+                    int pct = 56 + (int)Math.Min(32L, (processedCompBytes * 32L) / totalCompLen);
+                    OperationProgressContext.Report(pct, $"Encrypting & authenticating PQC chunk #{chunkIdx:N0} ({opts.AeadProfile})…");
+                }
 
                 if (isFinal == 1)
                     break;
@@ -1506,6 +1548,7 @@ public static class CryptoEngine
             // Fast path for listOnly / Browse: skip decrypting gigabytes of payload chunks!
             if (outCompressedPayload is not null)
             {
+                OperationProgressContext.Report(18, $"Authenticated header · decrypting {chunkCount:N0} PQC AEAD chunk(s)…");
                 containerStream.Seek(chunksStartPos, SeekOrigin.Begin);
                 Span<byte> aadTail = stackalloc byte[9];
                 for (uint idx = 0; idx < chunkCount; idx++)
@@ -1522,6 +1565,12 @@ public static class CryptoEngine
                     byte[] cAad = CombineBytes("PQC7Z-CHUNK|"u8.ToArray(), hdrDigest, aadTail.ToArray());
                     byte[] ptChunk = AeadDecrypt(aeadProfile, dek, cNonce, ctChunk, cAad);
                     outCompressedPayload.Write(ptChunk);
+
+                    if (idx == 0 || idx + 1 == chunkCount || (idx & 0x7) == 0)
+                    {
+                        int pct = 20 + (int)(((idx + 1L) * 42L) / Math.Max(1u, chunkCount));
+                        OperationProgressContext.Report(pct, $"Verifying & decrypting chunk #{idx + 1:N0} / {chunkCount:N0}…");
+                    }
                 }
                 outCompressedPayload.Flush();
             }

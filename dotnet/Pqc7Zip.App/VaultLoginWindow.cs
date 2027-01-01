@@ -39,6 +39,8 @@ public sealed class VaultLoginWindow : Window
     private readonly TextBlock _expEpoch;
     private readonly TextBox _addPathBox;
     private readonly TextBox _extractDirBox;
+    private readonly Border _expProgTrack;
+    private readonly Border _expProgFill;
     private readonly TextBlock _expStatusTxt;
     private readonly StackPanel _filesListPanel;
 
@@ -214,6 +216,28 @@ public sealed class VaultLoginWindow : Window
         Grid.SetColumn(browseExtBtn, 1); extRow.Children.Add(browseExtBtn);
         Grid.SetColumn(extAllBtn, 2); extRow.Children.Add(extAllBtn);
 
+        _expProgFill = new Border
+        {
+            Height = 10,
+            Width = 14,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            CornerRadius = new CornerRadius(4),
+            Background = ThemeManager.Brush(_preset.BtnBg, _settings.ButtonBrightness),
+        };
+        _expProgTrack = new Border
+        {
+            Height = 12,
+            Width = 724,
+            IsVisible = false,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            CornerRadius = new CornerRadius(5),
+            Background = ThemeManager.Brush(_preset.InputBg),
+            BorderBrush = ThemeManager.Brush(_preset.BorderStrong),
+            BorderThickness = new Thickness(1),
+            ClipToBounds = true,
+            Child = _expProgFill,
+        };
+
         _expStatusTxt = MakeText("", 12, FontWeight.SemiBold, _preset.TxtSecondary);
         _expStatusTxt.IsVisible = false;
         _filesListPanel = new StackPanel { Spacing = 2 };
@@ -221,7 +245,7 @@ public sealed class VaultLoginWindow : Window
         _explorerCard = new Border
         {
             Width = 760,
-            MaxHeight = 560,
+            MaxHeight = 575,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
             Background = ThemeManager.Brush(_preset.CardBg),
@@ -238,6 +262,7 @@ public sealed class VaultLoginWindow : Window
                     expTop,
                     addRow,
                     extRow,
+                    _expProgTrack,
                     _expStatusTxt,
                     new Border
                     {
@@ -421,8 +446,20 @@ public sealed class VaultLoginWindow : Window
                 throw new ArgumentException(parseErr);
             string rootSnap = _vaultRoot;
             byte[] dekSnap = _unlockedDek;
+            _expProgTrack.IsVisible = true;
+            _expProgFill.Width = 36;
+            _expProgFill.Background = ThemeManager.Brush(_preset.BtnBg, _settings.ButtonBrightness);
+            _expStatusTxt.Foreground = ThemeManager.Brush(_preset.TxtSecondary);
             _expStatusTxt.Text = "Streaming & striping encrypted blocks across vault…";
             _expStatusTxt.IsVisible = true;
+
+            using var sink = OperationProgressContext.PushSink((pct, msg) =>
+                Dispatcher.UIThread.Post(() =>
+                {
+                    _expProgFill.Width = Math.Max(18.0, (722.0 * Math.Clamp(pct, 0, 100)) / 100.0);
+                    if (!string.IsNullOrWhiteSpace(msg)) _expStatusTxt.Text = $"{pct}% — {msg}";
+                }));
+
             var (count, listed) = await Task.Run(() =>
             {
                 int c = UsbVaultEngine.VaultStoreFiles(rootSnap, dekSnap, validTargets);
@@ -430,11 +467,18 @@ public sealed class VaultLoginWindow : Window
                 return (c, fl);
             });
             RenderFilesList(listed);
-            _expStatusTxt.Text = $"Stored encrypted blocks across vault ({count} total file(s)).";
+            _expProgFill.Width = 722;
+            _expProgFill.Background = ThemeManager.Brush("#10B981");
+            _expStatusTxt.Foreground = ThemeManager.Brush("#15803D");
+            _expStatusTxt.Text = $"✓ 100% — Stored encrypted blocks across vault ({count} total file(s)).";
         }
         catch (Exception ex)
         {
-            _expStatusTxt.Text = $"Error: {ex.Message}";
+            _expProgTrack.IsVisible = true;
+            _expProgFill.Width = 722;
+            _expProgFill.Background = ThemeManager.Brush("#DC2626");
+            _expStatusTxt.Foreground = ThemeManager.Brush("#DC2626");
+            _expStatusTxt.Text = $"✕ Error: {ex.Message}";
             _expStatusTxt.IsVisible = true;
         }
         finally
@@ -453,14 +497,25 @@ public sealed class VaultLoginWindow : Window
             string outD = UsbVaultEngine.ValidateSafeExtractionDestination(cleanedDest);
             string rootSnap = _vaultRoot;
             byte[] dekSnap = _unlockedDek;
+            _expProgTrack.IsVisible = true;
+            _expProgFill.Width = 36;
+            _expProgFill.Background = ThemeManager.Brush(_preset.BtnBg, _settings.ButtonBrightness);
+            _expStatusTxt.Foreground = ThemeManager.Brush(_preset.TxtSecondary);
             _expStatusTxt.Text = "Reassembling & verifying encrypted stripes…";
             _expStatusTxt.IsVisible = true;
             var list = await Task.Run(() => UsbVaultEngine.VaultExtractFiles(rootSnap, dekSnap, outD));
-            _expStatusTxt.Text = $"Decrypted & verified {list.Count} file(s) -> {outD}";
+            _expProgFill.Width = 722;
+            _expProgFill.Background = ThemeManager.Brush("#10B981");
+            _expStatusTxt.Foreground = ThemeManager.Brush("#15803D");
+            _expStatusTxt.Text = $"✓ 100% — Decrypted & verified {list.Count} file(s) -> {outD}";
         }
         catch (Exception ex)
         {
-            _expStatusTxt.Text = $"Error: {ex.Message}";
+            _expProgTrack.IsVisible = true;
+            _expProgFill.Width = 722;
+            _expProgFill.Background = ThemeManager.Brush("#DC2626");
+            _expStatusTxt.Foreground = ThemeManager.Brush("#DC2626");
+            _expStatusTxt.Text = $"✕ Error: {ex.Message}";
             _expStatusTxt.IsVisible = true;
         }
         finally

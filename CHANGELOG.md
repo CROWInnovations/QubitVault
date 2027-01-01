@@ -2,6 +2,11 @@
 
 All notable changes to **QUBIT VAULT (`QZip` · `qz`)** are documented in this file.
 
+## [2.3.6] - 2026-12-31
+### Fixed & Improved
+- **Universal Live `0%–100%` Progress & Completion Summary Modal Across All Operations**: Every archive creation, extraction, integrity test, browse load/rename/delete, checksum run, Multi-USB RAID-0 initialization/unlock/store/extract, PQC key generation, benchmark, and `.par` parity repair now opens an instant `0%–100%` progress modal (fed by real streaming byte/chunk `OperationProgressContext` telemetry) that transitions to **`✓ 100% Complete`** (or **`✕ Failed`**) and remains on screen with a detailed verification summary until dismissed (`Done` / `Enter`).
+- **Sequential Modal Focus & Tear-Down Fix (`await ShowDialog`) + Right-Click Progress Bars**: Fixed a modal dialog lifecycle race in `StepDialogs` where firing `TaskCompletionSource` inside `Closed` before `ShowDialog(owner)` finished re-enabling the owner Win32 HWND could cause back-to-back completion popups on ultra-fast archives to be skipped, and added live `0%–100%` progress bars to `QuickShellWindow` right-click popups and `VaultLoginWindow`.
+
 ## [2.3.5] - 2026-12-31
 ### Fixed & Improved
 - **Active Toolbar `+ Add` / `Extract` / `Test` / `Browse` / `Checksum` Popup Action & Manual Path Entry**: Clicking **`+ Add`** on the top toolbar while on the `Add` page (or clicking the `Enter Path…` action button) now opens a dedicated **`Add Directory or File(s)`** modal dialog supporting 1-click **`+ Browse Directory…`**, **`+ Browse File(s)…`**, and manual directory/file path paste (`"Copy as path"` quote stripping, `%ENV_VAR%` expansion, `;`-separated multi-paths, and drive-root normalization); clicking active `Extract`, `Test`, `Browse`, or `Checksum` toolbar icons likewise opens their target/archive picker popup directly.

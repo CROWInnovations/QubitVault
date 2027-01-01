@@ -1401,7 +1401,7 @@ public sealed class Pqc7ZipCrossPlatformTests
         var fvi = FileVersionInfo.GetVersionInfo(setupExe);
         Assert.Contains("CROW Innovations", fvi.CompanyName ?? "");
         Assert.Contains("QUBIT VAULT", fvi.ProductName ?? "");
-        Assert.Equal("2.3.5.0", fvi.FileVersion);
+        Assert.Equal("2.3.6.0", fvi.FileVersion);
 
         // 2. Verify embedded Win32 RT_MANIFEST (Windows 10/11 GUID + PerMonitorV2 + asInvoker) is present in PE resources
         string setupAscii = Encoding.UTF8.GetString(File.ReadAllBytes(setupExe), 0, (int)Math.Min(1024 * 1024, new FileInfo(setupExe).Length));
@@ -1425,7 +1425,7 @@ public sealed class Pqc7ZipCrossPlatformTests
             Assert.True(File.Exists(Path.Combine(instDir, "LICENSE")));
             Assert.True(File.Exists(Path.Combine(instDir, "NOTICE")));
             Assert.Contains("Igor Pavlov", File.ReadAllText(Path.Combine(instDir, "NOTICE")));
-            Assert.Equal("2.3.5.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
+            Assert.Equal("2.3.6.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
 
             // 4. NEGATIVE CORRUPTION TEST: Flip 1 bit in the embedded payload of a copied QubitVault-Setup.exe!
             //    Must fail SHA-384 verification (exit code != 0) AND leave the existing installed QubitVault.exe 100% untouched!
@@ -1498,6 +1498,49 @@ public sealed class Pqc7ZipCrossPlatformTests
             Assert.Empty(badPaths);
             Assert.NotNull(badErr);
             Assert.Contains("Path not found", badErr);
+        }
+        finally
+        {
+            try { Directory.Delete(td, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Test20_OperationProgressContext_RealStreamingTelemetry_OnFastDirectoryArchive_And_Extract()
+    {
+        string td = Directory.CreateTempSubdirectory("qv_prog20_").FullName;
+        try
+        {
+            string srcDir = Path.Combine(td, "FastDir");
+            Directory.CreateDirectory(srcDir);
+            File.WriteAllText(Path.Combine(srcDir, "a.txt"), "Fast file A");
+            File.WriteAllText(Path.Combine(srcDir, "b.txt"), "Fast file B");
+
+            string outQz = Path.Combine(td, "fast.qz");
+            var events = new List<(int Pct, string Msg)>();
+            using (OperationProgressContext.PushSink((p, m) =>
+            {
+                lock (events) events.Add((p, m));
+            }))
+            {
+                var res = CodecsAndVolumes.CreateArchiveWith7ZipOptions(
+                    [srcDir],
+                    outQz,
+                    "ZSTD",
+                    5,
+                    new ArchiveSecurityOptions { Passphrase = "Fast-Progress-Test-2026!" },
+                    new Classic7ZipOptions { ArchiveFormat = "qz", VerifyAfterCreation = true });
+                Assert.Equal(2, res.FileCount);
+
+                string extDir = Path.Combine(td, "ext");
+                var ext = CodecsAndVolumes.ExtractArchiveWith7ZipOptions(outQz, extDir, "Fast-Progress-Test-2026!");
+                Assert.Equal(2, ext.ExtractedFiles.Count);
+            }
+
+            Assert.NotEmpty(events);
+            Assert.Contains(events, e => e.Msg.Contains("Packing", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(events, e => e.Msg.Contains("Compressing", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(events, e => e.Msg.Contains("chunk", StringComparison.OrdinalIgnoreCase));
         }
         finally
         {
