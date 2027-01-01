@@ -97,18 +97,26 @@ Every defense layer is operator-controlled so you can dial in the exact security
 
 Download ready-to-run single-file binaries from **[GitHub Releases](../../releases)**:
 
-1. **`QubitVault.exe`** *(Windows x64 Standalone)* — Zero-install Desktop GUI, full `7z`-compatible CLI, and self-embedding USB Vault engine.
-2. **`QubitVault-Setup.exe`** *(Windows x64 Local User / Everyone Installer & Uninstaller)* — Full progress-bar installer with live disk-space detection, completion summary popup, optional immediate launch, and dedicated **`Uninstall.exe`** (registered in Start Menu & Windows **Settings -> Installed apps**) with confirmation, removal progress bar, and itemized removal summary for **Local User Only (`USER` · No Admin · `%LOCALAPPDATA%\Programs\QubitVault`)** or **Everyone / All Users (`SYSTEM` · `C:\Program Files\QubitVault` via UAC Admin)**.
-3. **`qz-linux-x64`** *(Linux x64 Standalone & Self-Installer)* — Run `./qz-linux-x64` for the Desktop GUI, `./qz-linux-x64 a|x|l|t|...` for the CLI, or `./qz-linux-x64 install` to register Nautilus / Dolphin / Nemo right-click menus and `~/.local/bin/qz`.
+1. **`QubitVault.exe`** *(Windows x64 Standalone)* — Zero-install Desktop GUI, full `7z`-compatible CLI (`QubitVault.exe a|x|l|t|h|...`), and self-embedding USB Vault engine.
+2. **`QubitVault-Setup.exe`** *(Windows x64 Local User / Everyone Installer & Uninstaller)* — `SHA-384`-verified progress-bar installer (`Local User Only` in `%LOCALAPPDATA%\Programs\QubitVault` with no Admin required, or `Everyone` in `C:\Program Files\QubitVault` via UAC) that installs `QubitVault.exe`, adds the synchronous **`qz.exe` CLI to Windows `PATH`** (run `qz` anywhere in PowerShell or CMD just like `7z`), registers the Windows Explorer **`QUBIT VAULT (QZip)`** right-click menu, standalone PQC Hash popup, `.qz` file association, USB Vault insertion watcher, and dedicated **`Uninstall.exe`** (in Start Menu & Windows **Settings -> Installed apps**).
+3. **`qz-linux-x64`** *(Linux x64 Standalone & Self-Installer)* — Run `./qz-linux-x64` for the Desktop GUI, `./qz-linux-x64 a|x|l|t|h|...` for the CLI, or `./qz-linux-x64 install` to register Nautilus / Dolphin / Nemo right-click menus and `~/.local/bin/qz` on `PATH`.
 
 ---
 
-## `qz` CLI Quick Reference (`7z`-Compatible)
+## `qz` Command-Line Reference (`7z`-Compatible on Both Windows & Linux)
+
+Both **Windows** (`qz` / `qz.exe` in PowerShell & Command Prompt, installed automatically onto `PATH` by `QubitVault-Setup.exe`) and **Linux** (`qz` / `./qz-linux-x64` in Bash/Zsh) share the exact same `7z`-compatible verbs and Post-Quantum switches (`qz --help` / `qz --version`):
 
 ```powershell
-# Create a Post-Quantum encrypted .qz archive with ZSTD level 5 & Reed-Solomon .par parity:
+# Interactive hidden password prompt ('-p', like 7-Zip) OR environment variable ('--passphrase-env', keeps secrets off argv):
+qz a -p backup.qz ./Documents ./Report.pdf
+
 $env:QZ_PW = "Replace-With-Strong-Passphrase"
 qz a -tqz -mx=5 -m0=ZSTD -par --passphrase-env QZ_PW backup.qz ./Documents ./Report.pdf
+
+# Classic formats (-tzip, -t7z, -ttar.zst, -ttar) & multi-volume split archives (-v100m):
+qz a -tzip release.zip ./Documents
+qz a -tqz -v100m --passphrase-env QZ_PW split_backup.qz ./LargeDataset
 
 # List ('l'), Test integrity ('t'), Extract full paths ('x'), or Extract flat ('e'):
 qz l --passphrase-env QZ_PW backup.qz
@@ -116,20 +124,32 @@ qz t --passphrase-env QZ_PW backup.qz
 qz x --passphrase-env QZ_PW backup.qz -o./Restored
 qz e --passphrase-env QZ_PW backup.qz -o./FlatOut -aou
 
-# Update ('u'), Rename ('rn'), Delete ('d'), BLAKE3/SHA-384 Checksums ('h'), or Benchmark ('b'):
+# Update ('u'), Rename ('rn'), Delete ('d'), BLAKE3/SHA-384 Checksums ('h'), Info ('i'), or Benchmark ('b'):
 qz u  --passphrase-env QZ_PW backup.qz ./Documents
 qz rn --passphrase-env QZ_PW backup.qz Documents/old.txt Documents/new.txt
 qz d  --passphrase-env QZ_PW backup.qz Documents/obsolete.txt
 qz h -scrc* ./Report.pdf
+qz i
 qz b
 
-# Scan removable USB drives & initialize / store / list / extract a 3-of-3 Multi-USB Quantum RAID-0 Vault from CLI:
+# NIST FIPS 203/204/205 PQC Keygen, Recipient-Key Encryption & Reed-Solomon (.par) Self-Healing:
+qz keygen --kind KEM --profile P384-MLKEM1024 --out-prefix ./alice_kem
+qz keygen --kind SIG --profile MLDSA87-ECDSAP384 --out-prefix ./alice_sig
+qz a -tqz --recipient-pub ./alice_kem.pub.json --signer-priv ./alice_sig.priv.json signed.qz ./Report.pdf
+qz repair-parity -i backup.qz
+
+# Scan removable USB drives & initialize / store / list / extract a 1..32-drive Quantum RAID-0 USB Vault from CLI:
 qz usb-scan
 qz usb-init --drives E:\ F:\ G:\ --label "FIELD-RAID0" --passphrase-env QZ_PW
 qz usb-store --vault-root E:\ --passphrase-env QZ_PW -i ./Documents ./Report.pdf
 qz usb-list --vault-root E:\ --passphrase-env QZ_PW
 qz usb-extract --vault-root E:\ --passphrase-env QZ_PW -o ./RestoredVault
 Remove-Item Env:\QZ_PW
+
+# Silent / Automated Windows Install & Uninstall (PowerShell / CMD / Scripts):
+QubitVault-Setup.exe --silent --user
+QubitVault-Setup.exe --silent --system
+Uninstall.exe --uninstall --silent
 ```
 
 ---
