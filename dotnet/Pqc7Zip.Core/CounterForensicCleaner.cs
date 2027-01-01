@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -73,11 +74,92 @@ public sealed record HostArtifactScrubOptions
 /// </summary>
 public static class CounterForensicCleaner
 {
-    private const int WipeBufferBytes = 4 * 1024 * 1024;          // 4 MiB streaming write buffer
-    private const long FreeSpaceSegmentMaxBytes = 512L * 1024 * 1024; // 512 MiB per temp container (FAT32/exFAT/NTFS safe)
+    private const int WipeBufferBytes = 8 * 1024 * 1024;               // 8 MiB aligned DMA / sequential streaming slice
+    private const int DirectDmaQueueDepth = 8;                         // 8 parallel in-flight NVMe DMA queues (64 MiB active window)
+    private const nuint DirectDmaPageAlign = 65536;                    // 64 KiB page alignment (satisfies all PCIe NVMe, RAID & UASP HBA masks)
+    private const FileOptions WinFileFlagNoBuffering = (FileOptions)0x20000000;
+    private const long FreeSpaceSegmentMaxBytes = 1024L * 1024 * 1024; // 1 GiB per container (FAT32/exFAT/NTFS safe, 2x fewer metadata ops)
     private const long SystemDriveSafetyReserveBytes = 512L * 1024 * 1024; // Keep 512 MiB breathing room on live OS drive
-    private const int ClusterAlignBytes = 4096;                   // 4 KiB standard NTFS/ext4/exFAT cluster slack alignment
+    private const int ClusterAlignBytes = 4096;                        // 4 KiB standard NTFS/ext4/exFAT cluster slack alignment
     private static readonly DateTime NeutralForensicEpochUtc = new(2000, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+    /// <summary>
+    /// 64 KiB page-aligned pinned unmanaged DMA buffer for Win32 FILE_FLAG_NO_BUFFERING zero-copy PCIe NVMe / USB4 I/O.
+    /// Zeroizes memory automatically before releasing unmanaged pages.
+    /// </summary>
+    private unsafe sealed class AlignedDmaBuffer : MemoryManager<byte>
+    {
+        private byte* _ptr;
+        private readonly int _len;
+
+        public AlignedDmaBuffer(int byteLength)
+        {
+            if (byteLength <= 0 || (byteLength % ClusterAlignBytes) != 0)
+                throw new ArgumentOutOfRangeException(nameof(byteLength), "DMA buffer length must be a positive multiple of 4096.");
+            _len = byteLength;
+            _ptr = (byte*)NativeMemory.AlignedAlloc((nuint)byteLength, DirectDmaPageAlign);
+            NativeMemory.Clear(_ptr, (nuint)byteLength);
+        }
+
+        public int Length => _len;
+        public override Span<byte> GetSpan() => _ptr is not null ? new Span<byte>(_ptr, _len) : Span<byte>.Empty;
+        public override MemoryHandle Pin(int elementIndex = 0) => new(_ptr + elementIndex);
+        public override void Unpin() { }
+
+        protected override void Dispose(bool disposing)
+        {
+            byte* p = _ptr;
+            _ptr = null;
+            if (p is not null)
+            {
+                CryptographicOperations.ZeroMemory(new Span<byte>(p, _len));
+                NativeMemory.AlignedFree(p);
+            }
+        }
+    }
+
+    public static string FormatThroughputAndEta(long bytesCompleted, long totalTargetBytes, double elapsedSeconds)
+    {
+        if (bytesCompleted <= 0 || elapsedSeconds <= 0.05)
+            return "";
+        double mbPerSec = (bytesCompleted / (1024.0 * 1024.0)) / elapsedSeconds;
+        string speedStr = mbPerSec >= 1000.0 ? $"{mbPerSec:N0} MB/s" : $"{mbPerSec:F0} MB/s";
+        if (totalTargetBytes <= bytesCompleted || mbPerSec <= 0.1)
+            return speedStr;
+        double remMb = (totalTargetBytes - bytesCompleted) / (1024.0 * 1024.0);
+        double etaSec = remMb / mbPerSec;
+        if (etaSec < 60.0)
+            return $"{speedStr} · ETA {Math.Max(1, (int)Math.Ceiling(etaSec))}s";
+        if (etaSec < 3600.0)
+        {
+            int mins = (int)(etaSec / 60.0);
+            int secs = (int)(etaSec % 60.0);
+            return $"{speedStr} · ETA {mins}m {secs:D2}s";
+        }
+        int hrs = (int)(etaSec / 3600.0);
+        int remMins = (int)((etaSec % 3600.0) / 60.0);
+        return $"{speedStr} · ETA {hrs}h {remMins:D2}m";
+    }
+
+    private static void FillPatternSpan(Span<byte> span, PassPattern pat)
+    {
+        if (pat.IsRandom)
+        {
+            RandomNumberGenerator.Fill(span);
+            return;
+        }
+        if (pat.B0 == pat.B1 && pat.B1 == pat.B2)
+        {
+            span.Fill(pat.B0);
+            return;
+        }
+        for (int i = 0; i < span.Length; i += 3)
+        {
+            span[i] = pat.B0;
+            if (i + 1 < span.Length) span[i + 1] = pat.B1;
+            if (i + 2 < span.Length) span[i + 2] = pat.B2;
+        }
+    }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct WIN32_FIND_STREAM_DATA
@@ -856,18 +938,21 @@ public static class CounterForensicCleaner
         long wipeLen = AlignToCluster(origLen);
         byte? expectedVerifyConstant = null;
 
-        using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 65536, FileOptions.WriteThrough))
+        using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 1024 * 1024, FileOptions.SequentialScan))
         {
             for (int p = 0; p < schedule.Count; p++)
             {
                 var pat = schedule[p];
+                if (!pat.IsRandom)
+                    FillPatternBuffer(workBuf, (int)Math.Min(workBuf.Length, wipeLen), pat);
                 fs.Seek(0, SeekOrigin.Begin);
                 long rem = wipeLen;
                 while (rem > 0)
                 {
                     OperationProgressContext.ThrowIfCancellationRequested();
                     int chunk = (int)Math.Min(workBuf.Length, rem);
-                    FillPatternBuffer(workBuf, chunk, pat);
+                    if (pat.IsRandom)
+                        FillPatternBuffer(workBuf, chunk, pat);
                     fs.Write(workBuf, 0, chunk);
                     rem -= chunk;
                     onBytesDelta?.Invoke(chunk);
@@ -1137,13 +1222,14 @@ public static class CounterForensicCleaner
 
             long expectedTotalWrite = Math.Max(1L, targetFreeBudget * schedule.Count);
             long freePassBytesWritten = 0;
+            var freeSw = Stopwatch.StartNew();
 
-            // Allocate 512 MiB segment files up to targetFreeBudget, + tail-cluster sweep down to 4 KiB
+            // Allocate 1 GiB segment files up to targetFreeBudget via Direct Unbuffered NVMe DMA (QD=8) + tail-cluster sweep
             var wipeSegments = new List<(string Path, long Length)>();
             long allocatedSoFar = 0;
             int segIdx = 0;
 
-            OperationProgressContext.Report(8, $"Allocating unallocated cluster containers on {targetRoot} ({targetFreeBudget / (1024 * 1024):N0} MB target)…");
+            OperationProgressContext.Report(8, $"Allocating & streaming Direct-DMA containers on {targetRoot} ({targetFreeBudget / (1024 * 1024):N0} MB target)…");
 
             while (allocatedSoFar < targetFreeBudget)
             {
@@ -1163,11 +1249,12 @@ public static class CounterForensicCleaner
                     workBuf,
                     delta =>
                     {
-                        freePassBytesWritten += delta;
-                        physicalWritten += delta;
-                        int pct = 8 + (int)Math.Min(78.0, (double)freePassBytesWritten * 78.0 / expectedTotalWrite);
+                        long curWritten = Interlocked.Add(ref freePassBytesWritten, delta);
+                        Interlocked.Add(ref physicalWritten, delta);
+                        int pct = 8 + (int)Math.Min(78.0, (double)curWritten * 78.0 / expectedTotalWrite);
+                        string spd = FormatThroughputAndEta(curWritten, expectedTotalWrite, freeSw.Elapsed.TotalSeconds);
                         OperationProgressContext.Report(pct,
-                            $"Pass 1/{schedule.Count} ({schedule[0].Desc}) · {freePassBytesWritten / (1024 * 1024):N0} MB written…");
+                            $"Pass 1/{schedule.Count} ({schedule[0].Desc}) · {curWritten / (1024 * 1024):N0} MB{(string.IsNullOrEmpty(spd) ? "" : " · " + spd)}");
                     });
 
                 if (actualSegLen <= 0)
@@ -1181,28 +1268,59 @@ public static class CounterForensicCleaner
                     break;
             }
 
-            // Execute remaining passes 2..N across all allocated free-space segments with WriteThrough + Flush(true)!
+            // Execute remaining passes 2..N across all pre-sized free-space segments using Direct-DMA QD=8 (fallback: 8 MiB SequentialScan)!
             for (int p = 1; p < schedule.Count; p++)
             {
                 var pat = schedule[p];
+                if (!pat.IsRandom)
+                    FillPatternBuffer(workBuf, workBuf.Length, pat);
+
                 foreach (var (segPath, segLen) in wipeSegments)
                 {
                     if (!File.Exists(segPath)) continue;
-                    using var fs = new FileStream(segPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 65536, FileOptions.WriteThrough);
+                    long alignedSeg = segLen & ~4095L;
+                    if (OperatingSystem.IsWindows() && alignedSeg >= WipeBufferBytes &&
+                        TryDirectDmaOverwriteExistingFile(segPath, alignedSeg, pat, delta =>
+                        {
+                            long curWritten = Interlocked.Add(ref freePassBytesWritten, delta);
+                            Interlocked.Add(ref physicalWritten, delta);
+                            int pct = 8 + (int)Math.Min(78.0, (double)curWritten * 78.0 / expectedTotalWrite);
+                            string spd = FormatThroughputAndEta(curWritten, expectedTotalWrite, freeSw.Elapsed.TotalSeconds);
+                            OperationProgressContext.Report(pct,
+                                $"Pass {p + 1}/{schedule.Count} ({pat.Desc}) · {curWritten / (1024 * 1024):N0} MB{(string.IsNullOrEmpty(spd) ? "" : " · " + spd)}");
+                        }))
+                    {
+                        long tail = segLen - alignedSeg;
+                        if (tail > 0)
+                        {
+                            using var tfs = new FileStream(segPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 65536);
+                            tfs.Seek(alignedSeg, SeekOrigin.Begin);
+                            if (pat.IsRandom) FillPatternBuffer(workBuf, (int)tail, pat);
+                            tfs.Write(workBuf, 0, (int)tail);
+                            tfs.Flush(flushToDisk: true);
+                            Interlocked.Add(ref freePassBytesWritten, tail);
+                            Interlocked.Add(ref physicalWritten, tail);
+                        }
+                        continue;
+                    }
+
+                    using var fs = new FileStream(segPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 1024 * 1024, FileOptions.SequentialScan);
                     fs.Seek(0, SeekOrigin.Begin);
                     long rem = segLen;
                     while (rem > 0)
                     {
                         OperationProgressContext.ThrowIfCancellationRequested();
                         int chunk = (int)Math.Min(workBuf.Length, rem);
-                        FillPatternBuffer(workBuf, chunk, pat);
+                        if (pat.IsRandom)
+                            FillPatternBuffer(workBuf, chunk, pat);
                         fs.Write(workBuf, 0, chunk);
                         rem -= chunk;
-                        freePassBytesWritten += chunk;
-                        physicalWritten += chunk;
-                        int pct = 8 + (int)Math.Min(78.0, (double)freePassBytesWritten * 78.0 / expectedTotalWrite);
+                        long curWritten = Interlocked.Add(ref freePassBytesWritten, chunk);
+                        Interlocked.Add(ref physicalWritten, chunk);
+                        int pct = 8 + (int)Math.Min(78.0, (double)curWritten * 78.0 / expectedTotalWrite);
+                        string spd = FormatThroughputAndEta(curWritten, expectedTotalWrite, freeSw.Elapsed.TotalSeconds);
                         OperationProgressContext.Report(pct,
-                            $"Pass {p + 1}/{schedule.Count} ({pat.Desc}) · {freePassBytesWritten / (1024 * 1024):N0} MB written…");
+                            $"Pass {p + 1}/{schedule.Count} ({pat.Desc}) · {curWritten / (1024 * 1024):N0} MB{(string.IsNullOrEmpty(spd) ? "" : " · " + spd)}");
                     }
                     fs.Flush(flushToDisk: true);
                 }
@@ -1324,6 +1442,104 @@ public static class CounterForensicCleaner
             sw.Elapsed.TotalSeconds);
     }
 
+    private static void StreamAlignedDmaQueueDepth8(
+        SafeFileHandle asyncHandle,
+        long alignedBytes,
+        PassPattern pat,
+        CancellationToken cancelToken,
+        Action<long>? onBytesDelta)
+    {
+        if (alignedBytes <= 0) return;
+
+        bool constantPattern = !pat.IsRandom;
+        int bufSlots = constantPattern ? 1 : DirectDmaQueueDepth;
+        var dmaBuffers = new AlignedDmaBuffer[bufSlots];
+        for (int b = 0; b < bufSlots; b++)
+        {
+            dmaBuffers[b] = new AlignedDmaBuffer(WipeBufferBytes);
+            if (constantPattern)
+                FillPatternSpan(dmaBuffers[b].GetSpan(), pat);
+        }
+
+        long nextOffset = 0;
+        int queueCount = (int)Math.Min(DirectDmaQueueDepth, Math.Max(1L, (alignedBytes + WipeBufferBytes - 1) / WipeBufferBytes));
+        var workers = new Task[queueCount];
+
+        try
+        {
+            for (int q = 0; q < queueCount; q++)
+            {
+                int slotIdx = constantPattern ? 0 : q;
+                workers[q] = Task.Run(async () =>
+                {
+                    var slotBuf = dmaBuffers[slotIdx];
+                    while (true)
+                    {
+                        cancelToken.ThrowIfCancellationRequested();
+                        long off = Interlocked.Add(ref nextOffset, WipeBufferBytes) - WipeBufferBytes;
+                        if (off >= alignedBytes)
+                            break;
+
+                        int chunk = (int)Math.Min(WipeBufferBytes, alignedBytes - off);
+                        if (pat.IsRandom)
+                            RandomNumberGenerator.Fill(slotBuf.GetSpan()[..chunk]);
+
+                        await RandomAccess.WriteAsync(asyncHandle, slotBuf.Memory[..chunk], off, cancelToken).ConfigureAwait(false);
+                        onBytesDelta?.Invoke(chunk);
+                    }
+                });
+            }
+
+            Task.WaitAll(workers);
+            _ = FlushFileBuffers(asyncHandle);
+        }
+        catch (AggregateException aex)
+        {
+            try { Task.WaitAll(workers); } catch { }
+            var flat = aex.Flatten();
+            var cancelEx = flat.InnerExceptions.OfType<OperationCanceledException>().FirstOrDefault();
+            if (cancelEx is not null)
+                throw cancelEx;
+            throw flat.InnerExceptions[0];
+        }
+        finally
+        {
+            try { Task.WaitAll(workers.Where(w => w is not null).ToArray()); } catch { }
+            foreach (var db in dmaBuffers)
+                ((IDisposable?)db)?.Dispose();
+        }
+    }
+
+    private static bool TryDirectDmaOverwriteExistingFile(
+        string filePath,
+        long alignedTargetLen,
+        PassPattern pat,
+        Action<long>? onDelta)
+    {
+        if (!OperatingSystem.IsWindows() || alignedTargetLen < WipeBufferBytes || (alignedTargetLen & 4095L) != 0)
+            return false;
+
+        try
+        {
+            using SafeFileHandle h = File.OpenHandle(
+                filePath,
+                FileMode.Open,
+                FileAccess.ReadWrite,
+                FileShare.None,
+                FileOptions.Asynchronous | WinFileFlagNoBuffering);
+            StreamAlignedDmaQueueDepth8(h, alignedTargetLen, pat, OperationProgressContext.CancellationToken, onDelta);
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static long CreateAndWriteFirstPassSegment(
         string segPath,
         long targetLen,
@@ -1331,29 +1547,74 @@ public static class CounterForensicCleaner
         byte[] workBuf,
         Action<long>? onDelta)
     {
+        long alignedTarget = targetLen & ~4095L;
+        if (OperatingSystem.IsWindows() && alignedTarget >= WipeBufferBytes)
+        {
+            long dmaWritten = 0;
+            try
+            {
+                using (SafeFileHandle h = File.OpenHandle(
+                    segPath,
+                    FileMode.CreateNew,
+                    FileAccess.ReadWrite,
+                    FileShare.None,
+                    FileOptions.Asynchronous | WinFileFlagNoBuffering,
+                    preallocationSize: alignedTarget))
+                {
+                    StreamAlignedDmaQueueDepth8(
+                        h,
+                        alignedTarget,
+                        pat,
+                        OperationProgressContext.CancellationToken,
+                        delta =>
+                        {
+                            Interlocked.Add(ref dmaWritten, delta);
+                            onDelta?.Invoke(delta);
+                        });
+                }
+                return alignedTarget;
+            }
+            catch (OperationCanceledException)
+            {
+                try { if (File.Exists(segPath)) File.Delete(segPath); } catch { }
+                throw;
+            }
+            catch
+            {
+                try { if (File.Exists(segPath)) File.Delete(segPath); } catch { }
+                if (dmaWritten > 0)
+                    onDelta?.Invoke(-dmaWritten);
+            }
+        }
+
         long written = 0;
+        if (!pat.IsRandom)
+            FillPatternBuffer(workBuf, workBuf.Length, pat);
+
         try
         {
-            using var fs = new FileStream(segPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, FileOptions.WriteThrough);
+            using var fs = new FileStream(segPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1024 * 1024, FileOptions.SequentialScan);
+            try { fs.SetLength(targetLen); } catch { }
             while (written < targetLen)
             {
                 OperationProgressContext.ThrowIfCancellationRequested();
                 int chunk = (int)Math.Min(workBuf.Length, targetLen - written);
                 try
                 {
-                    FillPatternBuffer(workBuf, chunk, pat);
+                    if (pat.IsRandom)
+                        FillPatternBuffer(workBuf, chunk, pat);
                     fs.Write(workBuf, 0, chunk);
                     written += chunk;
                     onDelta?.Invoke(chunk);
                 }
                 catch (IOException)
                 {
-                    // Reached exact physical cluster boundary — step down to 4 KiB cluster writes
                     if (chunk <= ClusterAlignBytes) break;
                     int smallChunk = ClusterAlignBytes;
                     try
                     {
-                        FillPatternBuffer(workBuf, smallChunk, pat);
+                        if (pat.IsRandom)
+                            FillPatternBuffer(workBuf, smallChunk, pat);
                         fs.Write(workBuf, 0, smallChunk);
                         written += smallChunk;
                         onDelta?.Invoke(smallChunk);
@@ -1364,11 +1625,14 @@ public static class CounterForensicCleaner
                     }
                 }
             }
+            if (fs.Length > written)
+            {
+                try { fs.SetLength(written); } catch { }
+            }
             fs.Flush(flushToDisk: true);
         }
         catch (IOException)
         {
-            // Disk reached physical capacity
         }
         if (written == 0)
         {
@@ -1906,146 +2170,181 @@ public static class CounterForensicCleaner
         verifiedOk = verifyFinalPass;
 
         string devicePath = @"\\.\" + driveSpec;
-        OperationProgressContext.Report(3, $"Locking & dismounting volume {driveSpec}\\ for raw physical sector sanitization…");
+        OperationProgressContext.Report(3, $"Locking & dismounting {driveSpec}\\ for Direct-DMA NVMe / Bus sanitization (Queue Depth {DirectDmaQueueDepth})…");
 
-        using SafeFileHandle hVol = CreateFileW(
-            devicePath,
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            IntPtr.Zero,
-            OPEN_EXISTING,
-            FILE_FLAG_WRITE_THROUGH,
-            IntPtr.Zero);
-
-        if (hVol.IsInvalid)
-            return false;
-
-        bool locked = DeviceIoControl(hVol, FSCTL_LOCK_VOLUME, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero);
-        if (!locked)
-        {
-            // Open Explorer / Defender handles exist on I:\ — force dismount to invalidate open handles cleanly
-            bool dismounted = DeviceIoControl(hVol, FSCTL_DISMOUNT_VOLUME, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero);
-            if (!dismounted)
-                return false;
-            _ = DeviceIoControl(hVol, FSCTL_LOCK_VOLUME, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero);
-        }
-
-        _ = DeviceIoControl(hVol, FSCTL_ALLOW_EXTENDED_DASD_IO, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero);
-
-        long partLen = 0;
-        if (!DeviceIoControl(hVol, IOCTL_DISK_GET_LENGTH_INFO, IntPtr.Zero, 0, out partLen, sizeof(long), out _, IntPtr.Zero) || partLen <= 0)
-        {
-            try { partLen = new DriveInfo(driveSpec + "\\").TotalSize; } catch { }
-        }
-        if (partLen <= 0)
-            return false;
-
-        // Align raw sector write length down to 4,096-byte physical sector multiple (covers 99.999999% of partition)
-        long alignedLen = partLen & ~4095L;
-        if (alignedLen <= 0)
-            return false;
-
-        byte[] workBuf = new byte[WipeBufferBytes];
-        byte[] verifyBuf = verifyFinalPass ? new byte[65536] : [];
-        bool touchedBootSector = false;
-
+        SafeFileHandle? hVol = null;
         try
         {
-            long expectedTotal = Math.Max(1L, alignedLen * schedule.Count);
-
-            for (int p = 0; p < schedule.Count; p++)
+            hVol = File.OpenHandle(
+                devicePath,
+                FileMode.Open,
+                FileAccess.ReadWrite,
+                FileShare.ReadWrite,
+                FileOptions.Asynchronous | WinFileFlagNoBuffering);
+        }
+        catch
+        {
+            try
             {
-                var pat = schedule[p];
-                long offset = 0;
-                while (offset < alignedLen)
+                hVol = File.OpenHandle(
+                    devicePath,
+                    FileMode.Open,
+                    FileAccess.ReadWrite,
+                    FileShare.ReadWrite,
+                    FileOptions.Asynchronous | FileOptions.SequentialScan);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        using (hVol)
+        {
+            if (hVol.IsInvalid)
+                return false;
+
+            bool locked = DeviceIoControl(hVol, FSCTL_LOCK_VOLUME, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero);
+            if (!locked)
+            {
+                bool dismounted = DeviceIoControl(hVol, FSCTL_DISMOUNT_VOLUME, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero);
+                if (!dismounted)
+                    return false;
+                _ = DeviceIoControl(hVol, FSCTL_LOCK_VOLUME, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero);
+            }
+
+            _ = DeviceIoControl(hVol, FSCTL_ALLOW_EXTENDED_DASD_IO, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero);
+
+            long partLen = 0;
+            if (!DeviceIoControl(hVol, IOCTL_DISK_GET_LENGTH_INFO, IntPtr.Zero, 0, out partLen, sizeof(long), out _, IntPtr.Zero) || partLen <= 0)
+            {
+                try { partLen = new DriveInfo(driveSpec + "\\").TotalSize; } catch { }
+            }
+            if (partLen <= 0)
+                return false;
+
+            long alignedLen = partLen & ~4095L;
+            if (alignedLen <= 0)
+                return false;
+
+            bool touchedBootSector = false;
+            long totalWrittenAtomic = 0;
+            var rawSw = Stopwatch.StartNew();
+
+            try
+            {
+                long expectedTotal = Math.Max(1L, alignedLen * schedule.Count);
+
+                var probeDma = new AlignedDmaBuffer(ClusterAlignBytes);
+                using ((IDisposable)probeDma)
                 {
-                    OperationProgressContext.ThrowIfCancellationRequested();
-                    int chunk = (int)Math.Min(workBuf.Length, alignedLen - offset);
-                    FillPatternBuffer(workBuf, chunk, pat);
+                    FillPatternSpan(probeDma.GetSpan(), schedule[0]);
                     try
                     {
-                        RandomAccess.Write(hVol, workBuf.AsSpan(0, chunk), offset);
+                        RandomAccess.WriteAsync(hVol, probeDma.Memory, 0, OperationProgressContext.CancellationToken)
+                            .AsTask().GetAwaiter().GetResult();
+                        touchedBootSector = true;
                     }
-                    catch (IOException) when (!touchedBootSector)
+                    catch (OperationCanceledException)
                     {
-                        // Filter driver blocked raw sector 0 write -> unlock & fall back cleanly to Tier B before modifying disk!
+                        throw;
+                    }
+                    catch (IOException)
+                    {
                         try { _ = DeviceIoControl(hVol, FSCTL_UNLOCK_VOLUME, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero); } catch { }
                         return false;
                     }
-                    touchedBootSector = true;
-                    offset += chunk;
-                    physicalWritten += chunk;
-
-                    int pct = 5 + (int)Math.Min(86.0, (double)physicalWritten * 86.0 / expectedTotal);
-                    OperationProgressContext.Report(
-                        pct,
-                        $"Pass {p + 1}/{schedule.Count} ({pat.Desc}) · {offset / (1024 * 1024):N0} / {alignedLen / (1024 * 1024):N0} MB wiped on {driveSpec}\\…");
                 }
 
-                // Overwrite any trailing 512-byte sectors (e.g. NTFS backup boot sector at partition end)
-                long tailBytes = partLen - alignedLen;
-                if (tailBytes > 0 && (tailBytes % 512L) == 0 && tailBytes <= workBuf.Length)
+                for (int p = 0; p < schedule.Count; p++)
                 {
-                    try
-                    {
-                        FillPatternBuffer(workBuf, (int)tailBytes, pat);
-                        RandomAccess.Write(hVol, workBuf.AsSpan(0, (int)tailBytes), alignedLen);
-                        physicalWritten += tailBytes;
-                    }
-                    catch { /* 4Kn native sector drive has no 512B tail */ }
-                }
-
-                _ = FlushFileBuffers(hVol);
-            }
-
-            if (verifyFinalPass && verifyBuf.Length > 0)
-            {
-                OperationProgressContext.Report(92, $"Verifying physical sector read-back on {driveSpec}\\…");
-                var finalPat = schedule[^1];
-                byte? expConst = (!finalPat.IsRandom && finalPat.B0 == finalPat.B1 && finalPat.B1 == finalPat.B2) ? finalPat.B0 : null;
-                long[] offsets = alignedLen <= verifyBuf.Length
-                    ? [0L]
-                    : [0L, (alignedLen / 2) & ~4095L, Math.Max(0L, (alignedLen - verifyBuf.Length) & ~4095L)];
-                foreach (long off in offsets)
-                {
-                    OperationProgressContext.ThrowIfCancellationRequested();
-                    int toRead = (int)Math.Min(verifyBuf.Length, alignedLen - off);
-                    int got = RandomAccess.Read(hVol, verifyBuf.AsSpan(0, toRead), off);
-                    if (got != toRead) { verifiedOk = false; break; }
-                    if (expConst is byte bVal)
-                    {
-                        for (int i = 0; i < got; i++)
+                    var pat = schedule[p];
+                    long passWritten = 0;
+                    StreamAlignedDmaQueueDepth8(
+                        hVol,
+                        alignedLen,
+                        pat,
+                        OperationProgressContext.CancellationToken,
+                        delta =>
                         {
-                            if (verifyBuf[i] != bVal) { verifiedOk = false; break; }
+                            long curPass = Interlocked.Add(ref passWritten, delta);
+                            long curAll = Interlocked.Add(ref totalWrittenAtomic, delta);
+                            int pct = 5 + (int)Math.Min(86.0, (double)curAll * 86.0 / expectedTotal);
+                            string spd = FormatThroughputAndEta(curAll, expectedTotal, rawSw.Elapsed.TotalSeconds);
+                            OperationProgressContext.Report(
+                                pct,
+                                $"Pass {p + 1}/{schedule.Count} ({pat.Desc}) · {curPass / (1024 * 1024):N0} / {alignedLen / (1024 * 1024):N0} MB on {driveSpec}\\ · {spd}");
+                        });
+
+                    long tailBytes = partLen - alignedLen;
+                    if (tailBytes > 0 && (tailBytes % 512L) == 0 && tailBytes <= ClusterAlignBytes)
+                    {
+                        try
+                        {
+                            var tailDma = new AlignedDmaBuffer(ClusterAlignBytes);
+                            using var tailDisp = (IDisposable)tailDma;
+                            FillPatternSpan(tailDma.GetSpan()[..(int)tailBytes], pat);
+                            RandomAccess.WriteAsync(hVol, tailDma.Memory[..(int)tailBytes], alignedLen, OperationProgressContext.CancellationToken)
+                                .AsTask().GetAwaiter().GetResult();
+                            Interlocked.Add(ref totalWrittenAtomic, tailBytes);
+                        }
+                        catch { }
+                    }
+
+                    _ = FlushFileBuffers(hVol);
+                }
+
+                physicalWritten = Interlocked.Read(ref totalWrittenAtomic);
+
+                if (verifyFinalPass)
+                {
+                    OperationProgressContext.Report(92, $"Verifying Direct-DMA physical sector read-back on {driveSpec}\\…");
+                    const int verifyBytes = 65536;
+                    var verifyDma = new AlignedDmaBuffer(verifyBytes);
+                    using var verifyDisp = (IDisposable)verifyDma;
+                    var finalPat = schedule[^1];
+                    byte? expConst = (!finalPat.IsRandom && finalPat.B0 == finalPat.B1 && finalPat.B1 == finalPat.B2) ? finalPat.B0 : null;
+                    long[] offsets = alignedLen <= verifyBytes
+                        ? [0L]
+                        : [0L, (alignedLen / 2) & ~4095L, Math.Max(0L, (alignedLen - verifyBytes) & ~4095L)];
+                    foreach (long off in offsets)
+                    {
+                        OperationProgressContext.ThrowIfCancellationRequested();
+                        int toRead = (int)Math.Min(verifyBytes, alignedLen - off);
+                        int got = RandomAccess.ReadAsync(hVol, verifyDma.Memory[..toRead], off, OperationProgressContext.CancellationToken)
+                            .AsTask().GetAwaiter().GetResult();
+                        if (got != toRead) { verifiedOk = false; break; }
+                        if (expConst is byte bVal)
+                        {
+                            ReadOnlySpan<byte> vSpan = verifyDma.GetSpan()[..got];
+                            for (int i = 0; i < vSpan.Length; i++)
+                            {
+                                if (vSpan[i] != bVal) { verifiedOk = false; break; }
+                            }
                         }
                     }
                 }
             }
-        }
-        catch (OperationCanceledException)
-        {
-            // Unlock & close raw volume handle and re-initialize a clean empty filesystem so Explorer never sees an unformatted RAW drive!
-            if (touchedBootSector)
+            catch (OperationCanceledException)
             {
-                try { _ = DeviceIoControl(hVol, FSCTL_UNLOCK_VOLUME, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero); } catch { }
-                hVol.Close();
-                try
+                physicalWritten = Interlocked.Read(ref totalWrittenAtomic);
+                if (touchedBootSector)
                 {
-                    OperationProgressContext.Report(98, $"Restoring clean {safeFs} filesystem on {driveSpec}\\ after cancel…");
-                    QuickFormatWindowsVolume(driveSpec, safeFs, safeLabel);
+                    try { _ = DeviceIoControl(hVol, FSCTL_UNLOCK_VOLUME, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero); } catch { }
+                    hVol.Close();
+                    try
+                    {
+                        OperationProgressContext.Report(98, $"Restoring clean {safeFs} filesystem on {driveSpec}\\ after cancel…");
+                        QuickFormatWindowsVolume(driveSpec, safeFs, safeLabel);
+                    }
+                    catch { }
                 }
-                catch { }
+                throw;
             }
-            throw;
-        }
-        finally
-        {
-            CryptoEngine.Zeroize(workBuf);
-            CryptoEngine.Zeroize(verifyBuf);
-        }
 
-        try { _ = DeviceIoControl(hVol, FSCTL_UNLOCK_VOLUME, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero); } catch { }
-        hVol.Close();
+            try { _ = DeviceIoControl(hVol, FSCTL_UNLOCK_VOLUME, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero); } catch { }
+            hVol.Close();
+        }
 
         OperationProgressContext.Report(96, $"Initializing clean {safeFs} filesystem on wiped volume {driveSpec}\\…");
         QuickFormatWindowsVolume(driveSpec, safeFs, safeLabel);

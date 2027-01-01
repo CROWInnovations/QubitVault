@@ -2300,20 +2300,21 @@ public static class UsbVaultEngine
         }
 
         int rrCursor = RandomNumberGenerator.GetInt32(nDrives);
-        byte[] chunkBuf = new byte[StripePlainChunkBytes];
         var supersededEntries = new List<JsonObject>();
         var newlyWrittenBlocks = new List<(int MemberIdx, string BlkId)>();
+        const int RaidWaveStripes = 32; // 32 x 512 KiB = 16 MiB parallel multi-core + multi-drive RAID-0 wave!
 
         try
         {
             int ingestIdx = 0;
             foreach (var (relpath, srcFi) in toIngest)
             {
+                OperationProgressContext.ThrowIfCancellationRequested();
                 ingestIdx++;
                 OperationProgressContext.Report(
                     10 + ((ingestIdx - 1) * 82) / Math.Max(1, toIngest.Count),
-                    $"Encrypting & striping ({ingestIdx}/{toIngest.Count}): {relpath} across {nDrives} USB drive(s)…");
-                // Copy-on-Write: NEVER delete old stripes before the new stripes & new index.vault commit across all drives!
+                    $"Parallel-encrypting & RAID-0 striping ({ingestIdx}/{toIngest.Count}): {relpath} across {nDrives} drive(s)…");
+
                 if (existingByRel.TryGetValue(relpath, out var oldEntry))
                     supersededEntries.Add(oldEntry);
 
@@ -2322,55 +2323,145 @@ public static class UsbVaultEngine
                 var hb3 = new Blake3Digest(256);
                 long totalPlain = 0;
                 var stripesMeta = new JsonArray();
-                int stripeIdx = 0;
+                int stripeIdxBase = 0;
 
-                using (var fs = srcFi.OpenRead())
+                byte[][] wavePlain = new byte[RaidWaveStripes][];
+                int[] wavePlainLens = new int[RaidWaveStripes];
+                byte[][] waveComp = new byte[RaidWaveStripes][];
+                string[] waveBlkIds = new string[RaidWaveStripes];
+                int[] waveMembers = new int[RaidWaveStripes];
+                byte[][] waveRawBlk = new byte[RaidWaveStripes][];
+
+                using (var fs = new FileStream(srcFi.FullName, FileMode.Open, FileAccess.Read, FileShare.Read, 1024 * 1024, FileOptions.SequentialScan))
                 {
-                    while (true)
+                    bool eofReached = false;
+                    while (!eofReached)
                     {
-                        int read = fs.Read(chunkBuf, 0, chunkBuf.Length);
-                        if (read == 0 && stripeIdx > 0) break;
-                        byte[] slice = chunkBuf.AsSpan(0, read).ToArray();
-                        h384.AppendData(slice);
-                        hb3.BlockUpdate(slice, 0, slice.Length);
-                        totalPlain += read;
+                        OperationProgressContext.ThrowIfCancellationRequested();
+                        int waveCount = 0;
 
-                        byte[] comp = CodecsAndVolumes.CompressBytes(codec, slice, level: 4);
-                        int chosenMember = -1;
-                        for (int off = 0; off < nDrives; off++)
+                        while (waveCount < RaidWaveStripes)
                         {
-                            int cand = (rrCursor + off) % nDrives;
-                            if (freePerDrive[cand] >= comp.Length + 4096)
+                            byte[] buf = new byte[StripePlainChunkBytes];
+                            int got = 0;
+                            while (got < buf.Length)
                             {
-                                chosenMember = cand;
-                                rrCursor = (cand + 1) % nDrives;
+                                int r = fs.Read(buf, got, buf.Length - got);
+                                if (r <= 0) break;
+                                got += r;
+                            }
+
+                            if (got == 0)
+                            {
+                                eofReached = true;
+                                if (stripeIdxBase == 0 && waveCount == 0)
+                                {
+                                    // Empty 0-byte file still records 1 authenticated 0-byte stripe
+                                    wavePlain[0] = [];
+                                    wavePlainLens[0] = 0;
+                                    waveCount = 1;
+                                }
+                                break;
+                            }
+
+                            wavePlain[waveCount] = got == buf.Length ? buf : buf.AsSpan(0, got).ToArray();
+                            wavePlainLens[waveCount] = got;
+                            totalPlain += got;
+
+                            byte[] curSlice = wavePlain[waveCount];
+                            Parallel.Invoke(
+                                () => h384.AppendData(curSlice),
+                                () => hb3.BlockUpdate(curSlice, 0, curSlice.Length));
+
+                            waveCount++;
+                            if (got < StripePlainChunkBytes)
+                            {
+                                eofReached = true;
                                 break;
                             }
                         }
-                        if (chosenMember < 0)
-                            throw new IOException("Insufficient partition budget or free space across USB RAID-0 array.");
 
-                        string blkId = Convert.ToHexStringLower(CryptoEngine.GenerateConditionedSeed(16, "USB-STRIPE-BLKID-128B"));
-                        newlyWrittenBlocks.Add((chosenMember, blkId));
-                        if (newlyWrittenBlocks.Count == 1 || (newlyWrittenBlocks.Count % 16) == 0)
-                            WritePendingTxJournal(roots, dek, newlyWrittenBlocks);
+                        if (waveCount == 0)
+                            break;
 
-                        byte[] nonce = CryptoEngine.GenerateConditionedSeed(12, "USB-STRIPE-NONCE-96B");
-                        byte[] aad = Encoding.ASCII.GetBytes($"PQC7Z-STRIPE-V2|{arrayUuid}|{fileId}|{stripeIdx}|{chosenMember}|{blkId}");
-                        byte[] ctBlk = CryptoEngine.AeadEncrypt("CASCADE-AES256GCM-CHACHA20", dek, nonce, comp, aad);
-                        byte[] rawBlk = CryptoEngine.CombineBytes(nonce, ctBlk);
-                        CodecsAndVolumes.AtomicWrite(Path.Combine(roots[chosenMember], VaultDirName, "blocks", $"{blkId}.blk"), rawBlk);
-                        freePerDrive[chosenMember] -= rawBlk.Length;
-
-                        stripesMeta.Add(new JsonObject
+                        // Step 1: Compress all stripes in the wave in parallel across CPU cores!
+                        string waveCodec = codec.ToUpperInvariant();
+                        Parallel.For(0, waveCount, w =>
                         {
-                            ["s"] = stripeIdx,
-                            ["m"] = chosenMember,
-                            ["b"] = blkId,
-                            ["plen"] = read,
+                            if (waveCodec == "ZSTD")
+                            {
+                                using var zc = new ZstdSharp.Compressor(4);
+                                waveComp[w] = zc.Wrap(wavePlain[w].AsSpan(0, wavePlainLens[w])).ToArray();
+                            }
+                            else
+                            {
+                                waveComp[w] = CodecsAndVolumes.CompressBytes(waveCodec, wavePlain[w], level: 4);
+                            }
+                            waveBlkIds[w] = Convert.ToHexStringLower(CryptoEngine.GenerateConditionedSeed(16, "USB-STRIPE-BLKID-128B"));
                         });
-                        stripeIdx++;
-                        if (read == 0) break;
+
+                        // Step 2: Assign round-robin member drives & record pending tx journal before writing blocks
+                        for (int w = 0; w < waveCount; w++)
+                        {
+                            int chosenMember = -1;
+                            for (int off = 0; off < nDrives; off++)
+                            {
+                                int cand = (rrCursor + off) % nDrives;
+                                if (freePerDrive[cand] >= waveComp[w].Length + 4096)
+                                {
+                                    chosenMember = cand;
+                                    rrCursor = (cand + 1) % nDrives;
+                                    break;
+                                }
+                            }
+                            if (chosenMember < 0)
+                                throw new IOException("Insufficient partition budget or free space across USB RAID-0 array.");
+
+                            waveMembers[w] = chosenMember;
+                            newlyWrittenBlocks.Add((chosenMember, waveBlkIds[w]));
+                            freePerDrive[chosenMember] -= (waveComp[w].Length + 44);
+                        }
+                        WritePendingTxJournal(roots, dek, newlyWrittenBlocks);
+
+                        // Step 3: Encrypt all stripes in parallel across CPU cores & write simultaneously across all N USB/NVMe drives!
+                        int baseS = stripeIdxBase;
+                        try
+                        {
+                            Parallel.For(0, waveCount, w =>
+                            {
+                                int sIdx = baseS + w;
+                                int mIdx = waveMembers[w];
+                                string bId = waveBlkIds[w];
+                                byte[] nonce = CryptoEngine.GenerateConditionedSeed(12, "USB-STRIPE-NONCE-96B");
+                                byte[] aad = Encoding.ASCII.GetBytes($"PQC7Z-STRIPE-V2|{arrayUuid}|{fileId}|{sIdx}|{mIdx}|{bId}");
+                                byte[] ctBlk = CryptoEngine.AeadEncryptSpan("CASCADE-AES256GCM-CHACHA20", dek, nonce, waveComp[w], aad);
+                                byte[] rawBlk = new byte[12 + ctBlk.Length];
+                                Buffer.BlockCopy(nonce, 0, rawBlk, 0, 12);
+                                Buffer.BlockCopy(ctBlk, 0, rawBlk, 12, ctBlk.Length);
+                                waveRawBlk[w] = rawBlk;
+
+                                WriteStripeBlockFastAtomic(Path.Combine(roots[mIdx], VaultDirName, "blocks", $"{bId}.blk"), rawBlk);
+                            });
+                        }
+                        catch (AggregateException aex)
+                        {
+                            throw aex.Flatten().InnerExceptions[0];
+                        }
+
+                        for (int w = 0; w < waveCount; w++)
+                        {
+                            stripesMeta.Add(new JsonObject
+                            {
+                                ["s"] = stripeIdxBase + w,
+                                ["m"] = waveMembers[w],
+                                ["b"] = waveBlkIds[w],
+                                ["plen"] = wavePlainLens[w],
+                            });
+                            wavePlain[w] = null!;
+                            waveComp[w] = null!;
+                            waveRawBlk[w] = null!;
+                        }
+                        stripeIdxBase += waveCount;
                     }
                 }
 
@@ -2453,37 +2544,67 @@ public static class UsbVaultEngine
 
             try
             {
-                using (var outFs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, FileOptions.WriteThrough))
+                using (var outFs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1024 * 1024, FileOptions.SequentialScan))
                 {
-                    int expectedS = 0;
-                    foreach (var stNode in e["stripes"]?.AsArray() ?? [])
+                    var stripeNodes = (e["stripes"]?.AsArray() ?? []).Select(n => n!.AsObject()).ToList();
+                    for (int sCheck = 0; sCheck < stripeNodes.Count; sCheck++)
                     {
-                        var st = stNode!.AsObject();
-                        if (st["s"]!.GetValue<int>() != expectedS)
+                        if (stripeNodes[sCheck]["s"]!.GetValue<int>() != sCheck)
                             throw new InvalidDataException("RAID-0 stripe sequence tamper detected.");
-                        int mIdx = st["m"]!.GetValue<int>();
-                        string blkId = st["b"]!.GetValue<string>();
-                        if (mIdx < 0 || mIdx >= roots.Count)
+                        int mChk = stripeNodes[sCheck]["m"]!.GetValue<int>();
+                        if (mChk < 0 || mChk >= roots.Count)
                             throw new InvalidDataException("Invalid RAID-0 member index.");
-                        string blkPath = Path.Combine(roots[mIdx], VaultDirName, "blocks", $"{blkId}.blk");
-                        if (!File.Exists(blkPath))
-                            throw new FileNotFoundException($"Missing RAID-0 stripe block on Member {mIdx}.");
-                        byte[] rawBlk = File.ReadAllBytes(blkPath);
-                        if (rawBlk.Length < 28)
-                            throw new InvalidDataException("Truncated RAID-0 stripe block.");
-                        byte[] aad = Encoding.ASCII.GetBytes($"PQC7Z-STRIPE-V2|{arrayUuid}|{fileId}|{expectedS}|{mIdx}|{blkId}");
-                        byte[] comp = CryptoEngine.AeadDecrypt("CASCADE-AES256GCM-CHACHA20", dek, rawBlk[..12], rawBlk[12..], aad);
-                        byte[] plainChunk = CodecsAndVolumes.DecompressBytes(codec, comp, StripePlainChunkBytes + 4096);
-                        if (plainChunk.Length != st["plen"]!.GetValue<int>())
-                            throw new InvalidDataException("RAID-0 stripe plaintext length mismatch.");
-                        if (plainChunk.Length > 0)
+                    }
+
+                    const int ExtractWave = 32;
+                    byte[][] plainWave = new byte[ExtractWave][];
+
+                    for (int baseIdx = 0; baseIdx < stripeNodes.Count; baseIdx += ExtractWave)
+                    {
+                        OperationProgressContext.ThrowIfCancellationRequested();
+                        int waveCount = Math.Min(ExtractWave, stripeNodes.Count - baseIdx);
+
+                        try
                         {
-                            outFs.Write(plainChunk);
-                            h384.AppendData(plainChunk);
-                            hb3.BlockUpdate(plainChunk, 0, plainChunk.Length);
-                            writtenLen += plainChunk.Length;
+                            // Read + AEAD-decrypt + ZSTD-decompress up to 32 stripes in parallel across all N USB/NVMe drives & CPU cores!
+                            Parallel.For(0, waveCount, w =>
+                            {
+                                int sOrd = baseIdx + w;
+                                var st = stripeNodes[sOrd];
+                                int mIdx = st["m"]!.GetValue<int>();
+                                string blkId = st["b"]!.GetValue<string>();
+                                string blkPath = Path.Combine(roots[mIdx], VaultDirName, "blocks", $"{blkId}.blk");
+                                if (!File.Exists(blkPath))
+                                    throw new FileNotFoundException($"Missing RAID-0 stripe block on Member {mIdx}.");
+                                byte[] rawBlk = File.ReadAllBytes(blkPath);
+                                if (rawBlk.Length < 28)
+                                    throw new InvalidDataException("Truncated RAID-0 stripe block.");
+                                byte[] aad = Encoding.ASCII.GetBytes($"PQC7Z-STRIPE-V2|{arrayUuid}|{fileId}|{sOrd}|{mIdx}|{blkId}");
+                                byte[] comp = CryptoEngine.AeadDecryptSpan("CASCADE-AES256GCM-CHACHA20", dek, rawBlk.AsSpan(0, 12).ToArray(), rawBlk.AsSpan(12), aad);
+                                byte[] plainChunk = CodecsAndVolumes.DecompressBytes(codec, comp, StripePlainChunkBytes + 4096);
+                                if (plainChunk.Length != st["plen"]!.GetValue<int>())
+                                    throw new InvalidDataException("RAID-0 stripe plaintext length mismatch.");
+                                plainWave[w] = plainChunk;
+                            });
                         }
-                        expectedS++;
+                        catch (AggregateException aex)
+                        {
+                            throw aex.Flatten().InnerExceptions[0];
+                        }
+
+                        for (int w = 0; w < waveCount; w++)
+                        {
+                            byte[] plainChunk = plainWave[w];
+                            plainWave[w] = null!;
+                            if (plainChunk.Length > 0)
+                            {
+                                Parallel.Invoke(
+                                    () => outFs.Write(plainChunk),
+                                    () => h384.AppendData(plainChunk),
+                                    () => hb3.BlockUpdate(plainChunk, 0, plainChunk.Length));
+                                writtenLen += plainChunk.Length;
+                            }
+                        }
                     }
                     outFs.Flush(flushToDisk: true);
                 }
@@ -2506,6 +2627,28 @@ public static class UsbVaultEngine
             }
         }
         return extracted;
+    }
+
+    private static void WriteStripeBlockFastAtomic(string targetPath, ReadOnlySpan<byte> data)
+    {
+        string full = Path.GetFullPath(targetPath);
+        string dir = Path.GetDirectoryName(full) ?? throw new ArgumentException("Invalid stripe path.");
+        Directory.CreateDirectory(dir);
+        string tmp = Path.Combine(dir, $".pqc7z_{Guid.NewGuid():N}.tmp");
+        try
+        {
+            using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 262144, FileOptions.SequentialScan))
+            {
+                fs.Write(data);
+                fs.Flush();
+            }
+            File.Move(tmp, full, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            throw;
+        }
     }
 
     private static void DeleteOldFileStripes(IReadOnlyList<string> roots, JsonObject fileEntry)

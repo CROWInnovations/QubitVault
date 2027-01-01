@@ -1414,7 +1414,7 @@ public sealed class Pqc7ZipCrossPlatformTests
         var fvi = FileVersionInfo.GetVersionInfo(setupExe);
         Assert.Contains("CROW Innovations", fvi.CompanyName ?? "");
         Assert.Contains("QUBIT VAULT", fvi.ProductName ?? "");
-        Assert.Equal("2.4.5.0", fvi.FileVersion);
+        Assert.Equal("2.5.0.0", fvi.FileVersion);
 
         // 2. Verify embedded Win32 RT_MANIFEST (Windows 10/11 GUID + PerMonitorV2 + asInvoker) is present in PE resources
         string setupAscii = Encoding.UTF8.GetString(File.ReadAllBytes(setupExe), 0, (int)Math.Min(1024 * 1024, new FileInfo(setupExe).Length));
@@ -1443,7 +1443,7 @@ public sealed class Pqc7ZipCrossPlatformTests
             Assert.Contains("CROW Innovations", installedNotice);
             Assert.Contains("Section 4(d)", installedNotice);
             Assert.Contains("Igor Pavlov", installedNotice);
-            Assert.Equal("2.4.5.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
+            Assert.Equal("2.5.0.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
 
             // 4. NEGATIVE CORRUPTION TEST: Flip 1 bit in the embedded payload of a copied QubitVault-Setup.exe!
             //    Must fail SHA-384 verification (exit code != 0) AND leave the existing installed QubitVault.exe 100% untouched!
@@ -2415,6 +2415,143 @@ public sealed class Pqc7ZipCrossPlatformTests
             Dispatcher.UIThread.RunJobs();
             Assert.True(mw.IsVisible);
             mw.Close();
+        }
+        finally
+        {
+            try { Directory.Delete(td, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Test28_TurboDirectDmaNvmeWipe_MultiCoreParallelZstd_SimdChaCha20_ZeroRawDiskPass_And_ParallelUsbRaid0()
+    {
+        string td = Directory.CreateTempSubdirectory("qv_turbo_dma28_").FullName;
+        try
+        {
+            // 1. Direct-DMA FILE_FLAG_NO_BUFFERING (QD=8 x 8 MiB, 64 KiB aligned pinned pages) Multi-Pass Wipe + Read-Back Verify!
+            //    32 MiB >= 8 MiB WipeBufferBytes exercises both Pass 1 Direct-DMA preallocation AND Pass 2..3 Direct-DMA overwrite!
+            var wipeMsgs = new List<string>();
+            SanitizationReport dmaRep;
+            using (OperationProgressContext.PushScope((_, m) => { lock (wipeMsgs) wipeMsgs.Add(m); }, CancellationToken.None))
+            {
+                dmaRep = CounterForensicCleaner.WipeDriveOrFreeSpace(
+                    td,
+                    DriveWipeMode.FreeSpaceOnly,
+                    WipeStandard.Vsitr_7Pass, // Ends on constant 0xAA -> exercises constant-byte read-back verification too!
+                    scrubMftAndDirSlack: true,
+                    verifyFinalPass: true,
+                    maxFreeSpaceBytesCapForTesting: 24L * 1024 * 1024);
+            }
+
+            Assert.True(dmaRep.ReadBackVerified);
+            Assert.True(dmaRep.PhysicalBytesOverwritten >= 24L * 1024 * 1024 * 7);
+            Assert.Empty(Directory.GetDirectories(td, ".qv_freespace_wipe_*"));
+
+            // 2. Multi-Core Parallel ZSTD (2 MiB frames) + 64-Chunk (16 MiB wave) Multi-Core Parallel SIMD CASCADE AEAD +
+            //    Zero-.qz_raw Single-Pass Create + Zero-.qz_tst_raw Verify + Zero-.qz_ext_raw Direct Multi-File Extraction!
+            string srcDir = Path.Combine(td, "TurboDataset");
+            Directory.CreateDirectory(Path.Combine(srcDir, "sub"));
+            byte[] payloadA = new byte[18 * 1024 * 1024 + 777]; // Crosses multiple 2 MiB ZSTD frames & >64 256 KiB AEAD chunks!
+            RandomNumberGenerator.Fill(payloadA.AsSpan(0, 3 * 1024 * 1024));
+            for (int i = 3 * 1024 * 1024; i < payloadA.Length; i++)
+                payloadA[i] = (byte)((i * 31 + 7) & 0xFF);
+
+            byte[] payloadB = RandomNumberGenerator.GetBytes(2 * 1024 * 1024 + 333);
+            string fileA = Path.Combine(srcDir, "nvme_image.bin");
+            string fileEmpty = Path.Combine(srcDir, "zero_len_marker.empty");
+            string fileB = Path.Combine(srcDir, "sub", "shard_tail.bin");
+            File.WriteAllBytes(fileA, payloadA);
+            File.WriteAllBytes(fileEmpty, []);
+            File.WriteAllBytes(fileB, payloadB);
+
+            var (sigPub, sigPriv) = CryptoEngine.GenerateSignatureKeypair("MLDSA87-ECDSAP384");
+            string turboQz = Path.Combine(td, "TurboDataset.qz");
+            const string turboPw = "Turbo-NVMe-24Core-Secret!";
+
+            var createRes = CodecsAndVolumes.CreateArchiveWith7ZipOptions(
+                [srcDir],
+                turboQz,
+                "ZSTD",
+                5,
+                new ArchiveSecurityOptions
+                {
+                    AeadProfile = "CASCADE-AES256GCM-CHACHA20",
+                    Passphrase = turboPw,
+                    SignerPriv = sigPriv,
+                },
+                new Classic7ZipOptions { ArchiveFormat = "qz", VerifyAfterCreation = true });
+
+            Assert.Equal(3, createRes.FileCount);
+            Assert.Equal(payloadA.LongLength + payloadB.LongLength, createRes.UncompressedBytes);
+            Assert.Empty(Directory.GetFiles(td, ".qz_*.tmp"));
+
+            // Zero-.qz_tst_raw full streaming integrity verification (with PQC signature verification!)
+            var (vfCount, vfBytes, vfMsg) = CodecsAndVolumes.TestArchiveIntegrity(
+                turboQz, turboPw, trustedSignerPub: sigPub, requireSignature: true);
+            Assert.Equal(3, vfCount);
+            Assert.Equal(payloadA.LongLength + payloadB.LongLength, vfBytes);
+            Assert.Contains("PQC Signature", vfMsg);
+
+            // Zero-.qz_ext_raw direct streaming multi-file extraction & bit-for-bit verification
+            string extOut = Path.Combine(td, "TurboExtracted");
+            var extRes = CodecsAndVolumes.ExtractArchiveWith7ZipOptions(
+                turboQz, extOut, turboPw, trustedSignerPub: sigPub, requireSignature: true);
+            Assert.Equal(3, extRes.ExtractedFiles.Count);
+            Assert.Empty(Directory.GetFiles(extOut, ".qz_*.tmp", SearchOption.AllDirectories));
+
+            Assert.Equal(payloadA, File.ReadAllBytes(Path.Combine(extOut, "TurboDataset", "nvme_image.bin")));
+            Assert.Empty(File.ReadAllBytes(Path.Combine(extOut, "TurboDataset", "zero_len_marker.empty")));
+            Assert.Equal(payloadB, File.ReadAllBytes(Path.Combine(extOut, "TurboDataset", "sub", "shard_tail.bin")));
+
+            // Negative tamper check inside parallel AEAD chunk wave: flip 1 bit near the end of the ciphertext body!
+            string tamperedQz = Path.Combine(td, "Tampered_Unsigned.qz");
+            CodecsAndVolumes.CreatePqc7zArchive(
+                [fileB],
+                tamperedQz,
+                "ZSTD",
+                3,
+                new ArchiveSecurityOptions { AeadProfile = "CASCADE-AES256GCM-CHACHA20", Passphrase = turboPw });
+            using (var tfs = new FileStream(tamperedQz, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                tfs.Seek(-64, SeekOrigin.End); // Inside final AEAD chunk ciphertext before 8-byte NOSG trailer
+                int origB = tfs.ReadByte();
+                tfs.Seek(-1, SeekOrigin.Current);
+                tfs.WriteByte((byte)(origB ^ 0x40));
+            }
+            Assert.ThrowsAny<Exception>(() => CodecsAndVolumes.TestArchiveIntegrity(tamperedQz, turboPw));
+
+            // 3. Parallel 6-Thread Checksum Equivalence Verification (> 8 MiB multi-slice double-buffered file!)
+            var chkA = CodecsAndVolumes.ComputeFileChecksums(fileA);
+            var expDualA = CryptoEngine.ComputeDualDigest(payloadA);
+            Assert.Equal(expDualA.Sha384, chkA.Sha384Hex);
+            Assert.Equal(expDualA.Blake3, chkA.Blake3Hex);
+
+            // 4. Parallel 32-Stripe Wave Multi-Core + Multi-Drive 3-USB Quantum RAID-0 Store & Extract (> 32 stripes = 17+ MiB)!
+            string r1 = Path.Combine(td, "NVMe_USB1"), r2 = Path.Combine(td, "NVMe_USB2"), r3 = Path.Combine(td, "NVMe_USB3");
+            Directory.CreateDirectory(r1); Directory.CreateDirectory(r2); Directory.CreateDirectory(r3);
+            const string raidPw = "Parallel-3NVMe-RAID0-2027!";
+
+            UsbVaultEngine.InitializeUsbPqcVault([r1, r2, r3], new VaultSetupConfig
+            {
+                VaultLabel = "TURBO-3NVME-RAID0",
+                Passphrase = raidPw,
+                BundlePortableAppOnUsb = false,
+            });
+
+            var (raidDek, _) = UsbVaultEngine.AuthenticateUsbVault(r1, raidPw, extraSearchRoots: [r1, r2, r3]);
+            int storedCount = UsbVaultEngine.VaultStoreFiles(r1, raidDek, [fileA, fileEmpty], extraSearchRoots: [r1, r2, r3]);
+            Assert.Equal(2, storedCount);
+
+            string raidRestore = Path.Combine(td, "RaidRestored");
+            var raidExtracted = UsbVaultEngine.VaultExtractFiles(r2, raidDek, raidRestore, extraSearchRoots: [r1, r2, r3]);
+            Assert.Equal(2, raidExtracted.Count);
+            Assert.Equal(payloadA, File.ReadAllBytes(Path.Combine(raidRestore, "nvme_image.bin")));
+            Assert.Empty(File.ReadAllBytes(Path.Combine(raidRestore, "zero_len_marker.empty")));
+
+            // 5. Multi-Core System Benchmark smoke check
+            var bench = CodecsAndVolumes.RunRealSystemBenchmark();
+            Assert.True(bench.ZstdCompressMBps > 10.0);
+            Assert.True(bench.Aes256GcmCascadeMBps > 10.0);
         }
         finally
         {

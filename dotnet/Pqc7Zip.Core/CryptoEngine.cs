@@ -425,16 +425,31 @@ public static class CryptoEngine
 
     public static DualDigest ComputeDualDigestStream(Stream stream)
     {
+        // 4 MiB double-buffered parallel SHA-384 + BLAKE3 streaming digest: overlaps NVMe I/O with 2-core hashing!
+        const int HashBufSize = 4 * 1024 * 1024;
         using var h384 = IncrementalHash.CreateHash(HashAlgorithmName.SHA384);
         var hb3 = new Blake3Digest(256);
-        byte[] buf = new byte[DefaultChunkSize];
-        int read;
-        while ((read = stream.Read(buf, 0, buf.Length)) > 0)
+        byte[] bufA = new byte[HashBufSize];
+        byte[] bufB = new byte[HashBufSize];
+
+        int lenCur = ReadUpToChunk(stream, bufA);
+        while (lenCur > 0)
         {
             OperationProgressContext.ThrowIfCancellationRequested();
-            h384.AppendData(buf.AsSpan(0, read));
-            hb3.BlockUpdate(buf, 0, read);
+            byte[] cur = bufA;
+            byte[] next = bufB;
+            int count = lenCur;
+            int lenNext = 0;
+
+            Parallel.Invoke(
+                () => lenNext = ReadUpToChunk(stream, next),
+                () => h384.AppendData(cur.AsSpan(0, count)),
+                () => hb3.BlockUpdate(cur, 0, count));
+
+            (bufA, bufB) = (bufB, bufA);
+            lenCur = lenNext;
         }
+
         byte[] b3Out = new byte[32];
         hb3.DoFinal(b3Out, 0);
         return new DualDigest(
@@ -1040,7 +1055,10 @@ public static class CryptoEngine
     // AEAD Primitives (AES-256-GCM, ChaCha20-Poly1305, Dual-Key Cascade)
     // -------------------------------------------------------------------------
 
-    public static byte[] AeadEncrypt(string aeadProfile, byte[] key32, byte[] nonce12, byte[] plaintext, byte[] aad)
+    public static byte[] AeadEncrypt(string aeadProfile, byte[] key32, byte[] nonce12, byte[] plaintext, byte[] aad) =>
+        AeadEncryptSpan(aeadProfile, key32, nonce12, plaintext, aad);
+
+    public static byte[] AeadEncryptSpan(string aeadProfile, byte[] key32, byte[] nonce12, ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> aad)
     {
         if (key32.Length != 32 || nonce12.Length != 12)
             throw new ArgumentException("AEAD requires 32-byte key and 12-byte nonce.");
@@ -1054,7 +1072,7 @@ public static class CryptoEngine
         }
         if (aeadProfile == "CHACHA20-POLY1305")
         {
-            return BcChaCha20Poly1305(encrypt: true, key32, nonce12, plaintext, aad);
+            return FastChaCha20Poly1305Encrypt(key32, nonce12, plaintext, aad);
         }
         if (aeadProfile == "CASCADE-AES256GCM-CHACHA20")
         {
@@ -1063,9 +1081,19 @@ public static class CryptoEngine
             byte[] k2 = sub[32..64];
             try
             {
-                byte[] n2 = SHA384.HashData(CombineBytes(nonce12, "|layer2"u8.ToArray()))[..12];
-                byte[] inner = AeadEncrypt("AES-256-GCM", k1, nonce12, plaintext, aad);
-                return BcChaCha20Poly1305(encrypt: true, k2, n2, inner, aad);
+                Span<byte> n2In = stackalloc byte[19];
+                nonce12.CopyTo(n2In);
+                "|layer2"u8.CopyTo(n2In[12..]);
+                Span<byte> n2Hash = stackalloc byte[48];
+                SHA384.HashData(n2In, n2Hash);
+                byte[] n2 = n2Hash[..12].ToArray();
+
+                byte[] inner = new byte[plaintext.Length + 16];
+                using (var aes = new AesGcm(k1, 16))
+                {
+                    aes.Encrypt(nonce12, plaintext, inner.AsSpan(0, plaintext.Length), inner.AsSpan(plaintext.Length, 16), aad);
+                }
+                return FastChaCha20Poly1305Encrypt(k2, n2, inner, aad);
             }
             finally
             {
@@ -1077,7 +1105,10 @@ public static class CryptoEngine
         throw new ArgumentException($"Unsupported AEAD profile: {aeadProfile}");
     }
 
-    public static byte[] AeadDecrypt(string aeadProfile, byte[] key32, byte[] nonce12, byte[] ciphertext, byte[] aad)
+    public static byte[] AeadDecrypt(string aeadProfile, byte[] key32, byte[] nonce12, byte[] ciphertext, byte[] aad) =>
+        AeadDecryptSpan(aeadProfile, key32, nonce12, ciphertext, aad);
+
+    public static byte[] AeadDecryptSpan(string aeadProfile, byte[] key32, byte[] nonce12, ReadOnlySpan<byte> ciphertext, ReadOnlySpan<byte> aad)
     {
         if (key32.Length != 32 || nonce12.Length != 12)
             throw new ArgumentException("AEAD requires 32-byte key and 12-byte nonce.");
@@ -1089,12 +1120,12 @@ public static class CryptoEngine
             int ptLen = ciphertext.Length - 16;
             byte[] pt = new byte[ptLen];
             using var aes = new AesGcm(key32, 16);
-            aes.Decrypt(nonce12, ciphertext.AsSpan(0, ptLen), ciphertext.AsSpan(ptLen, 16), pt, aad);
+            aes.Decrypt(nonce12, ciphertext[..ptLen], ciphertext.Slice(ptLen, 16), pt, aad);
             return pt;
         }
         if (aeadProfile == "CHACHA20-POLY1305")
         {
-            return BcChaCha20Poly1305(encrypt: false, key32, nonce12, ciphertext, aad);
+            return FastChaCha20Poly1305Decrypt(key32, nonce12, ciphertext, aad);
         }
         if (aeadProfile == "CASCADE-AES256GCM-CHACHA20")
         {
@@ -1103,9 +1134,21 @@ public static class CryptoEngine
             byte[] k2 = sub[32..64];
             try
             {
-                byte[] n2 = SHA384.HashData(CombineBytes(nonce12, "|layer2"u8.ToArray()))[..12];
-                byte[] inner = BcChaCha20Poly1305(encrypt: false, k2, n2, ciphertext, aad);
-                return AeadDecrypt("AES-256-GCM", k1, nonce12, inner, aad);
+                Span<byte> n2In = stackalloc byte[19];
+                nonce12.CopyTo(n2In);
+                "|layer2"u8.CopyTo(n2In[12..]);
+                Span<byte> n2Hash = stackalloc byte[48];
+                SHA384.HashData(n2In, n2Hash);
+                byte[] n2 = n2Hash[..12].ToArray();
+
+                byte[] inner = FastChaCha20Poly1305Decrypt(k2, n2, ciphertext, aad);
+                int ptLen = inner.Length - 16;
+                if (ptLen < 0)
+                    throw new CryptographicException("Truncated inner AEAD ciphertext.");
+                byte[] pt = new byte[ptLen];
+                using var aes = new AesGcm(k1, 16);
+                aes.Decrypt(nonce12, inner.AsSpan(0, ptLen), inner.AsSpan(ptLen, 16), pt, aad);
+                return pt;
             }
             finally
             {
@@ -1115,6 +1158,31 @@ public static class CryptoEngine
             }
         }
         throw new ArgumentException($"Unsupported AEAD profile: {aeadProfile}");
+    }
+
+    private static byte[] FastChaCha20Poly1305Encrypt(byte[] key32, byte[] nonce12, ReadOnlySpan<byte> plaintext, ReadOnlySpan<byte> aad)
+    {
+        if (System.Security.Cryptography.ChaCha20Poly1305.IsSupported)
+        {
+            byte[] outBuf = new byte[plaintext.Length + 16];
+            using var chacha = new System.Security.Cryptography.ChaCha20Poly1305(key32);
+            chacha.Encrypt(nonce12, plaintext, outBuf.AsSpan(0, plaintext.Length), outBuf.AsSpan(plaintext.Length, 16), aad);
+            return outBuf;
+        }
+        return BcChaCha20Poly1305(encrypt: true, key32, nonce12, plaintext.ToArray(), aad.ToArray());
+    }
+
+    private static byte[] FastChaCha20Poly1305Decrypt(byte[] key32, byte[] nonce12, ReadOnlySpan<byte> ciphertext, ReadOnlySpan<byte> aad)
+    {
+        if (System.Security.Cryptography.ChaCha20Poly1305.IsSupported)
+        {
+            int ptLen = ciphertext.Length - 16;
+            byte[] pt = new byte[ptLen];
+            using var chacha = new System.Security.Cryptography.ChaCha20Poly1305(key32);
+            chacha.Decrypt(nonce12, ciphertext[..ptLen], ciphertext.Slice(ptLen, 16), pt, aad);
+            return pt;
+        }
+        return BcChaCha20Poly1305(encrypt: false, key32, nonce12, ciphertext.ToArray(), aad.ToArray());
     }
 
     private static byte[] BcChaCha20Poly1305(bool encrypt, byte[] key32, byte[] nonce12, byte[] input, byte[] aad)
@@ -1311,50 +1379,95 @@ public static class CryptoEngine
             BinaryPrimitives.WriteUInt32BigEndian(u32, 0);
             outContainer.Write(u32);
 
-            // Stream 256 KiB authenticated AEAD chunks directly from compressedPayload -> outContainer (up to 1 PB, < 1 MB RAM!)
-            byte[] readBuf = new byte[DefaultChunkSize];
-            byte[] nextBuf = new byte[DefaultChunkSize];
-            Span<byte> frameHdr = stackalloc byte[5];
-            Span<byte> aadTail = stackalloc byte[9];
+            // Multi-Core Parallel 256 KiB AEAD Chunk Engine (64 chunks = 16 MiB per wave across all CPU cores,
+            // 100% bit-identical PQC7Z v1 wire format, native SIMD AES-GCM + native SIMD ChaCha20-Poly1305!)
+            const int WaveChunks = 64;
+            byte[][] plainWave = new byte[WaveChunks][];
+            for (int s = 0; s < WaveChunks; s++) plainWave[s] = new byte[DefaultChunkSize];
+            int[] plainLens = new int[WaveChunks];
+            byte[][] ctWave = new byte[WaveChunks][];
+            byte[] lookaheadBuf = new byte[DefaultChunkSize];
 
-            int curLen = ReadUpToChunk(compressedPayload, readBuf);
-            long totalCompLen = compressedPayload.CanSeek ? Math.Max(1L, compressedPayload.Length - compressedPayload.Position + curLen) : 0L;
+            int firstLen = ReadUpToChunk(compressedPayload, lookaheadBuf);
+            long totalCompLen = compressedPayload.CanSeek ? Math.Max(1L, compressedPayload.Length - compressedPayload.Position + firstLen) : 0L;
             long processedCompBytes = 0;
             ulong chunkIdx = 0;
+            var sealSw = Stopwatch.StartNew();
+            Span<byte> frameHdr = stackalloc byte[5];
+
             while (true)
             {
                 OperationProgressContext.ThrowIfCancellationRequested();
-                if (chunkIdx >= uint.MaxValue)
-                    throw new InvalidOperationException("Archive exceeds 1-petabyte PQC7Z v1 chunk index space.");
 
-                int nextLen = curLen > 0 ? ReadUpToChunk(compressedPayload, nextBuf) : 0;
-                byte isFinal = nextLen == 0 ? (byte)1 : (byte)0;
+                int waveCount = 0;
+                // Swap pre-read lookahead chunk into slot 0
+                (plainWave[0], lookaheadBuf) = (lookaheadBuf, plainWave[0]);
+                plainLens[0] = firstLen;
+                waveCount = 1;
 
-                byte[] piece = curLen == DefaultChunkSize ? readBuf : readBuf.AsSpan(0, curLen).ToArray();
-                byte[] cNonce = ChunkNonce(payloadBaseNonce, chunkIdx);
-                BinaryPrimitives.WriteUInt64BigEndian(aadTail[..8], chunkIdx);
-                aadTail[8] = isFinal;
-                byte[] cAad = CombineBytes("PQC7Z-CHUNK|"u8.ToArray(), hdrDigest, aadTail.ToArray());
-                byte[] ctChunk = AeadEncrypt(opts.AeadProfile, dek, cNonce, piece, cAad);
-
-                BinaryPrimitives.WriteUInt32BigEndian(frameHdr[..4], (uint)ctChunk.Length);
-                frameHdr[4] = isFinal;
-                outContainer.Write(frameHdr);
-                outContainer.Write(ctChunk);
-                processedCompBytes += curLen;
-                chunkIdx++;
-
-                if (totalCompLen > 0 && (chunkIdx == 1 || isFinal == 1 || (chunkIdx & 0x7) == 0))
+                if (firstLen == DefaultChunkSize)
                 {
-                    int pct = 56 + (int)Math.Min(32L, (processedCompBytes * 32L) / totalCompLen);
-                    OperationProgressContext.Report(pct, $"Encrypting & authenticating PQC chunk #{chunkIdx:N0} ({opts.AeadProfile})…");
+                    while (waveCount < WaveChunks)
+                    {
+                        int got = ReadUpToChunk(compressedPayload, plainWave[waveCount]);
+                        if (got == 0)
+                            break;
+                        plainLens[waveCount] = got;
+                        waveCount++;
+                        if (got < DefaultChunkSize)
+                            break;
+                    }
                 }
 
-                if (isFinal == 1)
+                int nextWaveFirstLen = (plainLens[waveCount - 1] == DefaultChunkSize)
+                    ? ReadUpToChunk(compressedPayload, lookaheadBuf)
+                    : 0;
+                bool waveEndsStream = nextWaveFirstLen == 0;
+
+                if (chunkIdx + (ulong)waveCount >= uint.MaxValue)
+                    throw new InvalidOperationException("Archive exceeds 1-petabyte PQC7Z v1 chunk index space.");
+
+                ulong waveBaseIdx = chunkIdx;
+                Parallel.For(0, waveCount, w =>
+                {
+                    ulong myIdx = waveBaseIdx + (ulong)w;
+                    byte isFinal = (w == waveCount - 1 && waveEndsStream) ? (byte)1 : (byte)0;
+                    byte[] cNonce = ChunkNonce(payloadBaseNonce, myIdx);
+                    byte[] cAad = new byte[12 + hdrDigest.Length + 9];
+                    "PQC7Z-CHUNK|"u8.CopyTo(cAad);
+                    Buffer.BlockCopy(hdrDigest, 0, cAad, 12, hdrDigest.Length);
+                    BinaryPrimitives.WriteUInt64BigEndian(cAad.AsSpan(12 + hdrDigest.Length, 8), myIdx);
+                    cAad[^1] = isFinal;
+                    ctWave[w] = AeadEncryptSpan(opts.AeadProfile, dek, cNonce, plainWave[w].AsSpan(0, plainLens[w]), cAad);
+                });
+
+                for (int w = 0; w < waveCount; w++)
+                {
+                    byte isFinal = (w == waveCount - 1 && waveEndsStream) ? (byte)1 : (byte)0;
+                    byte[] ctChunk = ctWave[w];
+                    ctWave[w] = null!;
+                    BinaryPrimitives.WriteUInt32BigEndian(frameHdr[..4], (uint)ctChunk.Length);
+                    frameHdr[4] = isFinal;
+                    outContainer.Write(frameHdr);
+                    outContainer.Write(ctChunk);
+                    processedCompBytes += plainLens[w];
+                }
+
+                chunkIdx += (ulong)waveCount;
+
+                if (totalCompLen > 0)
+                {
+                    int pct = 56 + (int)Math.Min(32L, (processedCompBytes * 32L) / totalCompLen);
+                    string spd = CounterForensicCleaner.FormatThroughputAndEta(processedCompBytes, totalCompLen, sealSw.Elapsed.TotalSeconds);
+                    OperationProgressContext.Report(
+                        pct,
+                        $"PQC-encrypting ({Environment.ProcessorCount} threads · {opts.AeadProfile}) · {processedCompBytes / (1024 * 1024):N0} / {totalCompLen / (1024 * 1024):N0} MB{(string.IsNullOrEmpty(spd) ? "" : " · " + spd)}");
+                }
+
+                if (waveEndsStream)
                     break;
 
-                (readBuf, nextBuf) = (nextBuf, readBuf);
-                curLen = nextLen;
+                firstLen = nextWaveFirstLen;
             }
 
             long signedEndPos = outContainer.Position;
@@ -1614,30 +1727,62 @@ public static class CryptoEngine
             // Fast path for listOnly / Browse: skip decrypting gigabytes of payload chunks!
             if (outCompressedPayload is not null)
             {
-                OperationProgressContext.Report(18, $"Authenticated header · decrypting {chunkCount:N0} PQC AEAD chunk(s)…");
+                OperationProgressContext.Report(18, $"Authenticated header · parallel-decrypting {chunkCount:N0} PQC AEAD chunk(s) across {Environment.ProcessorCount} threads…");
                 containerStream.Seek(chunksStartPos, SeekOrigin.Begin);
-                Span<byte> aadTail = stackalloc byte[9];
-                for (uint idx = 0; idx < chunkCount; idx++)
+                const int WaveChunks = 64;
+                byte[][] ctWave = new byte[WaveChunks][];
+                byte[] finalFlags = new byte[WaveChunks];
+                byte[][] ptWave = new byte[WaveChunks][];
+                var decSw = Stopwatch.StartNew();
+
+                uint idx = 0;
+                while (idx < chunkCount)
                 {
                     OperationProgressContext.ThrowIfCancellationRequested();
-                    ReadExact(containerStream, frameHdr);
-                    uint cLen = BinaryPrimitives.ReadUInt32BigEndian(frameHdr[..4]);
-                    byte isFinal = frameHdr[4];
-                    byte[] ctChunk = new byte[cLen];
-                    ReadExact(containerStream, ctChunk);
-
-                    byte[] cNonce = ChunkNonce(payloadBaseNonce, idx);
-                    BinaryPrimitives.WriteUInt64BigEndian(aadTail[..8], idx);
-                    aadTail[8] = isFinal;
-                    byte[] cAad = CombineBytes("PQC7Z-CHUNK|"u8.ToArray(), hdrDigest, aadTail.ToArray());
-                    byte[] ptChunk = AeadDecrypt(aeadProfile, dek, cNonce, ctChunk, cAad);
-                    outCompressedPayload.Write(ptChunk);
-
-                    if (idx == 0 || idx + 1 == chunkCount || (idx & 0x7) == 0)
+                    int waveCount = (int)Math.Min((uint)WaveChunks, chunkCount - idx);
+                    for (int w = 0; w < waveCount; w++)
                     {
-                        int pct = 20 + (int)(((idx + 1L) * 42L) / Math.Max(1u, chunkCount));
-                        OperationProgressContext.Report(pct, $"Verifying & decrypting chunk #{idx + 1:N0} / {chunkCount:N0}…");
+                        ReadExact(containerStream, frameHdr);
+                        uint cLen = BinaryPrimitives.ReadUInt32BigEndian(frameHdr[..4]);
+                        finalFlags[w] = frameHdr[4];
+                        byte[] ctChunk = new byte[cLen];
+                        ReadExact(containerStream, ctChunk);
+                        ctWave[w] = ctChunk;
                     }
+
+                    uint waveBase = idx;
+                    try
+                    {
+                        Parallel.For(0, waveCount, w =>
+                        {
+                            uint myIdx = waveBase + (uint)w;
+                            byte[] cNonce = ChunkNonce(payloadBaseNonce, myIdx);
+                            byte[] cAad = new byte[12 + hdrDigest.Length + 9];
+                            "PQC7Z-CHUNK|"u8.CopyTo(cAad);
+                            Buffer.BlockCopy(hdrDigest, 0, cAad, 12, hdrDigest.Length);
+                            BinaryPrimitives.WriteUInt64BigEndian(cAad.AsSpan(12 + hdrDigest.Length, 8), myIdx);
+                            cAad[^1] = finalFlags[w];
+                            ptWave[w] = AeadDecryptSpan(aeadProfile, dek, cNonce, ctWave[w], cAad);
+                        });
+                    }
+                    catch (AggregateException aex)
+                    {
+                        throw aex.Flatten().InnerExceptions[0];
+                    }
+
+                    for (int w = 0; w < waveCount; w++)
+                    {
+                        outCompressedPayload.Write(ptWave[w]);
+                        ctWave[w] = null!;
+                        ptWave[w] = null!;
+                    }
+
+                    idx += (uint)waveCount;
+                    int pct = 20 + (int)(((long)idx * 42L) / Math.Max(1u, chunkCount));
+                    long approxBytes = (long)idx * headerChunkSize;
+                    long approxTotal = (long)chunkCount * headerChunkSize;
+                    string spd = CounterForensicCleaner.FormatThroughputAndEta(approxBytes, approxTotal, decSw.Elapsed.TotalSeconds);
+                    OperationProgressContext.Report(pct, $"Verifying & decrypting chunk #{idx:N0} / {chunkCount:N0}{(string.IsNullOrEmpty(spd) ? "" : " · " + spd)}");
                 }
                 outCompressedPayload.Flush();
             }
