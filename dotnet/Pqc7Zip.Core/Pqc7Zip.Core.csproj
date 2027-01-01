@@ -4,7 +4,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <LangVersion>latest</LangVersion>
-    <Version>2.4.4</Version>
+    <Version>2.4.5</Version>
     <Company>CROW Innovations</Company>
     <Product>QUBIT VAULT (QZip)</Product>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>

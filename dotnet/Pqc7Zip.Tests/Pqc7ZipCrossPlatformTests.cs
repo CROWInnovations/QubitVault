@@ -1414,7 +1414,7 @@ public sealed class Pqc7ZipCrossPlatformTests
         var fvi = FileVersionInfo.GetVersionInfo(setupExe);
         Assert.Contains("CROW Innovations", fvi.CompanyName ?? "");
         Assert.Contains("QUBIT VAULT", fvi.ProductName ?? "");
-        Assert.Equal("2.4.4.0", fvi.FileVersion);
+        Assert.Equal("2.4.5.0", fvi.FileVersion);
 
         // 2. Verify embedded Win32 RT_MANIFEST (Windows 10/11 GUID + PerMonitorV2 + asInvoker) is present in PE resources
         string setupAscii = Encoding.UTF8.GetString(File.ReadAllBytes(setupExe), 0, (int)Math.Min(1024 * 1024, new FileInfo(setupExe).Length));
@@ -1443,7 +1443,7 @@ public sealed class Pqc7ZipCrossPlatformTests
             Assert.Contains("CROW Innovations", installedNotice);
             Assert.Contains("Section 4(d)", installedNotice);
             Assert.Contains("Igor Pavlov", installedNotice);
-            Assert.Equal("2.4.4.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
+            Assert.Equal("2.4.5.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
 
             // 4. NEGATIVE CORRUPTION TEST: Flip 1 bit in the embedded payload of a copied QubitVault-Setup.exe!
             //    Must fail SHA-384 verification (exit code != 0) AND leave the existing installed QubitVault.exe 100% untouched!
@@ -2280,6 +2280,141 @@ public sealed class Pqc7ZipCrossPlatformTests
             var resTuple = await modalTask;
             Assert.True(resTuple.Succeeded);
             ownerWin.Close();
+        }
+        finally
+        {
+            try { Directory.Delete(td, recursive: true); } catch { }
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task Test27_ExplorerMultiFolderCoalescing_SeparateArchivesOnePassword_UniqueSalts_And_BatchUi()
+    {
+        string td = Directory.CreateTempSubdirectory("qv_multibatch27_").FullName;
+        try
+        {
+            // 1. Create 8 sibling directories simulating 8 highlighted folders in Windows Explorer!
+            var dirs = new List<string>();
+            for (int i = 1; i <= 8; i++)
+            {
+                string d = Path.Combine(td, $"Course_Module_{i:D2}");
+                Directory.CreateDirectory(d);
+                File.WriteAllText(Path.Combine(d, $"lecture_{i}.txt"), $"Module {i} confidential lab notes");
+                dirs.Add(d);
+            }
+
+            // Simulate Windows Explorer spawning 8 concurrent "%1" processes within 0..45 ms!
+            string inboxSandbox = Path.Combine(td, "batch_inbox_sandbox");
+            var tasks = dirs.Select((dirPath, idx) => Task.Run(async () =>
+            {
+                await Task.Delay((idx * 6) % 35);
+                return Program.CoalesceConcurrentExplorerTargets(
+                    "--quick-qz",
+                    [dirPath],
+                    inboxRootOverride: inboxSandbox,
+                    quietWindowMs: 110);
+            })).ToArray();
+
+            var outcomes = await Task.WhenAll(tasks);
+            var leaders = outcomes.Where(o => o.IsLeader).ToList();
+            var followers = outcomes.Where(o => !o.IsLeader).ToList();
+
+            // EXACTLY ONE leader window wins, all 7 followers exit cleanly, and ALL 8 directories are coalesced!
+            Assert.Single(leaders);
+            Assert.Equal(7, followers.Count);
+            Assert.Equal(8, leaders[0].MergedTargets.Count);
+            foreach (string expectedDir in dirs)
+                Assert.Contains(expectedDir, leaders[0].MergedTargets);
+
+            // 2. Multi-argument ParseGuiArgs (Linux %F / "$@" & CLI multi-target parity)
+            Program.ParseGuiArgs(["gui", "--quick-qz", dirs[0], dirs[1], dirs[2]]);
+            Assert.Equal("--quick-qz", FortressAvaloniaApp.ShellActionFlag);
+            Assert.Equal(3, FortressAvaloniaApp.ShellTargetPaths.Count);
+
+            // 3. Batch separate .qz creation using ONE shared password + stem-collision protection ('Report' dir + 'Report.pdf' file):
+            //    Every archive MUST unlock with that 1 password AND possess completely unique Argon2id salt, DEK, and AEAD nonces!
+            string reportDir = Path.Combine(td, "Report");
+            Directory.CreateDirectory(reportDir);
+            File.WriteAllText(Path.Combine(reportDir, "slides.txt"), "Folder named Report");
+            string reportPdf = Path.Combine(td, "Report.pdf");
+            File.WriteAllBytes(reportPdf, RandomNumberGenerator.GetBytes(4096));
+
+            var batchInputs = new[] { dirs[0], reportDir, reportPdf };
+            const string sharedPw = "Single-Batch-Passphrase-2027!";
+            var sharedSecOpts = new ArchiveSecurityOptions
+            {
+                AeadProfile = "CASCADE-AES256GCM-CHACHA20",
+                Passphrase = sharedPw,
+            };
+            var classic = new Classic7ZipOptions { ArchiveFormat = "qz", VerifyAfterCreation = true };
+            var usedOutputs = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+            var createdQzPaths = new List<string>();
+
+            var progressValues = new List<int>();
+            using (OperationProgressContext.PushScope((p, _) => { lock (progressValues) progressValues.Add(p); }, CancellationToken.None))
+            {
+                for (int i = 0; i < batchInputs.Length; i++)
+                {
+                    string outQz = QuickShellWindow.ResolveUniqueBatchOutputPath(batchInputs[i], ".qz", usedOutputs);
+                    using (OperationProgressContext.PushScaledSubRange(i, batchInputs.Length, Path.GetFileName(outQz)))
+                    {
+                        var r = CodecsAndVolumes.CreateArchiveWith7ZipOptions([batchInputs[i]], outQz, "ZSTD", 4, sharedSecOpts, classic);
+                        createdQzPaths.Add(r.Parts[0]);
+                    }
+                }
+            }
+
+            Assert.Equal(3, createdQzPaths.Count);
+            Assert.EndsWith("Course_Module_01.qz", createdQzPaths[0]);
+            Assert.EndsWith("Report.qz", createdQzPaths[1]);
+            Assert.EndsWith("Report.pdf.qz", createdQzPaths[2]); // Collision-free!
+
+            // Scaled batch progress must never regress backwards across items 1 -> 2 -> 3!
+            for (int k = 1; k < progressValues.Count; k++)
+                Assert.True(progressValues[k] >= progressValues[k - 1]);
+
+            var salts = new HashSet<string>(StringComparer.Ordinal);
+            var wrappedDeks = new HashSet<string>(StringComparer.Ordinal);
+            var payloadNonces = new HashSet<string>(StringComparer.Ordinal);
+
+            foreach (string qzPath in createdQzPaths)
+            {
+                var (vf, _, _) = CodecsAndVolumes.TestArchiveIntegrity(qzPath, sharedPw);
+                Assert.Equal(1, vf);
+
+                using var fs = File.OpenRead(qzPath);
+                var pubHdr = CryptoEngine.InspectPqc7zPublicHeader(fs);
+                string salt = pubHdr["slots"]!["argon2id"]!["salt"]!.GetValue<string>();
+                string wDek = pubHdr["wrapped_dek"]!.GetValue<string>();
+                string pNonce = pubHdr["payload_nonce"]!.GetValue<string>();
+                Assert.True(salts.Add(salt));
+                Assert.True(wrappedDeks.Add(wDek));
+                Assert.True(payloadNonces.Add(pNonce));
+            }
+
+            // 4. Render & verify multi-folder QuickShellWindow AND multi-folder MainWindow '--add-dialog' startup!
+            var uiCfg = new FortressUiSettings();
+            var batchQuickWin = new QuickShellWindow(QuickShellAction.QuickSealQz, [dirs[0], dirs[1], dirs[2]], uiCfg);
+            batchQuickWin.Show();
+            Dispatcher.UIThread.RunJobs();
+            Assert.Contains("Batch Seal 3 Items", batchQuickWin.Title);
+
+            string outShotDir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "screenshots", "avalonia"));
+            Directory.CreateDirectory(outShotDir);
+            using (var frame = batchQuickWin.CaptureRenderedFrame())
+            {
+                Assert.NotNull(frame);
+                frame!.Save(Path.Combine(outShotDir, "13_qubit_vault_batch_quick_qz.png"));
+            }
+            batchQuickWin.Close();
+
+            string tempSettings = Path.Combine(td, "ui_batch27.json");
+            var mw = new MainWindow(ThemeManager.Save(uiCfg, tempSettings), tempSettings);
+            mw.ConfigureStartupActions("--add-dialog", [dirs[0], dirs[1], dirs[2]]);
+            mw.Show();
+            Dispatcher.UIThread.RunJobs();
+            Assert.True(mw.IsVisible);
+            mw.Close();
         }
         finally
         {

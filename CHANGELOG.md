@@ -2,6 +2,12 @@
 
 All notable changes to **QUBIT VAULT (`QZip` · `qz`)** are documented in this file.
 
+## [2.4.5] - 2027-01-01
+### Added & Improved
+- **Multi-Folder Explorer Right-Click Batching & Separate `.qz` Archives Using One Shared Password**:
+  - **Single-Popup Explorer Multi-Select Coalescing**: Highlighting multiple folders or files in Windows Explorer (or Linux Nautilus / KDE Dolphin / Nemo) and right-clicking **`QUBIT VAULT (QZip)` -> `Add to .qz Archive`** (or `Add to archive...`, `Add to .zip Archive`, `Extract Here`, `Extract to Subfolder`, `Test Archive Integrity`) now automatically merges all highlighted items into **one single popup window** instead of opening separate password windows for every folder.
+  - **One Password -> `N` Separate `.qz` Archives (Unique Keys & Salts Per Archive)**: Right-clicking multiple folders defaults to **`Separate .qz archive per selected item (1 password for all)`** (with an option to combine into one `.qz`), and the main **`Add`** tab now includes a **`Create separate archive per selected folder/file (1 password for all)`** checkbox. You enter your password **once**, and QUBIT VAULT creates `<Folder1>.qz`, `<Folder2>.qz`, … sequentially at full disk speed—sealing every archive with its own fresh 256-bit `Argon2id` salt, 256-bit `DEK`, and `AEAD` nonces, monotonic `[i/N]` batch progress, same-folder stem collision protection, and instant **`Cancel Operation`**.
+
 ## [2.4.4] - 2027-01-01
 ### Fixed & Hardened
 - **`Entire Drive (Destroy ALL Files)` Sanitization on Drives Containing Protected NTFS / Old Windows OS Folders (`MSOCache`, `TrustedInstaller`, `WinSxS`)**:

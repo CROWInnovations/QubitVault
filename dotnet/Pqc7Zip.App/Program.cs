@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -18,6 +19,7 @@ public sealed class FortressAvaloniaApp : Application
     public static string? TargetVaultPath { get; set; }
     public static string? ShellActionFlag { get; set; }
     public static string? ShellTargetPath { get; set; }
+    public static IReadOnlyList<string> ShellTargetPaths { get; set; } = [];
 
     public override void Initialize()
     {
@@ -28,23 +30,27 @@ public sealed class FortressAvaloniaApp : Application
     {
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
+            IReadOnlyList<string> targets = ShellTargetPaths.Count > 0
+                ? ShellTargetPaths
+                : (!string.IsNullOrEmpty(ShellTargetPath) ? [ShellTargetPath] : []);
+
             if (LaunchMode == "vault-login" && !string.IsNullOrWhiteSpace(TargetVaultPath))
             {
                 desktop.MainWindow = new VaultLoginWindow(TargetVaultPath);
             }
-            else if (!string.IsNullOrEmpty(ShellActionFlag) && !string.IsNullOrEmpty(ShellTargetPath))
+            else if (!string.IsNullOrEmpty(ShellActionFlag) && targets.Count > 0)
             {
                 desktop.MainWindow = ShellActionFlag switch
                 {
-                    "--quick-qz"       => new QuickShellWindow(QuickShellAction.QuickSealQz, ShellTargetPath),
-                    "--quick-zip"      => new QuickShellWindow(QuickShellAction.QuickCreateZip, ShellTargetPath),
-                    "--extract-here"   => new QuickShellWindow(QuickShellAction.ExtractHere, ShellTargetPath),
-                    "--extract-subdir" => new QuickShellWindow(QuickShellAction.ExtractToSubfolder, ShellTargetPath),
-                    "--test-archive"   => new QuickShellWindow(QuickShellAction.TestArchive, ShellTargetPath),
-                    "--hash-file"      => new QuickShellWindow(QuickShellAction.ComputePqcHash, ShellTargetPath),
-                    "--usb-target" when Directory.Exists(Path.Combine(ShellTargetPath, ".pqc_usb_vault"))
-                                       => new VaultLoginWindow(ShellTargetPath),
-                    _                  => CreatePreconfiguredMainWindow(ShellActionFlag, ShellTargetPath),
+                    "--quick-qz"       => new QuickShellWindow(QuickShellAction.QuickSealQz, targets),
+                    "--quick-zip"      => new QuickShellWindow(QuickShellAction.QuickCreateZip, targets),
+                    "--extract-here"   => new QuickShellWindow(QuickShellAction.ExtractHere, targets),
+                    "--extract-subdir" => new QuickShellWindow(QuickShellAction.ExtractToSubfolder, targets),
+                    "--test-archive"   => new QuickShellWindow(QuickShellAction.TestArchive, targets),
+                    "--hash-file"      => new QuickShellWindow(QuickShellAction.ComputePqcHash, targets[0]),
+                    "--usb-target" when targets.Count == 1 && Directory.Exists(Path.Combine(targets[0], ".pqc_usb_vault"))
+                                       => new VaultLoginWindow(targets[0]),
+                    _                  => CreatePreconfiguredMainWindow(ShellActionFlag, targets),
                 };
             }
             else
@@ -55,18 +61,18 @@ public sealed class FortressAvaloniaApp : Application
         base.OnFrameworkInitializationCompleted();
     }
 
-    private static MainWindow CreatePreconfiguredMainWindow(string flag, string path)
+    private static MainWindow CreatePreconfiguredMainWindow(string flag, IReadOnlyList<string> paths)
     {
         var mw = new MainWindow();
-        mw.ConfigureStartupAction(flag, path);
+        mw.ConfigureStartupActions(flag, paths);
         return mw;
     }
 }
 
 public static class Program
 {
-    public const string VersionString = "2.4.4";
-    public const string BannerLine = "QUBIT VAULT v2.4.4 · QZip (qz) Post-Quantum 7-Zip & Multi-USB Vault (CROW Innovations · https://crowinnovations.com)";
+    public const string VersionString = "2.4.5";
+    public const string BannerLine = "QUBIT VAULT v2.4.5 · QZip (qz) Post-Quantum 7-Zip & Multi-USB Vault (CROW Innovations · https://crowinnovations.com)";
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool AttachConsole(int dwProcessId);
@@ -157,6 +163,25 @@ public static class Program
                 return 1;
             }
             ParseGuiArgs(args);
+
+            // When a user highlights multiple folders/files in Windows Explorer and clicks a QUBIT VAULT right-click verb,
+            // Explorer spawns N separate "%1" processes within milliseconds. Coalesce all N items into ONE batch window
+            // BEFORE initializing Avalonia so the user enters ONE password once and follower processes exit in < 5 ms!
+            if (OperatingSystem.IsWindows() &&
+                !string.IsNullOrEmpty(FortressAvaloniaApp.ShellActionFlag) &&
+                FortressAvaloniaApp.ShellTargetPaths.Count > 0 &&
+                IsBatchableExplorerActionFlag(FortressAvaloniaApp.ShellActionFlag))
+            {
+                var (isLeader, mergedPaths) = CoalesceConcurrentExplorerTargets(
+                    FortressAvaloniaApp.ShellActionFlag,
+                    FortressAvaloniaApp.ShellTargetPaths);
+                if (!isLeader)
+                    return 0;
+
+                FortressAvaloniaApp.ShellTargetPaths = mergedPaths;
+                FortressAvaloniaApp.ShellTargetPath = mergedPaths[0];
+            }
+
             return BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
         }
 
@@ -245,25 +270,224 @@ public static class Program
             .WithInterFont()
             .LogToTrace();
 
-    private static void ParseGuiArgs(string[] args)
+    private static bool IsBatchableExplorerActionFlag(string flag) =>
+        flag is "--quick-qz" or "--add-dialog" or "--quick-zip" or "--extract-here" or "--extract-subdir" or "--test-archive" or "--extract-dialog";
+
+    public static void ParseGuiArgs(string[] args)
     {
         FortressAvaloniaApp.LaunchMode = "suite";
         FortressAvaloniaApp.TargetVaultPath = null;
         FortressAvaloniaApp.ShellActionFlag = null;
         FortressAvaloniaApp.ShellTargetPath = null;
+        var targets = new List<string>();
 
         for (int i = 0; i < args.Length; i++)
         {
+            if (args[i] == "gui" && i == 0)
+                continue;
             if (args[i] == "--mode" && i + 1 < args.Length)
                 FortressAvaloniaApp.LaunchMode = args[++i];
             else if (args[i] == "--vault" && i + 1 < args.Length)
                 FortressAvaloniaApp.TargetVaultPath = ValidateCliPath(args[++i], "--vault");
             else if (GuiActionFlags.Contains(args[i], StringComparer.OrdinalIgnoreCase) && i + 1 < args.Length)
             {
-                FortressAvaloniaApp.ShellActionFlag = args[i].ToLowerInvariant();
-                FortressAvaloniaApp.ShellTargetPath = ValidateCliPath(args[++i], args[i - 1]);
+                string flag = args[i].ToLowerInvariant();
+                FortressAvaloniaApp.ShellActionFlag = flag;
+                while (i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                {
+                    targets.Add(Path.GetFullPath(ValidateCliPath(args[++i], flag)));
+                }
             }
         }
+
+        var cmp = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var dedup = targets.Distinct(cmp).ToList();
+        FortressAvaloniaApp.ShellTargetPaths = dedup;
+        FortressAvaloniaApp.ShellTargetPath = dedup.Count > 0 ? dedup[0] : null;
+    }
+
+    /// <summary>
+    /// Lock-free atomic inbox + Local\ per-user leader mutex coalescer for concurrent Windows Explorer "%1" invocations.
+    /// Every process writes its target(s) atomically into %LOCALAPPDATA%\QubitVault\shell_batch_inbox\&lt;action&gt; FIRST,
+    /// then contends non-blockingly for the leader mutex:
+    ///   - Followers exit immediately (IsLeader = false) in &lt; 5 ms with zero UI windows.
+    ///   - The single Leader waits for a brief quiet window after the last arrival, drains all sibling items
+    ///     (including a post-release re-acquire straggler check so 0 items can ever slip between sweep and unlock),
+    ///     and opens ONE unified batch popup / main window!
+    /// </summary>
+    public static (bool IsLeader, IReadOnlyList<string> MergedTargets) CoalesceConcurrentExplorerTargets(
+        string actionFlag,
+        IReadOnlyList<string> localTargets,
+        string? inboxRootOverride = null,
+        int quietWindowMs = 175)
+    {
+        if (localTargets is null || localTargets.Count == 0)
+            return (true, []);
+
+        string actionKey = Regex.Replace((actionFlag ?? "quick-qz").Trim().TrimStart('-').ToLowerInvariant(), @"[^a-z0-9_-]", "");
+        if (string.IsNullOrEmpty(actionKey)) actionKey = "batch";
+
+        string rootBase = !string.IsNullOrWhiteSpace(inboxRootOverride)
+            ? Path.GetFullPath(inboxRootOverride)
+            : Path.Combine(CrossPlatformAuth.DefaultUserStateDir, "shell_batch_inbox");
+        string inboxDir = Path.Combine(rootBase, actionKey);
+        Directory.CreateDirectory(inboxDir);
+
+        // Step 1: Atomically drop our validated path(s) BEFORE testing the leader mutex!
+        string stageFile = Path.Combine(inboxDir, $".stage_{Guid.NewGuid():N}.tmp");
+        string finalItemFile = Path.Combine(inboxDir, $"item_{DateTime.UtcNow.Ticks:D20}_{Guid.NewGuid():N}.txt");
+        File.WriteAllLines(stageFile, localTargets, Encoding.UTF8);
+        File.Move(stageFile, finalItemFile, overwrite: true);
+
+        string dirHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(inboxDir.ToLowerInvariant())))[..12];
+        string mutexName = $@"Local\QubitVault_ShellBatch_{actionKey}_{dirHash}";
+
+        using var mutex = new Mutex(false, mutexName);
+        bool isLeader;
+        try
+        {
+            isLeader = mutex.WaitOne(0);
+        }
+        catch (AbandonedMutexException)
+        {
+            isLeader = true;
+        }
+
+        if (!isLeader)
+            return (false, []);
+
+        var cmp = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var seen = new HashSet<string>(cmp);
+        var ordered = new List<string>();
+        int clampedQuietMs = Math.Clamp(quietWindowMs, 30, 1000);
+        const int maxTotalWaitMs = 2500;
+
+        try
+        {
+            var totalSw = Stopwatch.StartNew();
+            while (totalSw.ElapsedMilliseconds < maxTotalWaitMs)
+            {
+                Thread.Sleep(Math.Min(45, clampedQuietMs));
+                if (totalSw.ElapsedMilliseconds < clampedQuietMs)
+                    continue;
+
+                DateTime newestWriteUtc = DateTime.MinValue;
+                try
+                {
+                    foreach (string f in Directory.EnumerateFiles(inboxDir, "item_*.txt"))
+                    {
+                        try
+                        {
+                            DateTime wt = File.GetLastWriteTimeUtc(f);
+                            if (wt > newestWriteUtc) newestWriteUtc = wt;
+                        }
+                        catch { }
+                    }
+                }
+                catch { }
+
+                if (newestWriteUtc == DateTime.MinValue ||
+                    (DateTime.UtcNow - newestWriteUtc).TotalMilliseconds >= clampedQuietMs)
+                {
+                    break;
+                }
+            }
+
+            DrainShellBatchInbox(inboxDir, seen, ordered);
+        }
+        finally
+        {
+            try { mutex.ReleaseMutex(); } catch { }
+        }
+
+        // Post-release straggler guard: if a follower wrote its item 1 microsecond before ReleaseMutex() and exited,
+        // and no new batch leader has started yet, re-acquire briefly and drain it so 0 items are ever stranded!
+        bool reacquired = false;
+        try
+        {
+            reacquired = mutex.WaitOne(0);
+        }
+        catch (AbandonedMutexException)
+        {
+            reacquired = true;
+        }
+        if (reacquired)
+        {
+            try
+            {
+                DrainShellBatchInbox(inboxDir, seen, ordered);
+            }
+            finally
+            {
+                try { mutex.ReleaseMutex(); } catch { }
+            }
+        }
+
+        foreach (string own in localTargets)
+        {
+            string fullOwn = Path.GetFullPath(own);
+            if (seen.Add(fullOwn))
+                ordered.Add(fullOwn);
+        }
+
+        return (true, ordered);
+    }
+
+    private static void DrainShellBatchInbox(string inboxDir, HashSet<string> seen, List<string> ordered)
+    {
+        DateTime staleCutoffUtc = DateTime.UtcNow.AddSeconds(-30);
+        List<string> itemFiles;
+        try
+        {
+            itemFiles = Directory.EnumerateFiles(inboxDir, "item_*.txt")
+                .OrderBy(p => Path.GetFileName(p), StringComparer.Ordinal)
+                .ToList();
+        }
+        catch
+        {
+            return;
+        }
+
+        foreach (string itemFile in itemFiles)
+        {
+            try
+            {
+                var fi = new FileInfo(itemFile);
+                if (!fi.Exists) continue;
+                if ((fi.Attributes & FileAttributes.ReparsePoint) != 0 || fi.LastWriteTimeUtc < staleCutoffUtc || fi.Length > 256 * 1024)
+                {
+                    try { File.Delete(itemFile); } catch { }
+                    continue;
+                }
+
+                string[] lines = File.ReadAllLines(itemFile, Encoding.UTF8);
+                try { File.Delete(itemFile); } catch { }
+
+                foreach (string rawLine in lines)
+                {
+                    if (string.IsNullOrWhiteSpace(rawLine)) continue;
+                    string valid = Path.GetFullPath(ValidateCliPath(rawLine, "batch-item"));
+                    if ((File.Exists(valid) || Directory.Exists(valid)) && seen.Add(valid))
+                        ordered.Add(valid);
+                }
+            }
+            catch { /* concurrent writer or already drained */ }
+        }
+
+        // Clean up any orphaned .stage_*.tmp older than 30 seconds
+        try
+        {
+            foreach (string st in Directory.EnumerateFiles(inboxDir, ".stage_*.tmp"))
+            {
+                try
+                {
+                    if (File.GetLastWriteTimeUtc(st) < staleCutoffUtc)
+                        File.Delete(st);
+                }
+                catch { }
+            }
+        }
+        catch { }
     }
 
     public static string ValidateCliPath(string raw, string flagName)

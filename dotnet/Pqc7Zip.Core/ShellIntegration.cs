@@ -283,6 +283,7 @@ public static class ShellIntegration
             using var vk = root.CreateSubKey($@"shell\{id}");
             vk.SetValue("MUIVerb", label, RegistryValueKind.String);
             vk.SetValue("Icon", iconSpec, RegistryValueKind.String);
+            vk.SetValue("MultiSelectModel", "Player", RegistryValueKind.String);
             using var ck = vk.CreateSubKey("command");
             ck.SetValue("", $"\"{guiExe}\" gui {argFlag} \"{token}\"", RegistryValueKind.String);
         }
@@ -446,8 +447,11 @@ public static class ShellIntegration
                 string body =
                     "#!/usr/bin/env bash\n" +
                     "set -euo pipefail\n" +
-                    "TARGET=\"${1:-$(printf '%s' \"${NAUTILUS_SCRIPT_SELECTED_FILE_PATHS:-}\" | head -n 1)}\"\n" +
-                    $"exec \"{cliExe}\" gui {flag} \"$TARGET\"\n";
+                    "if [ \"$#\" -gt 0 ]; then\n" +
+                    $"  exec \"{cliExe}\" gui {flag} \"$@\"\n" +
+                    "fi\n" +
+                    "mapfile -t TARGETS < <(printf '%s\\n' \"${NAUTILUS_SCRIPT_SELECTED_FILE_PATHS:-}\" | sed '/^$/d')\n" +
+                    $"exec \"{cliExe}\" gui {flag} \"${{TARGETS[@]}}\"\n";
                 CodecsAndVolumes.AtomicWrite(sp, Encoding.UTF8.GetBytes(body));
                 Chmod755(sp);
             }
@@ -461,12 +465,12 @@ public static class ShellIntegration
             "MimeType=all/all;\n" +
             "Actions=AddDlg;QuickQz;QuickZip;ExtractHere;ExtractSub;TestQz;HashQz;\n" +
             "X-KDE-Submenu=QUBIT VAULT (QZip)\n\n" +
-            $"[Desktop Action AddDlg]\nName=Add to archive... (QZip PQC)\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --add-dialog %f\n\n" +
-            $"[Desktop Action QuickQz]\nName=Add to .qz Archive (PQC-Enabled)\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --quick-qz %f\n\n" +
-            $"[Desktop Action QuickZip]\nName=Add to .zip Archive\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --quick-zip %f\n\n" +
-            $"[Desktop Action ExtractHere]\nName=Extract Here\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --extract-here %f\n\n" +
-            $"[Desktop Action ExtractSub]\nName=Extract to Subfolder\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --extract-subdir %f\n\n" +
-            $"[Desktop Action TestQz]\nName=Test Archive Integrity (Qz)\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --test-archive %f\n\n" +
+            $"[Desktop Action AddDlg]\nName=Add to archive... (QZip PQC)\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --add-dialog %F\n\n" +
+            $"[Desktop Action QuickQz]\nName=Add to .qz Archive (PQC-Enabled)\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --quick-qz %F\n\n" +
+            $"[Desktop Action QuickZip]\nName=Add to .zip Archive\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --quick-zip %F\n\n" +
+            $"[Desktop Action ExtractHere]\nName=Extract Here\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --extract-here %F\n\n" +
+            $"[Desktop Action ExtractSub]\nName=Extract to Subfolder\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --extract-subdir %F\n\n" +
+            $"[Desktop Action TestQz]\nName=Test Archive Integrity (Qz)\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --test-archive %F\n\n" +
             $"[Desktop Action HashQz]\nName=Compute PQC Hash (BLAKE3 / SHA-384 / CRC)\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --hash-file %f\n";
         CodecsAndVolumes.AtomicWrite(Path.Combine(kdeDir, "qubit-vault-qzip.desktop"), Encoding.UTF8.GetBytes(kdeDesktop));
         Chmod755(Path.Combine(kdeDir, "qubit-vault-qzip.desktop"));
@@ -477,10 +481,10 @@ public static class ShellIntegration
             "[Nemo Action]\n" +
             "Active=true\n" +
             "Name=QUBIT VAULT — Add to .qz (PQC-Enabled)\n" +
-            "Comment=Compress and Post-Quantum encrypt into a .qz archive\n" +
+            "Comment=Compress and Post-Quantum encrypt into .qz archive(s)\n" +
             $"Exec=\"{cliExe}\" gui --quick-qz %F\n" +
             $"Icon-Name={iconTarget}\n" +
-            "Selection=s\n" +
+            "Selection=notnone\n" +
             "Extensions=any;\n";
         CodecsAndVolumes.AtomicWrite(Path.Combine(nemoDir, "qubit-vault-qzip.nemo_action"), Encoding.UTF8.GetBytes(nemoAct));
 

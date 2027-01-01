@@ -15,7 +15,7 @@ using AvPath = Avalonia.Controls.Shapes.Path;
 namespace Pqc7Zip.App;
 
 /// <summary>
-/// Qubit Vault 2.4.4 Native Cross-Platform Desktop Interface (Windows & Linux).
+/// Qubit Vault 2.4.5 Native Cross-Platform Desktop Interface (Windows & Linux).
 /// - Full-width spacious pages with flush hairline sections (NO cramped 400 px right sidebar, NO bulky boxes).
 /// - ZERO default directory pre-loaded on startup; targets are chosen explicitly via "Select Directory..."
 ///   or "Select File(s)..." buttons (or drag-and-drop / Explorer right-click) and displayed in a structured
@@ -276,6 +276,7 @@ public sealed class MainWindow : Window
     private string _draftKdf = "65536";
     private string _draftSignatureKeyId = "";
     private bool _draftTestAfterCreate = true;
+    private bool _draftSeparateArchivePerTarget;
 
     // Extract / Test / Checksum / Keys / Tools / Settings drafts
     private string _draftTargetArchive = "";
@@ -378,13 +379,18 @@ public sealed class MainWindow : Window
         RebuildUi();
     }
 
-    public void ConfigureStartupAction(string actionFlag, string targetPath)
+    public void ConfigureStartupAction(string actionFlag, string targetPath) =>
+        ConfigureStartupActions(actionFlag, [targetPath]);
+
+    public void ConfigureStartupActions(string actionFlag, IReadOnlyList<string> targetPaths)
     {
-        string normalized = Program.ValidateCliPath(targetPath, actionFlag);
-        string full = Path.GetFullPath(normalized);
+        if (targetPaths is null || targetPaths.Count == 0)
+            return;
+
+        string firstFull = Path.GetFullPath(Program.ValidateCliPath(targetPaths[0], actionFlag));
         if (actionFlag == "--wipe-drive")
         {
-            string driveRoot = Path.GetPathRoot(full) ?? full;
+            string driveRoot = Path.GetPathRoot(firstFull) ?? firstFull;
             _auditCleanerVolumesOverride = null;
             _draftCleanerDriveRoot = driveRoot;
             _activeMode = "Cleaner";
@@ -393,25 +399,39 @@ public sealed class MainWindow : Window
             return;
         }
 
-        if (actionFlag == "--usb-target" && Directory.Exists(full))
+        if (actionFlag == "--usb-target" && Directory.Exists(firstFull))
         {
-            RegisterMountedUsbFolder(full);
             _selectedUsbRoots.Clear();
-            _selectedUsbRoots.Add(full);
+            foreach (string raw in targetPaths)
+            {
+                string fullUsb = Path.GetFullPath(Program.ValidateCliPath(raw, actionFlag));
+                if (Directory.Exists(fullUsb))
+                {
+                    RegisterMountedUsbFolder(fullUsb);
+                    _selectedUsbRoots.Add(fullUsb);
+                }
+            }
             _activeMode = "USB vault";
             RebuildUi();
             return;
         }
 
-        if (Directory.Exists(full) || File.Exists(full))
+        foreach (string raw in targetPaths)
         {
-            AddTargetPath(full);
-            if (File.Exists(full) && ShellIntegration.IsSupportedArchiveExtension(full))
+            string full = Path.GetFullPath(Program.ValidateCliPath(raw, actionFlag));
+            if (Directory.Exists(full) || File.Exists(full))
             {
-                _draftTargetArchive = full;
-                _draftExtractDest = Path.Combine(Path.GetDirectoryName(full) ?? ".", Path.GetFileNameWithoutExtension(full));
+                AddTargetPath(full);
+                if (string.IsNullOrEmpty(_draftTargetArchive) && File.Exists(full) && ShellIntegration.IsSupportedArchiveExtension(full))
+                {
+                    _draftTargetArchive = full;
+                    _draftExtractDest = Path.Combine(Path.GetDirectoryName(full) ?? ".", Path.GetFileNameWithoutExtension(full));
+                }
             }
+        }
 
+        if (_selectedTargets.Count > 0)
+        {
             switch (actionFlag)
             {
                 case "--extract-dialog":
@@ -419,19 +439,19 @@ public sealed class MainWindow : Window
                     break;
                 case "--open-archive":
                     _activeMode = "Browse";
-                    if (File.Exists(full))
+                    if (File.Exists(firstFull))
                     {
-                        if (!CodecsAndVolumes.IsQZipContainerPath(full))
+                        if (!CodecsAndVolumes.IsQZipContainerPath(firstFull))
                         {
-                            TryLoadArchiveEntries(full, null);
+                            TryLoadArchiveEntries(firstFull, null);
                         }
                         else
                         {
                             try
                             {
-                                var slots = CodecsAndVolumes.InspectQZipHeaderSlots(full);
+                                var slots = CodecsAndVolumes.InspectQZipHeaderSlots(firstFull);
                                 if (!slots.ContainsKey("argon2id"))
-                                    TryLoadArchiveEntries(full, null);
+                                    TryLoadArchiveEntries(firstFull, null);
                             }
                             catch { /* encrypted archive requiring user unlock */ }
                         }
@@ -439,6 +459,8 @@ public sealed class MainWindow : Window
                     break;
                 default:
                     _activeMode = "Add";
+                    if (_selectedTargets.Count > 1)
+                        _draftSeparateArchivePerTarget = true;
                     break;
             }
         }
@@ -1256,10 +1278,21 @@ public sealed class MainWindow : Window
         var left = new StackPanel { Spacing = 6 };
         left.Children.Add(FlushSectionHeader("ARCHIVE OUTPUT & 7-ZIP COMPRESSION OPTIONS"));
 
-        var outBox = MakeTextInput(_draftArchiveOutput, "Select a target above or click Save As… to set output .qz path");
-        outBox.TextChanged += (_, _) => _draftArchiveOutput = outBox.Text ?? "";
+        bool separateBatchActive = _draftSeparateArchivePerTarget && _selectedTargets.Count > 1;
+        string outBoxDisplay = separateBatchActive
+            ? $"Batch output: <TargetName>.{_draftFormat} next to each of the {_selectedTargets.Count} selected items"
+            : _draftArchiveOutput;
+
+        var outBox = MakeTextInput(outBoxDisplay, "Select a target above or click Save As… to set output .qz path");
+        outBox.IsReadOnly = separateBatchActive;
+        outBox.TextChanged += (_, _) =>
+        {
+            if (!separateBatchActive)
+                _draftArchiveOutput = outBox.Text ?? "";
+        };
         var saveAsBtn = MakeOutlineButton("Save As…", compact: true);
         saveAsBtn.Height = 36;
+        saveAsBtn.IsEnabled = !separateBatchActive;
         saveAsBtn.Click += async (_, _) =>
         {
             try
@@ -1286,6 +1319,16 @@ public sealed class MainWindow : Window
         Grid.SetColumn(saveAsBtn, 1);
         outGrid.Children.Add(saveAsBtn);
         left.Children.Add(LabeledField("Output archive path", outGrid));
+
+        var sepEachChk = MakeCheckRow(
+            "Create separate archive per selected folder/file (1 password for all)",
+            _draftSeparateArchivePerTarget,
+            v =>
+            {
+                _draftSeparateArchivePerTarget = v;
+                RebuildUi();
+            });
+        left.Children.Add(sepEachChk);
 
         var fmtCombo = MakeOptionCombo(FormatOptions, _draftFormat);
         var lvlCombo = MakeOptionCombo(LevelOptions, _draftLevel);
@@ -1435,7 +1478,10 @@ public sealed class MainWindow : Window
             right.Children.Add(NotePill($"Format .{_draftFormat} uses legacy non-PQC archiving. Switch Archive format to QZip (.qz) for NIST FIPS 203 ML-KEM-1024 Post-Quantum encryption."));
         }
 
-        var createBtn = MakePrimaryButton("Create Archive");
+        string createBtnLabel = (_draftSeparateArchivePerTarget && _selectedTargets.Count > 1)
+            ? $"Create {_selectedTargets.Count} Separate .{_draftFormat} Archives"
+            : "Create Archive";
+        var createBtn = MakePrimaryButton(createBtnLabel);
         createBtn.Margin = new Thickness(0, 12, 0, 0);
         createBtn.Click += async (_, _) => await ExecuteCreateArchiveAsync();
         right.Children.Add(createBtn);
@@ -1455,8 +1501,9 @@ public sealed class MainWindow : Window
             return;
         }
 
+        bool isSeparateBatch = _draftSeparateArchivePerTarget && _selectedTargets.Count > 1;
         string outPath = _draftArchiveOutput.Trim();
-        if (string.IsNullOrEmpty(outPath))
+        if (!isSeparateBatch && string.IsNullOrEmpty(outPath))
         {
             var first = _selectedTargets[0];
             string firstRoot = Path.GetPathRoot(first.FullPath) ?? "";
@@ -1488,14 +1535,19 @@ public sealed class MainWindow : Window
                 if (_draftAccess is "Passphrase" or "Passphrase+HW")
                 {
                     bool allowBlank = _draftAccess == "Passphrase";
+                    string targetNoun = isSeparateBatch
+                        ? $"all {_selectedTargets.Count} separate .{_draftFormat} archives (each gets a unique random salt & DEK)"
+                        : Path.GetFileName(outPath);
                     string? entered = await StepDialogs.PromptPassphraseAsync(
                         this, _preset, _settings,
-                        allowBlank ? "Set archive passphrase (optional)" : "Set archive passphrase",
+                        isSeparateBatch
+                            ? (allowBlank ? $"Set shared passphrase for {_selectedTargets.Count} archives (optional)" : $"Set shared passphrase for {_selectedTargets.Count} archives")
+                            : (allowBlank ? "Set archive passphrase (optional)" : "Set archive passphrase"),
                         allowBlank
-                            ? $"Enter a passphrase to seal {Path.GetFileName(outPath)} with Argon2id + {_draftCipher}, or leave blank to create a compressed .qz archive without a password."
-                            : $"Seal {Path.GetFileName(outPath)} with Argon2id + {_draftCipher} + Hardware-ID dual-factor encryption.",
+                            ? $"Enter ONE passphrase to seal {targetNoun} with Argon2id + {_draftCipher}, or leave blank to compress without a password."
+                            : $"Enter ONE passphrase to seal {targetNoun} with Argon2id + {_draftCipher} + Hardware-ID dual-factor encryption.",
                         requireConfirm: true,
-                        primaryLabel: "Create Archive",
+                        primaryLabel: isSeparateBatch ? $"Create {_selectedTargets.Count} Archives" : "Create Archive",
                         allowEmptyPassphrase: allowBlank);
                     if (entered is null) return;
                     passphrase = string.IsNullOrEmpty(entered) ? null : entered;
@@ -1557,6 +1609,59 @@ public sealed class MainWindow : Window
         string securityModeDesc = !isPqc
             ? $"Legacy .{_draftFormat}"
             : (isUnencryptedQz ? "Compressed Only (No Password)" : $"PQC Encrypted ({_draftCipher})");
+
+        if (isSeparateBatch)
+        {
+            string extWithDot = "." + _draftFormat;
+            var (batchOk, batchRes, _) = await StepDialogs.RunWithProgressModalAsync(
+                this,
+                _preset,
+                _settings,
+                $"Creating {targetPaths.Count} Separate .{_draftFormat} Archives…",
+                isUnencryptedQz ? $"{targetPaths.Count} Archives Compressed & Verified" : $"{targetPaths.Count} Archives Sealed & Verified",
+                "Batch Archive Creation Failed",
+                b => $"Archives Created : {b.CreatedPaths.Count} separate .{_draftFormat} archive(s)\n" +
+                     $"Protection       : {securityModeDesc} (1 shared login · unique salt/DEK per archive)\n" +
+                     $"Total Files      : {b.TotalFiles:N0} file(s)\n" +
+                     $"Total Input Size : {FormatHumanBytes(b.TotalInputBytes)}\n" +
+                     $"Total Output Size: {FormatHumanBytes(b.TotalOutputBytes)}\n" +
+                     $"Outputs          :\n  • " + string.Join("\n  • ", b.CreatedPaths.Take(12)) +
+                     (b.CreatedPaths.Count > 12 ? $"\n  • (+{b.CreatedPaths.Count - 12} more)" : ""),
+                () => Task.Run(() =>
+                {
+                    var cmp = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+                    var usedOutputs = new HashSet<string>(cmp);
+                    var createdPaths = new List<string>(targetPaths.Count);
+                    int sumFiles = 0;
+                    long sumIn = 0;
+                    long sumOut = 0;
+
+                    for (int i = 0; i < targetPaths.Count; i++)
+                    {
+                        OperationProgressContext.ThrowIfCancellationRequested();
+                        string itemTarget = targetPaths[i];
+                        string itemOut = QuickShellWindow.ResolveUniqueBatchOutputPath(itemTarget, extWithDot, usedOutputs);
+                        using (OperationProgressContext.PushScaledSubRange(i, targetPaths.Count, Path.GetFileName(itemOut)))
+                        {
+                            var r = CodecsAndVolumes.CreateArchiveWith7ZipOptions(
+                                [itemTarget], itemOut, method, level, secOpts, classicOpts, splitBytes, makeParity);
+                            createdPaths.Add(r.Parts[0]);
+                            sumFiles += r.FileCount;
+                            sumIn += r.UncompressedBytes;
+                            sumOut += r.TotalEncryptedBytes;
+                        }
+                    }
+                    return (CreatedPaths: createdPaths, TotalFiles: sumFiles, TotalInputBytes: sumIn, TotalOutputBytes: sumOut);
+                }),
+                SetFooterStatus);
+
+            if (batchOk)
+            {
+                SetFooterStatus($"Created {batchRes.CreatedPaths.Count} separate .{_draftFormat} archives · {batchRes.TotalFiles:N0} file(s) · {FormatHumanBytes(batchRes.TotalOutputBytes)}");
+                RebuildUi();
+            }
+            return;
+        }
 
         var (ok, res, _) = await StepDialogs.RunWithProgressModalAsync(
             this,

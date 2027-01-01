@@ -37,6 +37,39 @@ public static class OperationProgressContext
     public static IDisposable PushSink(Action<int, string>? sink) =>
         PushScope(sink, CurrentToken.Value);
 
+    /// <summary>
+    /// Maps a child operation's 0..100% reports smoothly into slice [itemIndex / totalItems] of an outer batch
+    /// progress bar (monotonically 1..99%) while preserving the active cooperative CancellationToken.
+    /// </summary>
+    public static IDisposable PushScaledSubRange(int itemIndex, int totalItems, string itemLabel)
+    {
+        var outerSink = CurrentSink.Value;
+        var token = CurrentToken.Value;
+        int safeTotal = Math.Max(1, totalItems);
+        int safeIdx = Math.Clamp(itemIndex, 0, safeTotal - 1);
+        if (outerSink is null)
+            return PushScope(null, token);
+
+        int highWater = Math.Max(1, (safeIdx * 100) / safeTotal);
+        return PushScope((subPct, subMsg) =>
+        {
+            int clampedSub = Math.Clamp(subPct, 0, 100);
+            int candidate = Math.Clamp(((safeIdx * 100) + clampedSub) / safeTotal, 1, 99);
+            int mono;
+            while (true)
+            {
+                int prev = Volatile.Read(ref highWater);
+                mono = Math.Max(prev, candidate);
+                if (mono == prev || Interlocked.CompareExchange(ref highWater, mono, prev) == prev)
+                    break;
+            }
+            string msg = string.IsNullOrWhiteSpace(subMsg)
+                ? $"[{safeIdx + 1}/{safeTotal}] {itemLabel}"
+                : $"[{safeIdx + 1}/{safeTotal}] {itemLabel} — {subMsg}";
+            try { outerSink(mono, msg); } catch { }
+        }, token);
+    }
+
     public static IDisposable PushScope(Action<int, string>? sink, CancellationToken cancellationToken)
     {
         var prevSink = CurrentSink.Value;

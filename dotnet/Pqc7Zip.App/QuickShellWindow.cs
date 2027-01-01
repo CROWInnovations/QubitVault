@@ -33,23 +33,53 @@ public sealed class QuickShellWindow : Window
     private readonly FortressThemePreset _preset;
     private readonly QuickShellAction _action;
     private readonly string _targetPath;
+    private readonly IReadOnlyList<string> _targetPaths;
 
     public QuickShellWindow(QuickShellAction action, string targetPath, FortressUiSettings? initialSettings = null)
+        : this(action, [targetPath], initialSettings)
     {
+    }
+
+    public QuickShellWindow(QuickShellAction action, IReadOnlyList<string> targetPaths, FortressUiSettings? initialSettings = null)
+    {
+        if (targetPaths is null || targetPaths.Count == 0)
+            throw new ArgumentException("At least one target path is required.");
+
         _action = action;
-        _targetPath = Path.GetFullPath(Program.ValidateCliPath(targetPath, "target"));
+        var cmp = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var cleaned = targetPaths
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Select(p => Path.GetFullPath(Program.ValidateCliPath(p, "target")))
+            .Distinct(cmp)
+            .ToList();
+        if (cleaned.Count == 0)
+            throw new ArgumentException("No valid target paths provided.");
+
+        _targetPaths = cleaned;
+        _targetPath = cleaned[0];
         _settings = initialSettings ?? ThemeManager.Load();
         _preset = ThemeManager.GetPreset(_settings.ThemeId);
+        bool isMulti = _targetPaths.Count > 1;
 
         Icon = BrandAssets.GetWindowIcon();
         Title = action switch
         {
             QuickShellAction.ComputePqcHash     => "QUBIT VAULT · PQC File Hash (BLAKE3 / SHA-384 / CRC-32)",
-            QuickShellAction.QuickSealQz        => "QUBIT VAULT · Quick Seal to .qz (PQC-Enabled)",
-            QuickShellAction.QuickCreateZip     => "QUBIT VAULT · Add to .zip Archive",
-            QuickShellAction.ExtractHere        => "QUBIT VAULT · Extract Here (QZip)",
-            QuickShellAction.ExtractToSubfolder => "QUBIT VAULT · Extract to Subfolder (QZip)",
-            _                                   => "QUBIT VAULT · Test Archive Integrity (Qz)",
+            QuickShellAction.QuickSealQz        => isMulti
+                                                    ? $"QUBIT VAULT · Batch Seal {_targetPaths.Count} Items to .qz (1 Password for All)"
+                                                    : "QUBIT VAULT · Quick Seal to .qz (PQC-Enabled)",
+            QuickShellAction.QuickCreateZip     => isMulti
+                                                    ? $"QUBIT VAULT · Batch Add {_targetPaths.Count} Items to .zip"
+                                                    : "QUBIT VAULT · Add to .zip Archive",
+            QuickShellAction.ExtractHere        => isMulti
+                                                    ? $"QUBIT VAULT · Batch Extract {_targetPaths.Count} Archives Here"
+                                                    : "QUBIT VAULT · Extract Here (QZip)",
+            QuickShellAction.ExtractToSubfolder => isMulti
+                                                    ? $"QUBIT VAULT · Batch Extract {_targetPaths.Count} Archives to Subfolders"
+                                                    : "QUBIT VAULT · Extract to Subfolder (QZip)",
+            _                                   => isMulti
+                                                    ? $"QUBIT VAULT · Batch Test {_targetPaths.Count} Archives (Qz)"
+                                                    : "QUBIT VAULT · Test Archive Integrity (Qz)",
         };
 
         Width = action == QuickShellAction.ComputePqcHash ? 640 : 600;
@@ -398,11 +428,91 @@ public sealed class QuickShellWindow : Window
         return trimmed + ext;
     }
 
+    /// <summary>
+    /// Computes the per-item archive output path for batch mode while preventing same-folder stem collisions
+    /// (e.g. archiving both folder 'Report' and file 'Report.pdf' in the same batch yields 'Report.qz' and 'Report.pdf.qz').
+    /// </summary>
+    public static string ResolveUniqueBatchOutputPath(string targetPath, string ext, HashSet<string> usedOutputsInBatch)
+    {
+        string normalizedExt = ext.StartsWith('.') ? ext : ("." + ext);
+        string cand = DefaultOutputArchiveForTarget(targetPath, normalizedExt);
+        if (usedOutputsInBatch.Add(cand))
+            return cand;
+
+        string fullTarget = Path.GetFullPath(targetPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (File.Exists(fullTarget) && !string.IsNullOrEmpty(Path.GetExtension(fullTarget)))
+        {
+            string withOrigExt = fullTarget + normalizedExt;
+            if (usedOutputsInBatch.Add(withOrigExt))
+                return withOrigExt;
+        }
+
+        string dir = Path.GetDirectoryName(cand) ?? ".";
+        string baseStem = cand.EndsWith(normalizedExt, StringComparison.OrdinalIgnoreCase)
+            ? Path.GetFileName(cand)[..^normalizedExt.Length]
+            : Path.GetFileNameWithoutExtension(cand);
+
+        for (int n = 2; n < 10_000; n++)
+        {
+            string numbered = Path.Combine(dir, $"{baseStem}_{n}{normalizedExt}");
+            if (usedOutputsInBatch.Add(numbered))
+                return numbered;
+        }
+        return Path.Combine(dir, $"{baseStem}_{Guid.NewGuid():N}{normalizedExt}");
+    }
+
+    private string FormatMultiTargetPreview()
+    {
+        var names = _targetPaths
+            .Select(p =>
+            {
+                string trimmed = p.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string nm = Path.GetFileName(trimmed);
+                return string.IsNullOrEmpty(nm) ? p : nm;
+            })
+            .ToList();
+        if (names.Count <= 4)
+            return string.Join(", ", names);
+        return $"{string.Join(", ", names.Take(4))}, +{names.Count - 4} more";
+    }
+
     private Control BuildQuickSealQzCard()
     {
-        string defaultOut = DefaultOutputArchiveForTarget(_targetPath, ".qz");
-        var outBox = MakeInput(defaultOut);
-        var pass1 = MakeInput("", "Enter passphrase (or leave blank for no password)...", password: true);
+        bool isMulti = _targetPaths.Count > 1;
+        string defaultCombinedOut = isMulti
+            ? DefaultCombinedOutputForMultipleTargets(_targetPaths, ".qz")
+            : DefaultOutputArchiveForTarget(_targetPath, ".qz");
+
+        var outBox = MakeInput(defaultCombinedOut);
+        var outField = Field(
+            isMulti ? "Combined Output QZip Archive (.qz)" : "Output QZip Archive (.qz)",
+            outBox);
+
+        bool separatePerItem = isMulti; // Default for multi-folder highlight: 1 separate .qz per folder using 1 password!
+        var batchModeCombo = new ComboBox
+        {
+            ItemsSource = new ComboOption[]
+            {
+                new("separate", $"Separate .qz archive per selected item ({_targetPaths.Count} .qz files · 1 password)"),
+                new("combined", $"Combine all {_targetPaths.Count} selected items into one single .qz archive"),
+            },
+            SelectedIndex = 0,
+            Height = 32,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Background = ThemeManager.Brush(_preset.InputBg),
+            Foreground = ThemeManager.Brush(_preset.TxtPrimary),
+            BorderBrush = ThemeManager.Brush(_preset.BorderStrong),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(5),
+        };
+
+        var perItemHint = Txt(
+            $"Output: Creates <FolderName>.qz next to each of the {_targetPaths.Count} selected items (each sealed with its own unique 256-bit salt & DEK).",
+            11.5, FontWeight.Normal, _preset.TxtSecondary, wrap: true);
+
+        var pass1 = MakeInput("", isMulti
+            ? $"Enter ONE passphrase for all {_targetPaths.Count} .qz archives (or leave blank for no password)..."
+            : "Enter passphrase (or leave blank for no password)...", password: true);
         var pass2 = MakeInput("", "Confirm passphrase (leave blank if none)...", password: true);
         var hwChk = new CheckBox
         {
@@ -416,6 +526,19 @@ public sealed class QuickShellWindow : Window
         };
         var (progTrack, progFill) = MakeInlineProgressBar();
         var status = MakeStatus();
+
+        var sealBtn = MakeBtn(isMulti ? $"Seal {_targetPaths.Count} .qz Archives" : "Seal .qz Archive", primary: true);
+        if (isMulti)
+        {
+            outField.IsVisible = false;
+            batchModeCombo.SelectionChanged += (_, _) =>
+            {
+                separatePerItem = ((ComboOption?)batchModeCombo.SelectedItem)?.Value != "combined";
+                outField.IsVisible = !separatePerItem;
+                perItemHint.IsVisible = separatePerItem;
+                sealBtn.Content = separatePerItem ? $"Seal {_targetPaths.Count} .qz Archives" : "Seal Combined .qz Archive";
+            };
+        }
 
         CancellationTokenSource? activeCts = null;
         var cancelBtn = MakeBtn("Cancel", primary: false);
@@ -433,10 +556,11 @@ public sealed class QuickShellWindow : Window
             }
         };
         Closing += (_, _) => { try { activeCts?.Cancel(); } catch { } };
-        var sealBtn = MakeBtn("Seal .qz Archive", primary: true);
+
         sealBtn.Click += async (_, _) =>
         {
             activeCts = new CancellationTokenSource();
+            int completedInBatch = 0;
             try
             {
                 string pw = pass1.Text ?? "";
@@ -446,12 +570,17 @@ public sealed class QuickShellWindow : Window
 
                 bool useHw = hwChk.IsChecked == true;
                 bool usePar = parChk.IsChecked == true;
+                bool doSeparate = isMulti && separatePerItem;
                 bool hasEncryption = !string.IsNullOrEmpty(pw) || useHw;
-                string outTarget = (outBox.Text ?? defaultOut).Trim();
+                string outTarget = (outBox.Text ?? defaultCombinedOut).Trim();
                 sealBtn.IsEnabled = false;
+                batchModeCombo.IsEnabled = false;
                 progTrack.IsVisible = true;
-                SetInlineProgress(progFill, 5, _preset.BtnBg);
-                SetStatus(status, hasEncryption ? "Streaming & PQC-encrypting .qz archive…" : "Streaming & compressing .qz archive (no password)…", false);
+                SetInlineProgress(progFill, 4, _preset.BtnBg);
+                SetStatus(status, doSeparate
+                    ? $"Sealing {_targetPaths.Count} separate .qz archives sequentially…"
+                    : (hasEncryption ? "Streaming & PQC-encrypting .qz archive…" : "Streaming & compressing .qz archive (no password)…"),
+                    false, singleLineFixed: true);
 
                 using var sink = OperationProgressContext.PushScope((pct, msg) =>
                     Avalonia.Threading.Dispatcher.UIThread.Post(() =>
@@ -460,42 +589,96 @@ public sealed class QuickShellWindow : Window
                         if (!string.IsNullOrWhiteSpace(msg)) SetStatus(status, $"{pct}% — {msg}", false, singleLineFixed: true);
                     }), activeCts.Token);
 
-                var res = await Task.Run(() =>
+                if (doSeparate)
                 {
-                    JsonObject? hwPub = useHw
-                        ? CrossPlatformAuth.GetOrEnrollThisDevicePqcIdentity()["certificate"]!["kem_public"]!.AsObject()
-                        : null;
-                    return CodecsAndVolumes.CreateArchiveWith7ZipOptions(
-                        [_targetPath],
-                        outTarget,
-                        "ZSTD",
-                        5,
-                        new ArchiveSecurityOptions
+                    var (createdArchives, totalFiles, totalBytes) = await Task.Run(() =>
+                    {
+                        JsonObject? hwPub = useHw
+                            ? CrossPlatformAuth.GetOrEnrollThisDevicePqcIdentity()["certificate"]!["kem_public"]!.AsObject()
+                            : null;
+                        var secOpts = new ArchiveSecurityOptions
                         {
                             AeadProfile = "CASCADE-AES256GCM-CHACHA20",
                             Passphrase = string.IsNullOrEmpty(pw) ? null : pw,
                             HardwareKemPub = hwPub,
-                        },
-                        new Classic7ZipOptions { ArchiveFormat = "qz", VerifyAfterCreation = true },
-                        createParity: usePar);
-                });
+                        };
+                        var classic = new Classic7ZipOptions { ArchiveFormat = "qz", VerifyAfterCreation = true };
+                        var cmp = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+                        var usedOutputs = new HashSet<string>(cmp);
+                        var created = new List<string>(_targetPaths.Count);
+                        int sumFiles = 0;
+                        long sumBytes = 0;
 
-                SetInlineProgress(progFill, 100, "#10B981");
-                SetStatus(status, $"✓ 100% — Sealed {res.FileCount} file(s) -> {Path.GetFileName(res.Parts[0])} ({res.TotalEncryptedBytes:N0} B · BLAKE3 {res.ContainerDigests.Blake3[..12]}..)", false);
-                cancelBtn.Content = "Done";
-                cancelBtn.IsEnabled = true;
+                        for (int i = 0; i < _targetPaths.Count; i++)
+                        {
+                            OperationProgressContext.ThrowIfCancellationRequested();
+                            string itemIn = _targetPaths[i];
+                            string itemOut = ResolveUniqueBatchOutputPath(itemIn, ".qz", usedOutputs);
+                            using (OperationProgressContext.PushScaledSubRange(i, _targetPaths.Count, Path.GetFileName(itemOut)))
+                            {
+                                var r = CodecsAndVolumes.CreateArchiveWith7ZipOptions(
+                                    [itemIn], itemOut, "ZSTD", 5, secOpts, classic, createParity: usePar);
+                                created.Add(Path.GetFileName(r.Parts[0]));
+                                sumFiles += r.FileCount;
+                                sumBytes += r.TotalEncryptedBytes;
+                                Interlocked.Increment(ref completedInBatch);
+                            }
+                        }
+                        return (created, sumFiles, sumBytes);
+                    });
+
+                    SetInlineProgress(progFill, 100, "#10B981");
+                    string namesSummary = createdArchives.Count <= 4
+                        ? string.Join(", ", createdArchives)
+                        : $"{string.Join(", ", createdArchives.Take(4))}, +{createdArchives.Count - 4} more";
+                    SetStatus(status,
+                        $"✓ 100% — Sealed {createdArchives.Count} separate .qz archives ({totalFiles:N0} file(s) · {totalBytes:N0} B): {namesSummary}",
+                        false);
+                    cancelBtn.Content = "Done";
+                    cancelBtn.IsEnabled = true;
+                }
+                else
+                {
+                    var res = await Task.Run(() =>
+                    {
+                        JsonObject? hwPub = useHw
+                            ? CrossPlatformAuth.GetOrEnrollThisDevicePqcIdentity()["certificate"]!["kem_public"]!.AsObject()
+                            : null;
+                        return CodecsAndVolumes.CreateArchiveWith7ZipOptions(
+                            _targetPaths,
+                            outTarget,
+                            "ZSTD",
+                            5,
+                            new ArchiveSecurityOptions
+                            {
+                                AeadProfile = "CASCADE-AES256GCM-CHACHA20",
+                                Passphrase = string.IsNullOrEmpty(pw) ? null : pw,
+                                HardwareKemPub = hwPub,
+                            },
+                            new Classic7ZipOptions { ArchiveFormat = "qz", VerifyAfterCreation = true },
+                            createParity: usePar);
+                    });
+
+                    SetInlineProgress(progFill, 100, "#10B981");
+                    SetStatus(status, $"✓ 100% — Sealed {res.FileCount} file(s) -> {Path.GetFileName(res.Parts[0])} ({res.TotalEncryptedBytes:N0} B · BLAKE3 {res.ContainerDigests.Blake3[..12]}..)", false);
+                    cancelBtn.Content = "Done";
+                    cancelBtn.IsEnabled = true;
+                }
             }
             catch (OperationCanceledException)
             {
                 sealBtn.IsEnabled = true;
+                batchModeCombo.IsEnabled = true;
                 cancelBtn.Content = "Close";
                 cancelBtn.IsEnabled = true;
                 SetInlineProgress(progFill, 100, "#D97706");
-                SetStatus(status, "⏹ Cancelled cleanly — temporary staging files removed.", false);
+                string partialNote = completedInBatch > 0 ? $" ({completedInBatch} of {_targetPaths.Count} finished before cancel)" : "";
+                SetStatus(status, $"⏹ Cancelled cleanly{partialNote} — temporary staging files removed.", false);
             }
             catch (Exception ex)
             {
                 sealBtn.IsEnabled = true;
+                batchModeCombo.IsEnabled = true;
                 cancelBtn.Content = "Cancel";
                 cancelBtn.IsEnabled = true;
                 progTrack.IsVisible = true;
@@ -509,32 +692,58 @@ public sealed class QuickShellWindow : Window
             }
         };
 
-        return Card(new StackPanel
+        var stack = new StackPanel { Spacing = 8 };
+        if (isMulti)
         {
-            Spacing = 8,
-            Children =
-            {
-                Field("Source Target", Txt(_targetPath, 11.5, FontWeight.Normal, _preset.TxtSecondary, mono: true)),
-                Field("Output QZip Archive (.qz)", outBox),
-                Field("Passphrase (Optional — leave blank to compress without password)", pass1),
-                Field("Confirm Passphrase", pass2),
-                hwChk,
-                parChk,
-                progTrack,
-                status,
-                BtnRow(cancelBtn, sealBtn),
-            },
-        });
+            stack.Children.Add(Field($"Selected Targets ({_targetPaths.Count} items)", Txt(FormatMultiTargetPreview(), 11.5, FontWeight.SemiBold, _preset.TxtPrimary, mono: true, wrap: true)));
+            stack.Children.Add(Field("Multi-Item Archive Mode", batchModeCombo));
+            stack.Children.Add(perItemHint);
+        }
+        else
+        {
+            stack.Children.Add(Field("Source Target", Txt(_targetPath, 11.5, FontWeight.Normal, _preset.TxtSecondary, mono: true)));
+        }
+
+        stack.Children.Add(outField);
+        stack.Children.Add(Field(
+            isMulti
+                ? $"Shared Passphrase (applied once to all {_targetPaths.Count} archive(s) — or leave blank for no password)"
+                : "Passphrase (Optional — leave blank to compress without password)",
+            pass1));
+        stack.Children.Add(Field("Confirm Passphrase", pass2));
+        stack.Children.Add(hwChk);
+        stack.Children.Add(parChk);
+        stack.Children.Add(progTrack);
+        stack.Children.Add(status);
+        stack.Children.Add(BtnRow(cancelBtn, sealBtn));
+
+        return Card(stack);
+    }
+
+    private static string DefaultCombinedOutputForMultipleTargets(IReadOnlyList<string> targets, string ext)
+    {
+        string first = Path.GetFullPath(targets[0]).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string? parent = Path.GetDirectoryName(first);
+        if (!string.IsNullOrEmpty(parent))
+        {
+            string parentName = Path.GetFileName(parent.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            if (!string.IsNullOrEmpty(parentName))
+                return Path.Combine(parent, parentName + ext);
+        }
+        return DefaultOutputArchiveForTarget(targets[0], ext);
     }
 
     private Control BuildQuickZipCard()
     {
-        string outZip = DefaultOutputArchiveForTarget(_targetPath, ".zip");
+        bool isMulti = _targetPaths.Count > 1;
         var (zipProgTrack, zipProgFill) = MakeInlineProgressBar();
         zipProgTrack.IsVisible = true;
-        SetInlineProgress(zipProgFill, 12, _preset.BtnBg);
+        SetInlineProgress(zipProgFill, 8, _preset.BtnBg);
         var status = MakeStatus();
-        SetStatus(status, $"Streaming {_targetPath} -> {Path.GetFileName(outZip)}…", false);
+        SetStatus(status, isMulti
+            ? $"Creating {_targetPaths.Count} separate .zip archives…"
+            : $"Streaming {_targetPath} -> {Path.GetFileName(DefaultOutputArchiveForTarget(_targetPath, ".zip"))}…",
+            false, singleLineFixed: true);
         var zipCts = new CancellationTokenSource();
         var closeBtn = MakeBtn("Cancel", primary: false);
         bool zipRunning = true;
@@ -563,15 +772,41 @@ public sealed class QuickShellWindow : Window
                         SetInlineProgress(zipProgFill, pct, _preset.BtnBg);
                         if (!string.IsNullOrWhiteSpace(msg)) SetStatus(status, $"{pct}% — {msg}", false, singleLineFixed: true);
                     }), zipCts.Token);
-                var res = await Task.Run(() => CodecsAndVolumes.CreateArchiveWith7ZipOptions(
-                    [_targetPath], outZip, "DEFLATE", 5,
-                    new ArchiveSecurityOptions(),
-                    new Classic7ZipOptions { ArchiveFormat = "zip" }));
+
+                var (countCreated, totalItems, totalBytes, singlePath) = await Task.Run(() =>
+                {
+                    var cmp = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+                    var used = new HashSet<string>(cmp);
+                    int sumFiles = 0;
+                    long sumBytes = 0;
+                    string lastOut = "";
+                    for (int i = 0; i < _targetPaths.Count; i++)
+                    {
+                        OperationProgressContext.ThrowIfCancellationRequested();
+                        string itemIn = _targetPaths[i];
+                        string outZip = ResolveUniqueBatchOutputPath(itemIn, ".zip", used);
+                        lastOut = outZip;
+                        using (OperationProgressContext.PushScaledSubRange(i, _targetPaths.Count, Path.GetFileName(outZip)))
+                        {
+                            var r = CodecsAndVolumes.CreateArchiveWith7ZipOptions(
+                                [itemIn], outZip, "DEFLATE", 5,
+                                new ArchiveSecurityOptions(),
+                                new Classic7ZipOptions { ArchiveFormat = "zip" });
+                            sumFiles += r.FileCount;
+                            sumBytes += r.TotalEncryptedBytes;
+                        }
+                    }
+                    return (_targetPaths.Count, sumFiles, sumBytes, lastOut);
+                });
+
                 zipRunning = false;
                 closeBtn.Content = "Close";
                 closeBtn.IsEnabled = true;
                 SetInlineProgress(zipProgFill, 100, "#10B981");
-                SetStatus(status, $"✓ 100% — Created {outZip} ({res.FileCount} item(s) · {res.TotalEncryptedBytes:N0} B).", false);
+                SetStatus(status, countCreated == 1
+                    ? $"✓ 100% — Created {singlePath} ({totalItems} item(s) · {totalBytes:N0} B)."
+                    : $"✓ 100% — Created {countCreated} separate .zip archives ({totalItems:N0} file(s) · {totalBytes:N0} B).",
+                    false);
             }
             catch (OperationCanceledException)
             {
@@ -600,24 +835,36 @@ public sealed class QuickShellWindow : Window
 
     private Control BuildExtractOrTestCard()
     {
-        bool isQzip = CodecsAndVolumes.IsQZipContainerPath(_targetPath);
-        bool qzipNeedsPassphrase = false;
-        if (isQzip && File.Exists(_targetPath))
+        bool isMulti = _targetPaths.Count > 1;
+        bool anyQzip = _targetPaths.Any(CodecsAndVolumes.IsQZipContainerPath);
+        bool anyQzipNeedsPassphrase = false;
+        foreach (string p in _targetPaths)
         {
+            if (!CodecsAndVolumes.IsQZipContainerPath(p) || !File.Exists(p)) continue;
             try
             {
-                qzipNeedsPassphrase = CodecsAndVolumes.InspectQZipHeaderSlots(_targetPath).ContainsKey("argon2id");
+                if (CodecsAndVolumes.InspectQZipHeaderSlots(p).ContainsKey("argon2id"))
+                {
+                    anyQzipNeedsPassphrase = true;
+                    break;
+                }
             }
-            catch { qzipNeedsPassphrase = true; }
+            catch
+            {
+                anyQzipNeedsPassphrase = true;
+                break;
+            }
         }
+
         string parentDir = Path.GetDirectoryName(_targetPath) ?? ".";
         string stem = CodecsAndVolumes.GetCleanArchiveStemName(_targetPath);
-
         string destDir = _action == QuickShellAction.ExtractToSubfolder
             ? Path.Combine(parentDir, stem)
             : parentDir;
 
-        var passBox = MakeInput("", "Passphrase (leave blank if unencrypted or Hardware-Locked)", password: true);
+        var passBox = MakeInput("", isMulti
+            ? $"Shared passphrase for all {_targetPaths.Count} archives (leave blank if unencrypted)"
+            : "Passphrase (leave blank if unencrypted or Hardware-Locked)", password: true);
         var overwriteCombo = new ComboBox
         {
             ItemsSource = new ComboOption[]
@@ -654,7 +901,9 @@ public sealed class QuickShellWindow : Window
         };
         Closing += (_, _) => { try { opCts?.Cancel(); } catch { } };
 
-        string primaryLabel = _action == QuickShellAction.TestArchive ? "Test Archive" : "Extract Now";
+        string primaryLabel = _action == QuickShellAction.TestArchive
+            ? (isMulti ? $"Test {_targetPaths.Count} Archives" : "Test Archive")
+            : (isMulti ? $"Extract {_targetPaths.Count} Archives" : "Extract Now");
         var goBtn = MakeBtn(primaryLabel, primary: true);
 
         async Task RunOperationAsync()
@@ -667,7 +916,9 @@ public sealed class QuickShellWindow : Window
                 SetInlineProgress(opProgFill, 8, _preset.BtnBg);
                 string? pw = string.IsNullOrEmpty(passBox.Text) ? null : passBox.Text;
                 var oMode = Enum.Parse<ExtractOverwriteMode>(((ComboOption?)overwriteCombo.SelectedItem)?.Value ?? "OverwriteExisting");
-                SetStatus(status, "Streaming & verifying archive…", false);
+                SetStatus(status, isMulti
+                    ? $"Processing {_targetPaths.Count} archives sequentially…"
+                    : "Streaming & verifying archive…", false, singleLineFixed: true);
 
                 using var sink = OperationProgressContext.PushScope((pct, msg) =>
                     Avalonia.Threading.Dispatcher.UIThread.Post(() =>
@@ -678,21 +929,62 @@ public sealed class QuickShellWindow : Window
 
                 string msg = await Task.Run(() =>
                 {
-                    if (_action == QuickShellAction.TestArchive)
-                    {
-                        var (_, _, summary) = CodecsAndVolumes.TestArchiveIntegrity(_targetPath, pw);
-                        return summary;
-                    }
-                    if (!isQzip)
-                    {
-                        var files = CodecsAndVolumes.ExtractLegacyArchiveCrossPlatform(_targetPath, destDir);
-                        return $"Extracted {files.Count} file(s) -> {destDir}";
-                    }
                     JsonObject? hwPriv = null;
                     try { (_, hwPriv) = CrossPlatformAuth.LoadThisDeviceUnsealedKemPrivate(); } catch { /* optional */ }
-                    var res = CodecsAndVolumes.ExtractArchiveWith7ZipOptions(
-                        _targetPath, destDir, pw, hardwareKemPriv: hwPriv, overwriteMode: oMode);
-                    return $"Verified & extracted {res.ExtractedFiles.Count} file(s) -> {destDir}";
+
+                    int totalExtractedOrVerified = 0;
+                    string lastSummary = "";
+
+                    for (int i = 0; i < _targetPaths.Count; i++)
+                    {
+                        OperationProgressContext.ThrowIfCancellationRequested();
+                        string itemArc = _targetPaths[i];
+                        bool itemIsQz = CodecsAndVolumes.IsQZipContainerPath(itemArc);
+                        string? itemPw = pw;
+                        if (itemIsQz && File.Exists(itemArc))
+                        {
+                            try
+                            {
+                                if (!CodecsAndVolumes.InspectQZipHeaderSlots(itemArc).ContainsKey("argon2id"))
+                                    itemPw = null;
+                            }
+                            catch { }
+                        }
+
+                        string itemParent = Path.GetDirectoryName(itemArc) ?? ".";
+                        string itemDest = _action == QuickShellAction.ExtractToSubfolder
+                            ? Path.Combine(itemParent, CodecsAndVolumes.GetCleanArchiveStemName(itemArc))
+                            : itemParent;
+
+                        using (OperationProgressContext.PushScaledSubRange(i, _targetPaths.Count, Path.GetFileName(itemArc)))
+                        {
+                            if (_action == QuickShellAction.TestArchive)
+                            {
+                                var (vf, _, summary) = CodecsAndVolumes.TestArchiveIntegrity(itemArc, itemPw);
+                                totalExtractedOrVerified += vf;
+                                lastSummary = summary;
+                            }
+                            else if (!itemIsQz)
+                            {
+                                var files = CodecsAndVolumes.ExtractLegacyArchiveCrossPlatform(itemArc, itemDest);
+                                totalExtractedOrVerified += files.Count;
+                                lastSummary = $"Extracted {files.Count} file(s) -> {itemDest}";
+                            }
+                            else
+                            {
+                                var res = CodecsAndVolumes.ExtractArchiveWith7ZipOptions(
+                                    itemArc, itemDest, itemPw, hardwareKemPriv: hwPriv, overwriteMode: oMode);
+                                totalExtractedOrVerified += res.ExtractedFiles.Count;
+                                lastSummary = $"Verified & extracted {res.ExtractedFiles.Count} file(s) -> {itemDest}";
+                            }
+                        }
+                    }
+
+                    if (!isMulti)
+                        return lastSummary;
+                    return _action == QuickShellAction.TestArchive
+                        ? $"Verified {_targetPaths.Count} archives ({totalExtractedOrVerified:N0} total file(s)) — Everything is Ok."
+                        : $"Verified & extracted {_targetPaths.Count} archives ({totalExtractedOrVerified:N0} total file(s)).";
                 });
 
                 SetInlineProgress(opProgFill, 100, "#10B981");
@@ -725,22 +1017,28 @@ public sealed class QuickShellWindow : Window
         }
 
         goBtn.Click += async (_, _) => await RunOperationAsync();
-        if (!isQzip) Opened += async (_, _) => await RunOperationAsync();
+        if (!anyQzip) Opened += async (_, _) => await RunOperationAsync();
 
         var stack = new StackPanel
         {
             Spacing = 8,
             Children =
             {
-                Field("Archive", Txt(_targetPath, 11.5, FontWeight.Normal, _preset.TxtSecondary, mono: true)),
+                isMulti
+                    ? Field($"Selected Archives ({_targetPaths.Count})", Txt(FormatMultiTargetPreview(), 11.5, FontWeight.SemiBold, _preset.TxtPrimary, mono: true, wrap: true))
+                    : Field("Archive", Txt(_targetPath, 11.5, FontWeight.Normal, _preset.TxtSecondary, mono: true)),
             },
         };
         if (_action != QuickShellAction.TestArchive)
         {
-            stack.Children.Add(Field("Destination Folder", Txt(destDir, 11.5, FontWeight.Normal, _preset.TxtSecondary, mono: true)));
-            if (isQzip) stack.Children.Add(Field("Overwrite Mode (7-Zip Standard)", overwriteCombo));
+            stack.Children.Add(Field(
+                isMulti ? "Destination Folder Policy" : "Destination Folder",
+                Txt(isMulti
+                    ? (_action == QuickShellAction.ExtractToSubfolder ? "Each archive extracts into its own <ArchiveName>\\ subfolder" : "Each archive extracts into its parent folder")
+                    : destDir, 11.5, FontWeight.Normal, _preset.TxtSecondary, mono: !isMulti)));
+            if (anyQzip) stack.Children.Add(Field("Overwrite Mode (7-Zip Standard)", overwriteCombo));
         }
-        if (isQzip && qzipNeedsPassphrase) stack.Children.Add(Field("QZip Passphrase", passBox));
+        if (anyQzip && anyQzipNeedsPassphrase) stack.Children.Add(Field(isMulti ? "Shared QZip Passphrase" : "QZip Passphrase", passBox));
         stack.Children.Add(opProgTrack);
         stack.Children.Add(status);
         stack.Children.Add(BtnRow(closeBtn, goBtn));
