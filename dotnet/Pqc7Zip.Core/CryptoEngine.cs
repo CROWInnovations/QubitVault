@@ -398,6 +398,7 @@ public static class CryptoEngine
         int read;
         while ((read = stream.Read(buf, 0, buf.Length)) > 0)
         {
+            OperationProgressContext.ThrowIfCancellationRequested();
             h384.AppendData(buf.AsSpan(0, read));
             hb3.BlockUpdate(buf, 0, read);
         }

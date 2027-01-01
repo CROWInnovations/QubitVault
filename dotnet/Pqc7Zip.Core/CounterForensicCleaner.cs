@@ -1,8 +1,13 @@
 using System.Buffers.Binary;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 using Org.BouncyCastle.Crypto.Digests;
 
 namespace Pqc7Zip.Core;
@@ -90,6 +95,42 @@ public static class CounterForensicCleaner
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool FindClose(IntPtr hFindFile);
+
+    private const uint GENERIC_READ = 0x80000000;
+    private const uint GENERIC_WRITE = 0x40000000;
+    private const uint FILE_SHARE_READ = 0x00000001;
+    private const uint FILE_SHARE_WRITE = 0x00000002;
+    private const uint OPEN_EXISTING = 3;
+    private const uint FILE_FLAG_WRITE_THROUGH = 0x80000000;
+    private const uint FSCTL_LOCK_VOLUME = 0x00090018;
+    private const uint FSCTL_UNLOCK_VOLUME = 0x0009001C;
+    private const uint FSCTL_DISMOUNT_VOLUME = 0x00090020;
+    private const uint FSCTL_ALLOW_EXTENDED_DASD_IO = 0x00090083;
+    private const uint IOCTL_DISK_GET_LENGTH_INFO = 0x0007405C;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        IntPtr lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool DeviceIoControl(
+        SafeFileHandle hDevice,
+        uint dwIoControlCode,
+        IntPtr lpInBuffer,
+        uint nInBufferSize,
+        out long lpOutBuffer,
+        uint nOutBufferSize,
+        out uint lpBytesReturned,
+        IntPtr lpOverlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool FlushFileBuffers(SafeFileHandle hFile);
 
     private readonly record struct PassPattern(bool IsRandom, byte B0, byte B1, byte B2, string Desc)
     {
@@ -251,7 +292,7 @@ public static class CounterForensicCleaner
                 if (!di.IsReady) continue;
                 if (di.DriveType is DriveType.CDRom or DriveType.NoRootDirectory or DriveType.Unknown) continue;
                 string root = di.RootDirectory.FullName;
-                bool isSys = cmp.Equals(NormalizeRoot(root), NormalizeRoot(sysRoot));
+                bool isSys = cmp.Equals(NormalizeRoot(root), NormalizeRoot(sysRoot)) || IsActiveWindowsPagefileVolume(root);
                 bool isRem = di.DriveType == DriveType.Removable;
                 if (OperatingSystem.IsWindows() && !isRem)
                 {
@@ -376,11 +417,111 @@ public static class CounterForensicCleaner
         return false;
     }
 
-    private static bool IsSameOrParentOf(string candidateParent, string child, StringComparer cmp)
+    public static bool IsActiveWindowsPagefileVolume(string targetPath)
     {
-        if (cmp.Equals(candidateParent, child)) return true;
-        string prefix = candidateParent.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
-        return child.StartsWith(prefix, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(targetPath))
+            return false;
+        try
+        {
+            string targetRoot = NormalizeRoot(Path.GetPathRoot(Path.GetFullPath(targetPath)) ?? "");
+            if (string.IsNullOrEmpty(targetRoot)) return false;
+
+            using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management");
+            if (key?.GetValue("ExistingPageFiles") is string[] activeFiles)
+            {
+                foreach (string raw in activeFiles)
+                {
+                    if (string.IsNullOrWhiteSpace(raw)) continue;
+                    string cleaned = raw.Trim();
+                    if (cleaned.StartsWith(@"\??\", StringComparison.Ordinal))
+                        cleaned = cleaned[4..];
+                    string? pfRoot = Path.GetPathRoot(cleaned);
+                    if (!string.IsNullOrEmpty(pfRoot) &&
+                        string.Equals(NormalizeRoot(pfRoot), targetRoot, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        catch { /* non-fatal */ }
+        return false;
+    }
+
+    private static bool IsVolumeRootPath(string fullPath)
+    {
+        string? root = Path.GetPathRoot(fullPath);
+        if (string.IsNullOrEmpty(root)) return false;
+        return string.Equals(
+            NormalizeRoot(fullPath),
+            NormalizeRoot(root),
+            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+    }
+
+    private static void TryGrantElevatedAdminAccessWindows(string targetPath)
+    {
+        if (!OperatingSystem.IsWindows() || !ShellIntegration.IsCurrentProcessElevated())
+            return;
+        try
+        {
+            string sys32 = Environment.SystemDirectory;
+            string takeown = Path.Combine(sys32, "takeown.exe");
+            bool isDir = Directory.Exists(targetPath);
+            if (File.Exists(takeown))
+            {
+                var psiOwn = new ProcessStartInfo(takeown)
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                };
+                psiOwn.ArgumentList.Add("/F");
+                psiOwn.ArgumentList.Add(targetPath);
+                psiOwn.ArgumentList.Add("/A");
+                if (isDir)
+                {
+                    psiOwn.ArgumentList.Add("/R");
+                    psiOwn.ArgumentList.Add("/D");
+                    psiOwn.ArgumentList.Add("Y");
+                }
+                using var pOwn = Process.Start(psiOwn);
+                if (pOwn is not null)
+                {
+                    var o1 = Task.Run(() => pOwn.StandardOutput.ReadToEnd());
+                    var e1 = Task.Run(() => pOwn.StandardError.ReadToEnd());
+                    pOwn.WaitForExit(30000);
+                    _ = o1.Result; _ = e1.Result;
+                }
+            }
+
+            string icacls = Path.Combine(sys32, "icacls.exe");
+            if (File.Exists(icacls))
+            {
+                var psiAcl = new ProcessStartInfo(icacls)
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                };
+                psiAcl.ArgumentList.Add(targetPath);
+                psiAcl.ArgumentList.Add("/grant");
+                psiAcl.ArgumentList.Add("*S-1-5-32-544:F"); // Well-known SID for BUILTIN\Administrators (locale-independent!)
+                if (isDir) psiAcl.ArgumentList.Add("/T");
+                psiAcl.ArgumentList.Add("/C");
+                psiAcl.ArgumentList.Add("/Q");
+                using var pAcl = Process.Start(psiAcl);
+                if (pAcl is not null)
+                {
+                    var o2 = Task.Run(() => pAcl.StandardOutput.ReadToEnd());
+                    var e2 = Task.Run(() => pAcl.StandardError.ReadToEnd());
+                    pAcl.WaitForExit(30000);
+                    _ = o2.Result; _ = e2.Result;
+                }
+            }
+        }
+        catch { /* best-effort ACL unlock */ }
     }
 
     // =========================================================================
@@ -389,11 +530,19 @@ public static class CounterForensicCleaner
     //     Epoch Timestamp Zeroing + 3-Stage Random Filename Obfuscation)
     // =========================================================================
 
+    private static bool IsSameOrParentOf(string candidateParent, string child, StringComparer cmp)
+    {
+        if (cmp.Equals(candidateParent, child)) return true;
+        string prefix = candidateParent.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        return child.StartsWith(prefix, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+    }
+
     public static SanitizationReport ShredTargets(
         IReadOnlyList<string> targetPaths,
         WipeStandard standard = WipeStandard.Dod522022M_3Pass,
         bool verifyFinalPass = true,
-        bool scrubNtfsAds = true)
+        bool scrubNtfsAds = true,
+        bool allowUacElevationOnAccessDenied = true)
     {
         if (targetPaths is null || targetPaths.Count == 0)
             throw new ArgumentException("Select at least one file or directory to shred.");
@@ -421,11 +570,31 @@ public static class CounterForensicCleaner
             var filesToShred = new List<string>();
             var symlinksToUnlink = new List<(string Path, bool IsDir)>();
             var dirsBottomUp = new List<string>();
+            var deniedPaths = new List<string>();
 
             foreach (string raw in targetPaths)
             {
                 string full = Path.GetFullPath(raw);
-                CollectShredTreeSafe(full, filesToShred, symlinksToUnlink, dirsBottomUp);
+                CollectShredTreeSafe(full, filesToShred, symlinksToUnlink, dirsBottomUp, deniedPaths);
+            }
+
+            // If non-elevated Windows hit SYSTEM / Administrator / TrustedInstaller ACL-locked folders (e.g. I:\MSOCache),
+            // seamlessly elevate via UAC bridge so protected folders are unlocked & shredded cleanly!
+            if (deniedPaths.Count > 0 &&
+                OperatingSystem.IsWindows() &&
+                allowUacElevationOnAccessDenied &&
+                !ShellIntegration.IsCurrentProcessElevated())
+            {
+                sw.Stop();
+                return RunElevatedWorkerViaUacBridge(
+                    isDriveWipe: false,
+                    driveTarget: "",
+                    driveMode: DriveWipeMode.FreeSpaceOnly,
+                    shredTargets: targetPaths,
+                    standard: standard,
+                    scrubMft: false,
+                    scrubAds: scrubNtfsAds,
+                    verifyFinalPass: verifyFinalPass);
             }
 
             long totalLogicalBytes = 0;
@@ -534,9 +703,33 @@ public static class CounterForensicCleaner
         string path,
         List<string> files,
         List<(string Path, bool IsDir)> symlinks,
-        List<string> dirsBottomUp)
+        List<string> dirsBottomUp,
+        List<string> deniedPaths)
     {
-        var attr = File.GetAttributes(path);
+        FileAttributes attr;
+        try
+        {
+            attr = File.GetAttributes(path);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            if (OperatingSystem.IsWindows() && ShellIntegration.IsCurrentProcessElevated())
+            {
+                TryGrantElevatedAdminAccessWindows(path);
+                try { attr = File.GetAttributes(path); }
+                catch { deniedPaths.Add(path); return; }
+            }
+            else
+            {
+                deniedPaths.Add(path);
+                return;
+            }
+        }
+        catch
+        {
+            return;
+        }
+
         if ((attr & FileAttributes.ReparsePoint) != 0)
         {
             symlinks.Add((path, (attr & FileAttributes.Directory) != 0));
@@ -545,17 +738,50 @@ public static class CounterForensicCleaner
 
         if ((attr & FileAttributes.Directory) == 0)
         {
+            try { File.SetAttributes(path, FileAttributes.Normal); } catch { }
             files.Add(path);
             return;
         }
 
-        foreach (string entry in Directory.EnumerateFileSystemEntries(path))
+        // Clear ReadOnly / Hidden / System flags on the directory itself (e.g. MSOCache is ReadOnly+Hidden!)
+        try { new DirectoryInfo(path).Attributes = FileAttributes.Normal; } catch { }
+
+        List<string> children;
+        try
         {
-            try
+            children = Directory.EnumerateFileSystemEntries(path).ToList();
+        }
+        catch (UnauthorizedAccessException)
+        {
+            if (OperatingSystem.IsWindows() && ShellIntegration.IsCurrentProcessElevated())
             {
-                CollectShredTreeSafe(entry, files, symlinks, dirsBottomUp);
+                TryGrantElevatedAdminAccessWindows(path);
+                try
+                {
+                    new DirectoryInfo(path).Attributes = FileAttributes.Normal;
+                    children = Directory.EnumerateFileSystemEntries(path).ToList();
+                }
+                catch
+                {
+                    deniedPaths.Add(path);
+                    return;
+                }
             }
-            catch { /* skip inaccessible entry */ }
+            else
+            {
+                deniedPaths.Add(path);
+                return;
+            }
+        }
+        catch
+        {
+            return;
+        }
+
+        foreach (string entry in children)
+        {
+            OperationProgressContext.ThrowIfCancellationRequested();
+            CollectShredTreeSafe(entry, files, symlinks, dirsBottomUp, deniedPaths);
         }
         dirsBottomUp.Add(path);
     }
@@ -580,7 +806,13 @@ public static class CounterForensicCleaner
         int adsWiped = 0;
         bool verified = true;
 
-        try { File.SetAttributes(filePath, FileAttributes.Normal); } catch { }
+        try { File.SetAttributes(filePath, FileAttributes.Normal); }
+        catch (UnauthorizedAccessException) when (OperatingSystem.IsWindows() && ShellIntegration.IsCurrentProcessElevated())
+        {
+            TryGrantElevatedAdminAccessWindows(filePath);
+            try { File.SetAttributes(filePath, FileAttributes.Normal); } catch { }
+        }
+        catch { }
 
         // Step 1: Enumerate & multi-pass wipe NTFS Alternate Data Streams (ADS) on Windows
         if (scrubAds && OperatingSystem.IsWindows())
@@ -798,10 +1030,36 @@ public static class CounterForensicCleaner
 
         if (mode == DriveWipeMode.EntireRemovableVolume)
         {
-            if (isOnSystemVolume || IsProtectedSystemOrCriticalPath(fullTarget, allowDriveRootForFreeSpaceOnly: false))
+            if (isOnSystemVolume ||
+                IsProtectedSystemOrCriticalPath(fullTarget, allowDriveRootForFreeSpaceOnly: false) ||
+                IsActiveWindowsPagefileVolume(fullTarget))
             {
                 throw new InvalidOperationException(
-                    $"Safety Rail Blocked: Entire-Drive Wipe is strictly forbidden on the active operating-system drive ({sysRoot}) or protected system paths. Use 'Free Space Only' on {sysRoot}.");
+                    $"Safety Rail Blocked: Entire-Drive Wipe is strictly forbidden on the active operating-system or active pagefile drive ({targetRoot}) or protected system paths. Use 'Free Space Only' on {targetRoot}.");
+            }
+
+            // On Windows, wiping an ENTIRE physical partition / drive root (e.g. I:\ containing old Windows/MSOCache/TrustedInstaller
+            // folders, $MFT, boot sectors, or hiberfil/pagefile remnants) requires Administrator elevation for raw volume lock / dismount / format.
+            if (OperatingSystem.IsWindows() && IsVolumeRootPath(fullTarget) && maxFreeSpaceBytesCapForTesting is null)
+            {
+                if (!ShellIntegration.IsCurrentProcessElevated())
+                {
+                    return RunElevatedWorkerViaUacBridge(
+                        isDriveWipe: true,
+                        driveTarget: fullTarget,
+                        driveMode: mode,
+                        shredTargets: [],
+                        standard: standard,
+                        scrubMft: scrubMftAndDirSlack,
+                        scrubAds: true,
+                        verifyFinalPass: verifyFinalPass);
+                }
+
+                return ExecuteWindowsEntireVolumeWipeElevated(
+                    fullTarget,
+                    standard,
+                    scrubMftAndDirSlack,
+                    verifyFinalPass);
             }
         }
 
@@ -833,7 +1091,7 @@ public static class CounterForensicCleaner
 
             if (topEntries.Count > 0)
             {
-                var subRep = ShredTargets(topEntries, standard, verifyFinalPass, scrubNtfsAds: true);
+                var subRep = ShredTargets(topEntries, standard, verifyFinalPass, scrubNtfsAds: true, allowUacElevationOnAccessDenied: false);
                 filesShredded += subRep.FilesShredded;
                 dirsRemoved += subRep.DirectoriesRemoved;
                 adsWiped += subRep.AlternateStreamsWiped;
@@ -1462,5 +1720,600 @@ public static class CounterForensicCleaner
             receiptId,
             b3Hex,
             sb.ToString());
+    }
+
+    // =========================================================================
+    // 4. WINDOWS ELEVATED ENTIRE-VOLUME SANITIZER & UAC STREAMING PROGRESS/CANCEL BRIDGE
+    //    (Conquers MSOCache / TrustedInstaller / Old OS NTFS ACLs via Raw \\.\X:
+    //     Physical Sector Multi-Pass Overwrite + Clean Quick-Format Remount!)
+    // =========================================================================
+
+    public static (string DriveSpec, string SafeFileSystem, string SafeVolumeLabel) ValidateAndSanitizeFormatParameters(
+        string volumeRootPath,
+        string? rawFileSystem,
+        string? rawVolumeLabel,
+        long volumeTotalBytes)
+    {
+        if (string.IsNullOrWhiteSpace(volumeRootPath))
+            throw new ArgumentException("Volume root path cannot be empty.");
+
+        string trimmed = volumeRootPath.Trim();
+        if (!Regex.IsMatch(trimmed, @"^[A-Za-z]:[\\/]?$"))
+            throw new ArgumentException($"Invalid Windows drive letter specification for format: '{volumeRootPath}'");
+
+        string norm = char.ToUpperInvariant(trimmed[0]) + ":";
+        string sysEnv = (Environment.GetEnvironmentVariable("SystemDrive") ?? "C:").Trim().TrimEnd('\\', '/');
+        if (string.Equals(norm, sysEnv, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException($"Safety Rail Blocked: Refusing to format active OS system drive ({norm}\\).");
+
+        string fsUpper = (rawFileSystem ?? "").Trim().ToUpperInvariant();
+        string safeFs = fsUpper switch
+        {
+            "NTFS"  => "NTFS",
+            "EXFAT" => "exFAT",
+            "FAT32" when volumeTotalBytes <= 32L * 1024 * 1024 * 1024 => "FAT32",
+            _       => volumeTotalBytes >= 32L * 1024 * 1024 * 1024 ? "NTFS" : "exFAT",
+        };
+
+        string rawLbl = (rawVolumeLabel ?? "").Trim();
+        if (string.Equals(rawLbl, "Local Disk", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(rawLbl, "Local Volume", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(rawLbl, "Removable Disk", StringComparison.OrdinalIgnoreCase))
+        {
+            rawLbl = "";
+        }
+
+        // Replace whitespace runs with '_' and strip any non-identifier characters so format.com /V:<label> never splits tokens
+        string cleanedLabel = Regex.Replace(Regex.Replace(rawLbl, @"\s+", "_"), @"[^A-Za-z0-9_-]", "").Trim('_');
+        int maxLabelLen = safeFs == "FAT32" ? 11 : 32;
+        if (cleanedLabel.Length > maxLabelLen)
+            cleanedLabel = cleanedLabel[..maxLabelLen].Trim('_');
+
+        return (norm, safeFs, cleanedLabel);
+    }
+
+    private static void QuickFormatWindowsVolume(string driveSpec, string safeFs, string safeLabel)
+    {
+        if (!Regex.IsMatch(driveSpec, @"^[A-Za-z]:$"))
+            throw new ArgumentException($"Blocked invalid drive spec: {driveSpec}");
+
+        string formatExe = Path.Combine(Environment.SystemDirectory, "format.com");
+        if (!File.Exists(formatExe))
+            throw new FileNotFoundException($"Windows format utility not found at {formatExe}");
+
+        Exception? lastErr = null;
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            var psi = new ProcessStartInfo(formatExe)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            psi.ArgumentList.Add(driveSpec);
+            psi.ArgumentList.Add($"/FS:{safeFs}");
+            if (!string.IsNullOrEmpty(safeLabel))
+                psi.ArgumentList.Add($"/V:{safeLabel}");
+            psi.ArgumentList.Add("/Q");
+            psi.ArgumentList.Add("/X");
+            psi.ArgumentList.Add("/Y");
+
+            using var proc = Process.Start(psi)
+                ?? throw new InvalidOperationException("Failed to launch Windows format.com.");
+            try { proc.StandardInput.Close(); } catch { }
+            var stdOutTask = Task.Run(() => proc.StandardOutput.ReadToEnd());
+            var stdErrTask = Task.Run(() => proc.StandardError.ReadToEnd());
+            if (!proc.WaitForExit(180_000))
+            {
+                try { proc.Kill(); } catch { }
+                throw new TimeoutException($"Timed out waiting for quick format on {driveSpec}.");
+            }
+            string so = stdOutTask.GetAwaiter().GetResult();
+            string se = stdErrTask.GetAwaiter().GetResult();
+            if (proc.ExitCode == 0)
+                return;
+
+            string detail = string.IsNullOrWhiteSpace(se) ? so.Trim() : se.Trim();
+            lastErr = new InvalidOperationException($"Windows volume quick-format on {driveSpec} returned code {proc.ExitCode}: {detail}");
+            if (attempt == 0)
+                Thread.Sleep(350);
+        }
+        throw lastErr!;
+    }
+
+    private static SanitizationReport ExecuteWindowsEntireVolumeWipeElevated(
+        string fullVolumeRoot,
+        WipeStandard standard,
+        bool scrubMftAndDirSlack,
+        bool verifyFinalPass)
+    {
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException();
+
+        string sysRoot = NormalizeRoot(GetSystemVolumeRoot());
+        string targetDriveSpec = NormalizeRoot(Path.GetPathRoot(fullVolumeRoot) ?? fullVolumeRoot);
+        if (string.Equals(targetDriveSpec, sysRoot, StringComparison.OrdinalIgnoreCase) ||
+            IsProtectedSystemOrCriticalPath(fullVolumeRoot, allowDriveRootForFreeSpaceOnly: false) ||
+            IsActiveWindowsPagefileVolume(fullVolumeRoot))
+        {
+            throw new InvalidOperationException(
+                $"Safety Rail Blocked: Entire-Drive Wipe is permanently forbidden on the active OS or active pagefile volume ({targetDriveSpec}).");
+        }
+
+        var di = new DriveInfo(targetDriveSpec + "\\");
+        long totalBytes = di.IsReady ? di.TotalSize : 0L;
+        string rawFs = "";
+        string rawLabel = "";
+        try { if (di.IsReady) rawFs = di.DriveFormat; } catch { }
+        try { if (di.IsReady) rawLabel = di.VolumeLabel; } catch { }
+
+        var (driveSpec, safeFs, safeLabel) = ValidateAndSanitizeFormatParameters(fullVolumeRoot, rawFs, rawLabel, totalBytes);
+        var sw = Stopwatch.StartNew();
+        var schedule = BuildPassSchedule(standard);
+
+        // Tier A: Direct Raw Partition Physical Sector Multi-Pass Overwrite (\\.\I:)
+        // Overwrites 100.0% of all sectors (including MSOCache, TrustedInstaller Windows folders, old $MFT, boot sector,
+        // hiberfil.sys, pagefile.sys, and slack) at full DMA hardware throughput, then quick-formats a clean empty filesystem!
+        if (TryWipeRawWindowsPartitionSectors(
+            driveSpec,
+            safeFs,
+            safeLabel,
+            schedule,
+            verifyFinalPass,
+            out long rawPhysicalWritten,
+            out bool rawVerified))
+        {
+            sw.Stop();
+            OperationProgressContext.Report(100, $"Entire drive {driveSpec}\\ wiped & cleanly formatted ({safeFs}).");
+            return BuildReceipt(
+                $"Full Physical Partition Sector Sanitization & Clean {safeFs} Format ({driveSpec}\\)",
+                DescribeStandard(standard),
+                schedule.Count,
+                filesShredded: 0,
+                dirsRemoved: 0,
+                adsWiped: 0,
+                mftRecords: 0,
+                bytesWritten: rawPhysicalWritten,
+                readBackVerified: rawVerified && verifyFinalPass,
+                elapsedSec: sw.Elapsed.TotalSeconds);
+        }
+
+        // Tier B Fallback (if a storage filter driver blocks raw \\.\X: writes):
+        // Force-dismount & quick-format the partition first (destroying all ACL-locked MSOCache/TrustedInstaller trees in ~2s),
+        // then run 100% unbuffered WriteThrough cluster & $MFT saturation across the entire clean volume!
+        OperationProgressContext.Report(4, $"Force-dismounting & clearing filesystem table on {driveSpec}\\ ({safeFs})…");
+        QuickFormatWindowsVolume(driveSpec, safeFs, safeLabel);
+        return WipeDriveOrFreeSpace(
+            driveSpec + "\\",
+            DriveWipeMode.FreeSpaceOnly,
+            standard,
+            scrubMftAndDirSlack: scrubMftAndDirSlack,
+            verifyFinalPass: verifyFinalPass);
+    }
+
+    private static bool TryWipeRawWindowsPartitionSectors(
+        string driveSpec,
+        string safeFs,
+        string safeLabel,
+        IReadOnlyList<PassPattern> schedule,
+        bool verifyFinalPass,
+        out long physicalWritten,
+        out bool verifiedOk)
+    {
+        physicalWritten = 0;
+        verifiedOk = verifyFinalPass;
+
+        string devicePath = @"\\.\" + driveSpec;
+        OperationProgressContext.Report(3, $"Locking & dismounting volume {driveSpec}\\ for raw physical sector sanitization…");
+
+        using SafeFileHandle hVol = CreateFileW(
+            devicePath,
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            IntPtr.Zero,
+            OPEN_EXISTING,
+            FILE_FLAG_WRITE_THROUGH,
+            IntPtr.Zero);
+
+        if (hVol.IsInvalid)
+            return false;
+
+        bool locked = DeviceIoControl(hVol, FSCTL_LOCK_VOLUME, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero);
+        if (!locked)
+        {
+            // Open Explorer / Defender handles exist on I:\ — force dismount to invalidate open handles cleanly
+            bool dismounted = DeviceIoControl(hVol, FSCTL_DISMOUNT_VOLUME, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero);
+            if (!dismounted)
+                return false;
+            _ = DeviceIoControl(hVol, FSCTL_LOCK_VOLUME, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero);
+        }
+
+        _ = DeviceIoControl(hVol, FSCTL_ALLOW_EXTENDED_DASD_IO, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero);
+
+        long partLen = 0;
+        if (!DeviceIoControl(hVol, IOCTL_DISK_GET_LENGTH_INFO, IntPtr.Zero, 0, out partLen, sizeof(long), out _, IntPtr.Zero) || partLen <= 0)
+        {
+            try { partLen = new DriveInfo(driveSpec + "\\").TotalSize; } catch { }
+        }
+        if (partLen <= 0)
+            return false;
+
+        // Align raw sector write length down to 4,096-byte physical sector multiple (covers 99.999999% of partition)
+        long alignedLen = partLen & ~4095L;
+        if (alignedLen <= 0)
+            return false;
+
+        byte[] workBuf = new byte[WipeBufferBytes];
+        byte[] verifyBuf = verifyFinalPass ? new byte[65536] : [];
+        bool touchedBootSector = false;
+
+        try
+        {
+            long expectedTotal = Math.Max(1L, alignedLen * schedule.Count);
+
+            for (int p = 0; p < schedule.Count; p++)
+            {
+                var pat = schedule[p];
+                long offset = 0;
+                while (offset < alignedLen)
+                {
+                    OperationProgressContext.ThrowIfCancellationRequested();
+                    int chunk = (int)Math.Min(workBuf.Length, alignedLen - offset);
+                    FillPatternBuffer(workBuf, chunk, pat);
+                    try
+                    {
+                        RandomAccess.Write(hVol, workBuf.AsSpan(0, chunk), offset);
+                    }
+                    catch (IOException) when (!touchedBootSector)
+                    {
+                        // Filter driver blocked raw sector 0 write -> unlock & fall back cleanly to Tier B before modifying disk!
+                        try { _ = DeviceIoControl(hVol, FSCTL_UNLOCK_VOLUME, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero); } catch { }
+                        return false;
+                    }
+                    touchedBootSector = true;
+                    offset += chunk;
+                    physicalWritten += chunk;
+
+                    int pct = 5 + (int)Math.Min(86.0, (double)physicalWritten * 86.0 / expectedTotal);
+                    OperationProgressContext.Report(
+                        pct,
+                        $"Pass {p + 1}/{schedule.Count} ({pat.Desc}) · {offset / (1024 * 1024):N0} / {alignedLen / (1024 * 1024):N0} MB wiped on {driveSpec}\\…");
+                }
+
+                // Overwrite any trailing 512-byte sectors (e.g. NTFS backup boot sector at partition end)
+                long tailBytes = partLen - alignedLen;
+                if (tailBytes > 0 && (tailBytes % 512L) == 0 && tailBytes <= workBuf.Length)
+                {
+                    try
+                    {
+                        FillPatternBuffer(workBuf, (int)tailBytes, pat);
+                        RandomAccess.Write(hVol, workBuf.AsSpan(0, (int)tailBytes), alignedLen);
+                        physicalWritten += tailBytes;
+                    }
+                    catch { /* 4Kn native sector drive has no 512B tail */ }
+                }
+
+                _ = FlushFileBuffers(hVol);
+            }
+
+            if (verifyFinalPass && verifyBuf.Length > 0)
+            {
+                OperationProgressContext.Report(92, $"Verifying physical sector read-back on {driveSpec}\\…");
+                var finalPat = schedule[^1];
+                byte? expConst = (!finalPat.IsRandom && finalPat.B0 == finalPat.B1 && finalPat.B1 == finalPat.B2) ? finalPat.B0 : null;
+                long[] offsets = alignedLen <= verifyBuf.Length
+                    ? [0L]
+                    : [0L, (alignedLen / 2) & ~4095L, Math.Max(0L, (alignedLen - verifyBuf.Length) & ~4095L)];
+                foreach (long off in offsets)
+                {
+                    OperationProgressContext.ThrowIfCancellationRequested();
+                    int toRead = (int)Math.Min(verifyBuf.Length, alignedLen - off);
+                    int got = RandomAccess.Read(hVol, verifyBuf.AsSpan(0, toRead), off);
+                    if (got != toRead) { verifiedOk = false; break; }
+                    if (expConst is byte bVal)
+                    {
+                        for (int i = 0; i < got; i++)
+                        {
+                            if (verifyBuf[i] != bVal) { verifiedOk = false; break; }
+                        }
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Unlock & close raw volume handle and re-initialize a clean empty filesystem so Explorer never sees an unformatted RAW drive!
+            if (touchedBootSector)
+            {
+                try { _ = DeviceIoControl(hVol, FSCTL_UNLOCK_VOLUME, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero); } catch { }
+                hVol.Close();
+                try
+                {
+                    OperationProgressContext.Report(98, $"Restoring clean {safeFs} filesystem on {driveSpec}\\ after cancel…");
+                    QuickFormatWindowsVolume(driveSpec, safeFs, safeLabel);
+                }
+                catch { }
+            }
+            throw;
+        }
+        finally
+        {
+            CryptoEngine.Zeroize(workBuf);
+            CryptoEngine.Zeroize(verifyBuf);
+        }
+
+        try { _ = DeviceIoControl(hVol, FSCTL_UNLOCK_VOLUME, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero); } catch { }
+        hVol.Close();
+
+        OperationProgressContext.Report(96, $"Initializing clean {safeFs} filesystem on wiped volume {driveSpec}\\…");
+        QuickFormatWindowsVolume(driveSpec, safeFs, safeLabel);
+        return true;
+    }
+
+    private sealed record ElevatedWipeJobRequest(
+        bool IsDriveWipe,
+        string DriveTarget,
+        DriveWipeMode DriveMode,
+        List<string> ShredTargets,
+        WipeStandard Standard,
+        bool ScrubMft,
+        bool ScrubAds,
+        bool VerifyFinalPass);
+
+    private static SanitizationReport RunElevatedWorkerViaUacBridge(
+        bool isDriveWipe,
+        string driveTarget,
+        DriveWipeMode driveMode,
+        IReadOnlyList<string> shredTargets,
+        WipeStandard standard,
+        bool scrubMft,
+        bool scrubAds,
+        bool verifyFinalPass)
+    {
+        string selfExe = Environment.ProcessPath
+            ?? throw new InvalidOperationException("Cannot resolve QubitVault executable path for UAC elevation.");
+        string selfStem = Path.GetFileNameWithoutExtension(selfExe);
+        if (selfStem.Equals("dotnet", StringComparison.OrdinalIgnoreCase) ||
+            selfStem.Equals("testhost", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException("UAC elevation bridge requires compiled QubitVault.exe / qz.exe binary.");
+        }
+
+        string ipcToken = Convert.ToHexStringLower(CryptoEngine.GenerateConditionedSeed(16, "ELEVATED-WIPE-IPC-TOKEN"));
+        string ipcDir = Path.Combine(Path.GetTempPath(), $"qv_wipe_ipc_{ipcToken}");
+        Directory.CreateDirectory(ipcDir);
+
+        string reqPath = Path.Combine(ipcDir, "request.json");
+        string progPath = Path.Combine(ipcDir, "progress.txt");
+        string cancelPath = Path.Combine(ipcDir, "cancel.flag");
+        string resPath = Path.Combine(ipcDir, "result.json");
+        string errPath = Path.Combine(ipcDir, "error.txt");
+
+        try
+        {
+            var job = new ElevatedWipeJobRequest(
+                isDriveWipe,
+                driveTarget,
+                driveMode,
+                shredTargets.ToList(),
+                standard,
+                scrubMft,
+                scrubAds,
+                verifyFinalPass);
+            File.WriteAllText(reqPath, JsonSerializer.Serialize(job), Encoding.UTF8);
+
+            OperationProgressContext.Report(3, "Requesting Windows Administrator permission (UAC) to sanitize protected drive/folders…");
+
+            // Note: ipcDir is inside %TEMP%\qv_wipe_ipc_<hex> (no trailing backslash -> zero CommandLineToArgvW quote-escape hazard!)
+            var psi = new ProcessStartInfo(selfExe)
+            {
+                UseShellExecute = true,
+                Verb = "runas",
+                Arguments = $"--elevated-wipe-worker \"{ipcDir}\"",
+            };
+
+            Process? proc;
+            try
+            {
+                proc = Process.Start(psi);
+            }
+            catch (Win32Exception wex) when (wex.NativeErrorCode == 1223)
+            {
+                throw new OperationCanceledException("Administrator UAC prompt was declined — drive was not modified.", wex);
+            }
+
+            if (proc is null)
+                throw new InvalidOperationException("Failed to start elevated QUBIT VAULT sanitization worker.");
+
+            using (proc)
+            using (OperationProgressContext.CancellationToken.Register(() =>
+            {
+                try { File.WriteAllText(cancelPath, "1"); } catch { }
+            }))
+            {
+                string lastLine = "";
+                while (!proc.WaitForExit(100))
+                {
+                    if (OperationProgressContext.IsCancellationRequested && !File.Exists(cancelPath))
+                    {
+                        try { File.WriteAllText(cancelPath, "1"); } catch { }
+                    }
+
+                    if (File.Exists(progPath))
+                    {
+                        try
+                        {
+                            using var pfs = new FileStream(progPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                            using var sr = new StreamReader(pfs, Encoding.UTF8);
+                            string line = sr.ReadToEnd().Trim();
+                            if (!string.IsNullOrEmpty(line) && line != lastLine)
+                            {
+                                lastLine = line;
+                                int bar = line.IndexOf('|');
+                                if (bar > 0 && int.TryParse(line[..bar], out int pct))
+                                    OperationProgressContext.Report(pct, line[(bar + 1)..]);
+                            }
+                        }
+                        catch { /* concurrent write tick */ }
+                    }
+                }
+
+                if (proc.ExitCode == 130 || OperationProgressContext.IsCancellationRequested)
+                    throw new OperationCanceledException("Sanitization cancelled cleanly by operator.");
+
+                if (proc.ExitCode == 0 && File.Exists(resPath))
+                {
+                    var report = JsonSerializer.Deserialize<SanitizationReport>(File.ReadAllText(resPath, Encoding.UTF8));
+                    if (report is not null)
+                        return report;
+                }
+
+                string errMsg = File.Exists(errPath)
+                    ? File.ReadAllText(errPath, Encoding.UTF8).Trim()
+                    : $"Elevated sanitization worker exited with code {proc.ExitCode}.";
+                throw new InvalidOperationException(errMsg);
+            }
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(ipcDir))
+                    Directory.Delete(ipcDir, recursive: true);
+            }
+            catch { }
+        }
+    }
+
+    private static bool IsTrustedTempIpcDirectory(string ipcDir)
+    {
+        if (string.IsNullOrWhiteSpace(ipcDir)) return false;
+        string trimmed = ipcDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string dirName = Path.GetFileName(trimmed);
+        if (!Regex.IsMatch(dirName, @"^qv_wipe_ipc_[0-9a-f]{32}$"))
+            return false;
+
+        if (!Directory.Exists(trimmed) || File.Exists(trimmed))
+            return false;
+
+        var di = new DirectoryInfo(trimmed);
+        if ((di.Attributes & FileAttributes.ReparsePoint) != 0)
+            return false;
+
+        string? parent = Path.GetDirectoryName(trimmed);
+        if (string.IsNullOrEmpty(parent) || !Directory.Exists(parent))
+            return false;
+
+        var parentInfo = new DirectoryInfo(parent);
+        if ((parentInfo.Attributes & FileAttributes.ReparsePoint) != 0)
+            return false;
+
+        string normParent = Path.GetFullPath(parent).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string normSelfTemp = Path.GetFullPath(Path.GetTempPath()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (string.Equals(normParent, normSelfTemp, cmp))
+            return true;
+
+        // Allow Over-the-Shoulder Windows UAC elevation where a standard user (%USERPROFILE%\AppData\Local\Temp)
+        // authenticates with a separate Administrator account at the UAC prompt!
+        if (OperatingSystem.IsWindows())
+        {
+            if (Regex.IsMatch(normParent, @"^[A-Za-z]:\\Users\\[^\\/:*?""<>|]+\\AppData\\Local\\Temp$", RegexOptions.IgnoreCase))
+                return true;
+            string winTemp = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp");
+            if (string.Equals(normParent, winTemp, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    public static int RunElevatedWipeWorkerCli(string[] workerArgs)
+    {
+        if (workerArgs.Length < 1 || string.IsNullOrWhiteSpace(workerArgs[0]))
+            return 2;
+
+        string ipcDir;
+        try
+        {
+            ipcDir = Path.GetFullPath(workerArgs[0].Trim().Trim('"').Trim());
+        }
+        catch
+        {
+            return 2;
+        }
+
+        // Strict containment & symlink/reparse guard: IPC folder MUST live directly inside trusted %TEMP%\qv_wipe_ipc_<32hex>
+        if (!IsTrustedTempIpcDirectory(ipcDir))
+            return 2;
+
+        string reqPath = Path.Combine(ipcDir, "request.json");
+        string progPath = Path.Combine(ipcDir, "progress.txt");
+        string cancelPath = Path.Combine(ipcDir, "cancel.flag");
+        string resPath = Path.Combine(ipcDir, "result.json");
+        string errPath = Path.Combine(ipcDir, "error.txt");
+
+        if (!File.Exists(reqPath))
+            return 2;
+        var reqInfo = new FileInfo(reqPath);
+        if ((reqInfo.Attributes & FileAttributes.ReparsePoint) != 0 || reqInfo.Length is < 2 or > 1024 * 1024)
+            return 2;
+
+        using var cts = new CancellationTokenSource();
+        using var pollTimer = new Timer(_ =>
+        {
+            try
+            {
+                if (!cts.IsCancellationRequested && File.Exists(cancelPath))
+                    cts.Cancel();
+            }
+            catch { }
+        }, null, dueTime: 60, period: 80);
+
+        long lastWriteTick = 0;
+        void WriteProgressIpc(int pct, string msg)
+        {
+            if (File.Exists(cancelPath) && !cts.IsCancellationRequested)
+            {
+                try { cts.Cancel(); } catch { }
+            }
+            long now = Environment.TickCount64;
+            if (pct < 98 && now - Interlocked.Read(ref lastWriteTick) < 90)
+                return;
+            Interlocked.Exchange(ref lastWriteTick, now);
+            try
+            {
+                using var fs = new FileStream(progPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
+                byte[] bytes = Encoding.UTF8.GetBytes($"{pct}|{msg}");
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush();
+            }
+            catch { }
+        }
+
+        try
+        {
+            var job = JsonSerializer.Deserialize<ElevatedWipeJobRequest>(File.ReadAllText(reqPath, Encoding.UTF8))
+                ?? throw new InvalidDataException("Malformed elevated wipe job request.");
+
+            using var scope = OperationProgressContext.PushScope(WriteProgressIpc, cts.Token);
+            SanitizationReport rep = job.IsDriveWipe
+                ? WipeDriveOrFreeSpace(job.DriveTarget, job.DriveMode, job.Standard, job.ScrubMft, job.VerifyFinalPass)
+                : ShredTargets(job.ShredTargets, job.Standard, job.VerifyFinalPass, job.ScrubAds, allowUacElevationOnAccessDenied: false);
+
+            File.WriteAllText(resPath, JsonSerializer.Serialize(rep), Encoding.UTF8);
+            WriteProgressIpc(100, "Complete");
+            return 0;
+        }
+        catch (OperationCanceledException)
+        {
+            return 130;
+        }
+        catch (Exception ex)
+        {
+            try { File.WriteAllText(errPath, ex.Message, Encoding.UTF8); } catch { }
+            return 1;
+        }
     }
 }

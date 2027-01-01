@@ -2,6 +2,18 @@
 
 All notable changes to **QUBIT VAULT (`QZip` · `qz`)** are documented in this file.
 
+## [2.4.4] - 2027-01-01
+### Fixed & Hardened
+- **`Entire Drive (Destroy ALL Files)` Sanitization on Drives Containing Protected NTFS / Old Windows OS Folders (`MSOCache`, `TrustedInstaller`, `WinSxS`)**:
+  - Fixed `Access to the path '<Drive>:\MSOCache' is denied` when wiping external or secondary drives containing legacy Windows/Office installations or `SYSTEM` / `TrustedInstaller` / `ReadOnly+Hidden` NTFS directories while running non-elevated (`asInvoker`).
+  - Added a seamless **Windows UAC Administrator Elevation Bridge** (`--elevated-wipe-worker`) with live `0%–100%` progress streaming and instant cooperative **`Cancel Operation`** forwarding (`cancel.flag` -> clean abort & filesystem recovery).
+  - Upgraded elevated **`Entire Drive`** sanitization on Windows to lock and dismount the raw partition (`\\.\X:`, `FSCTL_LOCK_VOLUME` / `FSCTL_DISMOUNT_VOLUME`), overwrite **100% of physical partition sectors** across all selected passes via direct sector-aligned `FILE_FLAG_WRITE_THROUGH` hardware flushes (destroying `MSOCache`, `Windows`, `$MFT`, boot sectors, `hiberfil.sys`, `pagefile.sys`, and slack at full bus speed), verify physical read-back sectors, and re-initialize a clean mounted filesystem (`format.com /Q /X /Y` via injection-proof `ArgumentList`)—while strictly protecting the active OS boot drive and any volume hosting a live kernel pagefile (`ExistingPageFiles`).
+  - Hardened `File & Directory Shredder` to clear `ReadOnly` / `Hidden` / `System` directory and file attributes automatically and request UAC elevation (`takeown.exe` + locale-independent `icacls.exe *S-1-5-32-544:F`) whenever ACL-locked folders are selected.
+- **Crash-Proof `.qz_*` Staging Cleanup & Automatic Orphan Sweep**:
+  - Switched intermediate `.qz_raw_*.tmp` and `.qz_comp_*.tmp` archive/extract/test scratch streams to single-handle OS kernel `FileOptions.DeleteOnClose` (`FILE_FLAG_DELETE_ON_CLOSE`), added 6-attempt antivirus retry deletion (`DeleteStagingFileReliable`) + chunk-level cancellation across compression and hashing, and added automatic exclusive-lock-probed orphan cleanup (`PurgeOrphanStagingFilesInDirectory`) that automatically removes dead `.qz_raw_*.tmp` / `.qz_seal_*.tmp` leftovers from prior crashed or killed runs while leaving concurrent active operations untouched.
+- **Wider `660 px` Progress Modal & Zero-Bounce `Cancel Operation` Button**:
+  - Widened the live progress modal (`520 px` -> `660 px`; right-click quick popups `500 px` -> `600 px`) and locked the streaming file-status row to a fixed single-line height (`20 px`) with smart middle-path truncation (`CompactStageMiddle`) so both the folder prefix and the `(7,969 / 9,957 MB)…` progress counter stay readable on one line and the **`Cancel Operation`** button never jumps up and down as filenames change.
+
 ## [2.4.3] - 2027-01-01
 ### Fixed & Added
 - **Windows Explorer Right-Click Menu on Drives in `This PC` + `Wipe Drive / Free Space... (Cleaner)` Option**:

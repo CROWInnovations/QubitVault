@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Avalonia;
 using Avalonia.Controls;
@@ -1413,7 +1414,7 @@ public sealed class Pqc7ZipCrossPlatformTests
         var fvi = FileVersionInfo.GetVersionInfo(setupExe);
         Assert.Contains("CROW Innovations", fvi.CompanyName ?? "");
         Assert.Contains("QUBIT VAULT", fvi.ProductName ?? "");
-        Assert.Equal("2.4.3.0", fvi.FileVersion);
+        Assert.Equal("2.4.4.0", fvi.FileVersion);
 
         // 2. Verify embedded Win32 RT_MANIFEST (Windows 10/11 GUID + PerMonitorV2 + asInvoker) is present in PE resources
         string setupAscii = Encoding.UTF8.GetString(File.ReadAllBytes(setupExe), 0, (int)Math.Min(1024 * 1024, new FileInfo(setupExe).Length));
@@ -1442,7 +1443,7 @@ public sealed class Pqc7ZipCrossPlatformTests
             Assert.Contains("CROW Innovations", installedNotice);
             Assert.Contains("Section 4(d)", installedNotice);
             Assert.Contains("Igor Pavlov", installedNotice);
-            Assert.Equal("2.4.3.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
+            Assert.Equal("2.4.4.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
 
             // 4. NEGATIVE CORRUPTION TEST: Flip 1 bit in the embedded payload of a copied QubitVault-Setup.exe!
             //    Must fail SHA-384 verification (exit code != 0) AND leave the existing installed QubitVault.exe 100% untouched!
@@ -1946,6 +1947,339 @@ public sealed class Pqc7ZipCrossPlatformTests
 
             Assert.False(File.Exists(cancelledQz));
             Assert.Empty(Directory.GetFiles(td, "*.tmp"));
+        }
+        finally
+        {
+            try { Directory.Delete(td, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Test25_CleanerProtectedReadOnlyHiddenSystemFolders_FormatParamSanitizer_And_ElevatedWorkerIpcRoundTrip()
+    {
+        string td = Directory.CreateTempSubdirectory("qv_mso_elev25_").FullName;
+        try
+        {
+            // 1. Simulate old Windows OS / Office 'MSOCache' & 'WinSxS' folders marked ReadOnly | Hidden | System!
+            //    Must clear directory + file attributes and shred 100% cleanly with ZERO Access Denied failures!
+            string msoRoot = Path.Combine(td, "MSOCache");
+            string msoSub = Path.Combine(msoRoot, "All Users", "{90160000-0011-0000}");
+            string winSub = Path.Combine(td, "OldWindows", "WinSxS");
+            Directory.CreateDirectory(msoSub);
+            Directory.CreateDirectory(winSub);
+
+            string cabFile = Path.Combine(msoSub, "OfficeSetup.cab");
+            string sxFile = Path.Combine(winSub, "trusted_manifest.bin");
+            File.WriteAllBytes(cabFile, Encoding.UTF8.GetBytes("LEGACY_MSOCACHE_PROTECTED_PAYLOAD_DATA"));
+            File.WriteAllBytes(sxFile, RandomNumberGenerator.GetBytes(8192));
+
+            File.SetAttributes(cabFile, FileAttributes.ReadOnly | FileAttributes.Hidden | FileAttributes.System);
+            File.SetAttributes(sxFile, FileAttributes.ReadOnly | FileAttributes.Hidden | FileAttributes.System);
+            new DirectoryInfo(msoSub).Attributes = FileAttributes.Directory | FileAttributes.ReadOnly | FileAttributes.Hidden | FileAttributes.System;
+            new DirectoryInfo(msoRoot).Attributes = FileAttributes.Directory | FileAttributes.ReadOnly | FileAttributes.Hidden;
+            new DirectoryInfo(winSub).Attributes = FileAttributes.Directory | FileAttributes.ReadOnly | FileAttributes.System;
+
+            var shredRep = CounterForensicCleaner.ShredTargets(
+                [msoRoot, Path.Combine(td, "OldWindows")],
+                WipeStandard.ZeroFill_1Pass,
+                verifyFinalPass: true,
+                scrubNtfsAds: true,
+                allowUacElevationOnAccessDenied: false);
+
+            Assert.Equal(2, shredRep.FilesShredded);
+            Assert.True(shredRep.DirectoriesRemoved >= 4);
+            Assert.True(shredRep.ReadBackVerified);
+            Assert.False(Directory.Exists(msoRoot));
+            Assert.False(Directory.Exists(Path.Combine(td, "OldWindows")));
+
+            // 2. ValidateAndSanitizeFormatParameters: strict drive-letter allowlist, OS drive lockout, and label/FS sanitization!
+            string sysDrive = (Environment.GetEnvironmentVariable("SystemDrive") ?? "C:").TrimEnd('\\', '/') + "\\";
+            Assert.Throws<InvalidOperationException>(() =>
+                CounterForensicCleaner.ValidateAndSanitizeFormatParameters(sysDrive, "NTFS", "OS", 500L * 1024 * 1024 * 1024));
+            Assert.Throws<ArgumentException>(() =>
+                CounterForensicCleaner.ValidateAndSanitizeFormatParameters("I: & calc.exe", "NTFS", "", 100L * 1024 * 1024 * 1024));
+            Assert.Throws<ArgumentException>(() =>
+                CounterForensicCleaner.ValidateAndSanitizeFormatParameters(@"I:\MSOCache", "NTFS", "", 100L * 1024 * 1024 * 1024));
+            Assert.Throws<ArgumentException>(() =>
+                CounterForensicCleaner.ValidateAndSanitizeFormatParameters("--help", "NTFS", "", 100L * 1024 * 1024 * 1024));
+
+            var (drv1, fs1, lbl1) = CounterForensicCleaner.ValidateAndSanitizeFormatParameters(
+                @"i:\", "NTFS", "Local Disk", 237L * 1024 * 1024 * 1024);
+            Assert.Equal("I:", drv1);
+            Assert.Equal("NTFS", fs1);
+            Assert.Equal("", lbl1);
+
+            var (drv2, fs2, lbl2) = CounterForensicCleaner.ValidateAndSanitizeFormatParameters(
+                "E:", "FAT32", "Windows 10;whoami", 237L * 1024 * 1024 * 1024);
+            Assert.Equal("E:", drv2);
+            Assert.Equal("NTFS", fs2); // > 32 GB upgrades FAT32 -> NTFS safely
+            Assert.Equal("Windows_10whoami", lbl2);
+
+            // 3. Elevated Worker CLI IPC Containment & End-to-End Job + Cancel Round-Trip!
+            //    a) Rejects untrusted / non-%TEMP% or malformed IPC directories with exit code 2!
+            Assert.Equal(2, CounterForensicCleaner.RunElevatedWipeWorkerCli([]));
+            Assert.Equal(2, CounterForensicCleaner.RunElevatedWipeWorkerCli([td]));
+            string badNameIpc = Path.Combine(Path.GetTempPath(), "qv_wipe_ipc_not32hex");
+            Directory.CreateDirectory(badNameIpc);
+            try
+            {
+                Assert.Equal(2, CounterForensicCleaner.RunElevatedWipeWorkerCli([badNameIpc]));
+            }
+            finally
+            {
+                try { Directory.Delete(badNameIpc, recursive: true); } catch { }
+            }
+
+            //    b) Valid %TEMP%\qv_wipe_ipc_<32hex> shreds sandbox target, streams progress.txt, and writes result.json (exit 0)!
+            string ipcWorkTarget = Path.Combine(td, "ipc_protected_tree");
+            Directory.CreateDirectory(ipcWorkTarget);
+            string ipcSecretFile = Path.Combine(ipcWorkTarget, "locked_doc.dat");
+            File.WriteAllBytes(ipcSecretFile, RandomNumberGenerator.GetBytes(16384));
+            File.SetAttributes(ipcSecretFile, FileAttributes.ReadOnly | FileAttributes.Hidden);
+
+            string tokenOk = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
+            string validIpcDir = Path.Combine(Path.GetTempPath(), $"qv_wipe_ipc_{tokenOk}");
+            Directory.CreateDirectory(validIpcDir);
+            try
+            {
+                string reqJson = JsonSerializer.Serialize(new
+                {
+                    IsDriveWipe = false,
+                    DriveTarget = "",
+                    DriveMode = DriveWipeMode.FreeSpaceOnly,
+                    ShredTargets = new[] { ipcWorkTarget },
+                    Standard = WipeStandard.Dod522022M_3Pass,
+                    ScrubMft = false,
+                    ScrubAds = true,
+                    VerifyFinalPass = true,
+                });
+                File.WriteAllText(Path.Combine(validIpcDir, "request.json"), reqJson, Encoding.UTF8);
+
+                int rc = CounterForensicCleaner.RunElevatedWipeWorkerCli([validIpcDir]);
+                Assert.Equal(0, rc);
+                Assert.False(Directory.Exists(ipcWorkTarget));
+                Assert.True(File.Exists(Path.Combine(validIpcDir, "progress.txt")));
+                Assert.True(File.Exists(Path.Combine(validIpcDir, "result.json")));
+
+                var parsedRep = JsonSerializer.Deserialize<SanitizationReport>(
+                    File.ReadAllText(Path.Combine(validIpcDir, "result.json"), Encoding.UTF8));
+                Assert.NotNull(parsedRep);
+                Assert.Equal(1, parsedRep!.FilesShredded);
+                Assert.Equal(64, parsedRep.AuditDigestBlake3.Length);
+            }
+            finally
+            {
+                try { Directory.Delete(validIpcDir, recursive: true); } catch { }
+            }
+
+            //    c) Cooperative cancel.flag inside %TEMP%\qv_wipe_ipc_<32hex> aborts cleanly with exit code 130!
+            string ipcCancelTarget = Path.Combine(td, "ipc_cancel_tree");
+            Directory.CreateDirectory(ipcCancelTarget);
+            File.WriteAllBytes(Path.Combine(ipcCancelTarget, "big.bin"), new byte[65536]);
+
+            string tokenCancel = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
+            string cancelIpcDir = Path.Combine(Path.GetTempPath(), $"qv_wipe_ipc_{tokenCancel}");
+            Directory.CreateDirectory(cancelIpcDir);
+            try
+            {
+                string reqJson = JsonSerializer.Serialize(new
+                {
+                    IsDriveWipe = false,
+                    DriveTarget = "",
+                    DriveMode = DriveWipeMode.FreeSpaceOnly,
+                    ShredTargets = new[] { ipcCancelTarget },
+                    Standard = WipeStandard.Dod522022MEce_7Pass,
+                    ScrubMft = false,
+                    ScrubAds = false,
+                    VerifyFinalPass = false,
+                });
+                File.WriteAllText(Path.Combine(cancelIpcDir, "request.json"), reqJson, Encoding.UTF8);
+                File.WriteAllText(Path.Combine(cancelIpcDir, "cancel.flag"), "1", Encoding.UTF8);
+
+                int rcCancel = CounterForensicCleaner.RunElevatedWipeWorkerCli([cancelIpcDir]);
+                Assert.Equal(130, rcCancel);
+            }
+            finally
+            {
+                try { Directory.Delete(cancelIpcDir, recursive: true); } catch { }
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(td, recursive: true); } catch { }
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task Test26_CrashOrphanQzStagingAutoCleanup_ActiveLockSafety_And_WideZeroJumpProgressModal()
+    {
+        string td = Directory.CreateTempSubdirectory("qv_orphan_prog26_").FullName;
+        try
+        {
+            // 1. Simulate dead crashed '.qz_raw_<32hex>.tmp' & '.qz_seal_<32hex>.tmp' leftovers from an earlier aborted run!
+            string deadRaw1 = Path.Combine(td, ".qz_raw_60316755609c4c0b8e0b49f0edee9daf.tmp");
+            string deadRaw2 = Path.Combine(td, ".qz_raw_d5d520686e33454db03b074b4effb378.tmp");
+            string deadSeal = Path.Combine(td, ".qz_seal_11223344556677889900aabbccddeeff.tmp");
+            string liveRaw = Path.Combine(td, ".qz_raw_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tmp");
+            string userTmp = Path.Combine(td, "user_important_notes.tmp");
+            string userDotTmp = Path.Combine(td, ".my_custom_scratch.tmp");
+
+            File.WriteAllBytes(deadRaw1, new byte[4096]);
+            File.WriteAllBytes(deadRaw2, new byte[4096]);
+            File.WriteAllBytes(deadSeal, new byte[4096]);
+            File.WriteAllBytes(liveRaw, new byte[4096]);
+            File.WriteAllText(userTmp, "KEEP_USER_TMP_FILE");
+            File.WriteAllText(userDotTmp, "KEEP_NON_QZ_DOT_TMP");
+
+            DateTime tenSecAgo = DateTime.UtcNow.AddSeconds(-15);
+            File.SetLastWriteTimeUtc(deadRaw1, tenSecAgo);
+            File.SetLastWriteTimeUtc(deadRaw2, tenSecAgo);
+            File.SetLastWriteTimeUtc(deadSeal, tenSecAgo);
+            File.SetLastWriteTimeUtc(liveRaw, tenSecAgo);
+            File.SetLastWriteTimeUtc(userTmp, tenSecAgo);
+            File.SetLastWriteTimeUtc(userDotTmp, tenSecAgo);
+
+            // Hold an exclusive FileShare.None stream on 'liveRaw' (simulating a concurrent running QUBIT VAULT window!)
+            using (var activeHandle = new FileStream(liveRaw, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                string srcSub = Path.Combine(td, "CourseFolder");
+                Directory.CreateDirectory(srcSub);
+                File.WriteAllBytes(Path.Combine(srcSub, "lab.bin"), RandomNumberGenerator.GetBytes(32768));
+
+                string outQz = Path.Combine(td, "CourseFolder.qz");
+                var createRes = CodecsAndVolumes.CreateArchiveWith7ZipOptions(
+                    [srcSub],
+                    outQz,
+                    "ZSTD",
+                    4,
+                    new ArchiveSecurityOptions(),
+                    new Classic7ZipOptions { ArchiveFormat = "qz", VerifyAfterCreation = true });
+
+                Assert.True(File.Exists(outQz));
+                Assert.Equal(1, createRes.FileCount);
+
+                // Dead crashed .qz_raw_* and .qz_seal_* leftovers are GONE!
+                Assert.False(File.Exists(deadRaw1));
+                Assert.False(File.Exists(deadRaw2));
+                Assert.False(File.Exists(deadSeal));
+
+                // Live locked .qz_raw_* from concurrent job AND user .tmp files are 100% UNTOUCHED!
+                Assert.True(File.Exists(liveRaw));
+                Assert.True(File.Exists(userTmp));
+                Assert.True(File.Exists(userDotTmp));
+                _ = activeHandle.Length;
+            }
+
+            // Once the concurrent job closes its handle, orphan sweep cleans 'liveRaw' too
+            File.SetLastWriteTimeUtc(liveRaw, DateTime.UtcNow.AddSeconds(-15));
+            int swept = CodecsAndVolumes.PurgeOrphanStagingFilesInDirectory(td);
+            Assert.Equal(1, swept);
+            Assert.False(File.Exists(liveRaw));
+
+            // 2. Cancel right in the middle of ZSTD compression (pct >= 37) -> ZERO .qz_raw_*, .qz_comp_*, or .qz_seal_* left behind!
+            string bigPayload = Path.Combine(td, "big_comp_cancel.bin");
+            File.WriteAllBytes(bigPayload, RandomNumberGenerator.GetBytes(8 * 1024 * 1024));
+            string abortedQz = Path.Combine(td, "aborted_mid_comp.qz");
+
+            using var compCts = new CancellationTokenSource();
+            using (OperationProgressContext.PushScope((pct, _) =>
+            {
+                if (pct >= 37 && !compCts.IsCancellationRequested)
+                    compCts.Cancel();
+            }, compCts.Token))
+            {
+                Assert.ThrowsAny<OperationCanceledException>(() =>
+                    CodecsAndVolumes.CreatePqc7zArchive(
+                        [bigPayload],
+                        abortedQz,
+                        "ZSTD",
+                        6,
+                        new ArchiveSecurityOptions { Passphrase = "Cancel-Mid-Compress-Test!" }));
+            }
+
+            Assert.False(File.Exists(abortedQz));
+            Assert.Empty(Directory.GetFiles(td, ".qz_*.tmp"));
+
+            // 3. Verify wide single-line progress formatter & live 660 px Progress Modal ZERO height jump between short & long paths!
+            string longStage = "Streaming Archive_Dataset/deep_subfolder_alpha/course_labs/virtual_machines/images/pipoint-20180828.zip (7,969 / 9,957 MB)…";
+            string compacted = StepDialogs.CompactStageMiddle(longStage, 82);
+            Assert.True(compacted.Length <= 82);
+            Assert.DoesNotContain("\n", compacted);
+            Assert.StartsWith("Streaming Archive_Dataset", compacted);
+            Assert.EndsWith("(7,969 / 9,957 MB)…", compacted);
+            Assert.Contains(" … ", compacted);
+
+            string tempSettings = Path.Combine(td, "ui_prog26.json");
+            var cfg = ThemeManager.Save(new FortressUiSettings(), tempSettings);
+            var preset = ThemeManager.GetPreset(cfg.ThemeId);
+            var ownerWin = new MainWindow(cfg, tempSettings);
+            ownerWin.Show();
+            Dispatcher.UIThread.RunJobs();
+
+            var step1Sent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var allowStep2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var step2Sent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var allowFinish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            var modalTask = StepDialogs.RunWithProgressModalAsync(
+                ownerWin,
+                preset,
+                cfg,
+                "Creating Archive_Dataset.qz…",
+                "Archive Created",
+                "Archive Failed",
+                s => s,
+                () => Task.Run(async () =>
+                {
+                    await Task.Delay(35);
+                    OperationProgressContext.Report(12, "Packing (2/85): notes.txt");
+                    step1Sent.SetResult();
+                    await allowStep2.Task;
+                    await Task.Delay(40);
+                    OperationProgressContext.Report(28, longStage);
+                    step2Sent.SetResult();
+                    await allowFinish.Task;
+                    return "OK";
+                }));
+
+            Dispatcher.UIThread.RunJobs();
+            Assert.True(step1Sent.Task.Wait(5000));
+            Dispatcher.UIThread.RunJobs();
+
+            var progDlg = ownerWin.OwnedWindows.FirstOrDefault();
+            Assert.NotNull(progDlg);
+            Assert.Equal(660.0, progDlg!.Width);
+            double heightShortName = progDlg.Bounds.Height;
+            Assert.True(heightShortName > 120);
+
+            allowStep2.SetResult();
+            Assert.True(step2Sent.Task.Wait(5000));
+            Dispatcher.UIThread.RunJobs();
+
+            double heightLongName = progDlg.Bounds.Height;
+            // ZERO vertical jump on the Cancel Operation button when switching between short and 122-char filenames!
+            Assert.Equal(heightShortName, heightLongName, precision: 1);
+
+            string outDir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "screenshots", "avalonia"));
+            Directory.CreateDirectory(outDir);
+            using (var frame = progDlg.CaptureRenderedFrame())
+            {
+                Assert.NotNull(frame);
+                frame!.Save(Path.Combine(outDir, "12_qubit_vault_progress_modal_wide.png"));
+            }
+
+            allowFinish.SetResult();
+            for (int spin = 0; spin < 40 && progDlg.IsVisible; spin++)
+            {
+                await Task.Delay(15);
+                Dispatcher.UIThread.RunJobs();
+                if (progDlg.Title == "Archive Created")
+                    progDlg.Close();
+            }
+            Dispatcher.UIThread.RunJobs();
+            var resTuple = await modalTask;
+            Assert.True(resTuple.Succeeded);
+            ownerWin.Close();
         }
         finally
         {

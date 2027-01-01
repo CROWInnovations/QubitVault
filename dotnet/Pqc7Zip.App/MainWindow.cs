@@ -15,7 +15,7 @@ using AvPath = Avalonia.Controls.Shapes.Path;
 namespace Pqc7Zip.App;
 
 /// <summary>
-/// Qubit Vault 2.4.3 Native Cross-Platform Desktop Interface (Windows & Linux).
+/// Qubit Vault 2.4.4 Native Cross-Platform Desktop Interface (Windows & Linux).
 /// - Full-width spacious pages with flush hairline sections (NO cramped 400 px right sidebar, NO bulky boxes).
 /// - ZERO default directory pre-loaded on startup; targets are chosen explicitly via "Select Directory..."
 ///   or "Select File(s)..." buttons (or drag-and-drop / Explorer right-click) and displayed in a structured
@@ -597,6 +597,8 @@ public sealed class MainWindow : Window
         {
             var di = new DirectoryInfo(full);
             string parentLoc = di.Parent?.FullName ?? drive;
+            CodecsAndVolumes.PurgeOrphanStagingFilesInDirectory(full);
+            CodecsAndVolumes.PurgeOrphanStagingFilesInDirectory(di.Parent?.FullName);
             string cleanDirName = full.Length <= drive.Length
                 ? ("Drive_" + drive.TrimEnd(':', '\\', '/'))
                 : di.Name;
@@ -607,6 +609,8 @@ public sealed class MainWindow : Window
             {
                 foreach (var fi in di.EnumerateFiles("*", CodecsAndVolumes.SafeRecursiveEnumOpts))
                 {
+                    if (CodecsAndVolumes.IsInternalStagingFileName(fi.Name))
+                        continue;
                     fileCount++;
                     totalBytes += fi.Length;
                     if (sampleFiles.Count < 3) sampleFiles.Add(fi.Name);
@@ -2929,7 +2933,7 @@ public sealed class MainWindow : Window
         string safetyLine = selectedVol is { IsSystemOrBootVolume: true }
             ? $"Active OS drive ({selectedVol.RootPath}) is hardware-locked to Free-Space + $MFT Wipe (live OS & user files stay untouched; 512 MB safety reserve kept)."
             : (isFullDriveWipe
-                ? $"WARNING: Entire-Drive Wipe permanently destroys ALL existing files, folders, $MFT slots, and free clusters on {selectedVol?.RootPath ?? _draftCleanerDriveRoot}."
+                ? $"WARNING: Entire-Drive Wipe prompts for Administrator (UAC) permission, overwrites ALL files, protected OS folders & sectors on {selectedVol?.RootPath ?? _draftCleanerDriveRoot}, and leaves a clean formatted drive."
                 : $"Free-Space Wipe overwrites only unallocated clusters and freed $MFT slots on {selectedVol?.RootPath ?? _draftCleanerDriveRoot} — existing live files are preserved.");
         left.Children.Add(Txt(safetyLine, 12, FontWeight.Medium, isFullDriveWipe ? "#DC2626" : _preset.TxtSecondary, wrap: true));
 
@@ -2950,7 +2954,7 @@ public sealed class MainWindow : Window
                 ? $"DESTROY ALL DATA ON {selectedVol.RootPath} ({selectedVol.VolumeLabel})?"
                 : $"Start Multi-Pass Free-Space Wipe on {selectedVol.RootPath}?";
             string confirmBody = isFullDriveWipe
-                ? $"This will permanently shred EVERY file and folder on {selectedVol.RootPath} ({selectedVol.VolumeLabel}) and overwrite all unallocated clusters using:\n• {stdLabel}\n\nForensic carving (EnCase / FTK / PhotoRec) will be permanently impossible. Continue?"
+                ? $"This will request Windows Administrator (UAC) permission, permanently overwrite EVERY sector, file, and protected OS/NTFS folder (such as MSOCache / Windows) on {selectedVol.RootPath} ({selectedVol.VolumeLabel}) using:\n• {stdLabel}\nand initialize a clean empty filesystem.\n\nForensic carving (EnCase / FTK / PhotoRec) will be permanently impossible. Continue?"
                 : $"Overwrite {FormatHumanBytes(selectedVol.AvailableFreeBytes)} of unallocated free space{(_draftCleanerScrubMft ? " + NTFS $MFT resident records" : "")} on {selectedVol.RootPath} using:\n• {stdLabel}\n\nExisting live files will NOT be touched. Continue?";
 
             bool okGo = await StepDialogs.ConfirmAsync(

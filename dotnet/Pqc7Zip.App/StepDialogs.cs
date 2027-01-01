@@ -11,7 +11,7 @@ using Pqc7Zip.Core;
 namespace Pqc7Zip.App;
 
 /// <summary>
-/// Dedicated Passphrase, Confirmation, Alert & Live Streaming Progress Modal Dialogs for Qubit Vault 2.4.3.
+/// Dedicated Passphrase, Confirmation, Alert & Live Streaming Progress Modal Dialogs for Qubit Vault 2.4.4.
 /// Every modal properly awaits Window.ShowDialog(owner) so owner Win32 HWND focus is 100% restored before
 /// sequential modals open, and RunWithProgressModalAsync guarantees every operation (whether 5 ms or 50 GB)
 /// displays a live 0–100% progress bar and stays on screen with a clear success or error summary until closed.
@@ -192,8 +192,27 @@ public static class StepDialogs
     }
 
     /// <summary>
+    /// Formats a live streaming progress message onto a single stable non-wrapping line while preserving
+    /// BOTH the leading operation verb/folder AND the trailing filename + '(7,969 / 9,957 MB)…' byte counter,
+    /// preventing the progress modal and Cancel button from ever jumping up and down as filenames change.
+    /// </summary>
+    public static string CompactStageMiddle(string? message, int maxChars = 82)
+    {
+        if (string.IsNullOrWhiteSpace(message))
+            return "";
+        string single = message.Replace('\r', ' ').Replace('\n', ' ').Trim();
+        if (single.Length <= maxChars || maxChars < 24)
+            return single;
+
+        int tailKeep = Math.Max(28, (maxChars * 55) / 100);
+        int headKeep = Math.Max(12, maxChars - tailKeep - 3);
+        return string.Concat(single.AsSpan(0, headKeep).TrimEnd(), " … ", single.AsSpan(single.Length - tailKeep).TrimStart());
+    }
+
+    /// <summary>
     /// Universal Live 0–100% Progress & Completion Modal Window.
     /// - Opens immediately when an operation starts, displaying a live progress bar, percentage, elapsed time, and stage text.
+    /// - Wide 660 px layout + fixed single-line stage row so the Cancel Operation button never jumps vertically when filenames change.
     /// - When the operation finishes (even if it finishes in 5 milliseconds!), transitions to 100% green "✓ Complete"
     ///   (or red "✕ Failed" on error) and STAYS ON SCREEN showing the full summary until the user clicks "Done" / presses Enter.
     /// </summary>
@@ -221,9 +240,19 @@ public static class StepDialogs
             }
         }
 
-        var dlg = CreateShell(owner, preset, cfg, runningTitle, width: 520);
+        var dlg = CreateShell(owner, preset, cfg, runningTitle, width: 660);
 
-        var headTxt = Txt(runningTitle, 19.5, FontWeight.Bold, preset.TxtPrimary, wrap: true);
+        var headTxt = new TextBlock
+        {
+            Text = runningTitle,
+            FontSize = 19,
+            FontWeight = FontWeight.Bold,
+            Foreground = ThemeManager.Brush(preset.TxtPrimary),
+            TextWrapping = TextWrapping.NoWrap,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            MaxLines = 1,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
         var pctTimeTxt = new TextBlock
         {
             Text = "2%  ·  0.0s",
@@ -240,8 +269,8 @@ public static class StepDialogs
         Grid.SetColumn(pctTimeTxt, 1);
         topGrid.Children.Add(pctTimeTxt);
 
-        // Instant zero-lag deterministic progress bar (never lags behind fast < 50 ms operations!)
-        const double barInnerWidth = 470.0;
+        // Instant zero-lag deterministic progress bar (660 - 48 margin = 612 px exact width)
+        const double barInnerWidth = 610.0;
         var fillRect = new Border
         {
             Height = 14,
@@ -263,7 +292,19 @@ public static class StepDialogs
             Child = fillRect,
         };
 
-        var stageTxt = Txt("Starting operation…", 13, FontWeight.Medium, preset.TxtSecondary, wrap: true);
+        // Fixed 20 px single-line stage row: prevents any vertical height bounce on Cancel Operation as file names stream!
+        var stageTxt = new TextBlock
+        {
+            Text = "Starting operation…",
+            Height = 20,
+            MaxLines = 1,
+            FontSize = 13,
+            FontWeight = FontWeight.Medium,
+            Foreground = ThemeManager.Brush(preset.TxtSecondary),
+            TextWrapping = TextWrapping.NoWrap,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
 
         var detailTxt = new TextBlock
         {
@@ -377,7 +418,8 @@ public static class StepDialogs
             pctTimeTxt.Text = $"{currentPct}%  ·  {sw.Elapsed.TotalSeconds:F1}s";
             if (!string.IsNullOrWhiteSpace(msg))
             {
-                stageTxt.Text = msg;
+                stageTxt.Text = CompactStageMiddle(msg, 82);
+                ToolTip.SetTip(stageTxt, msg);
                 footerSink?.Invoke(msg);
             }
         }

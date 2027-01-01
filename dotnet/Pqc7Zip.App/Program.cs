@@ -65,8 +65,8 @@ public sealed class FortressAvaloniaApp : Application
 
 public static class Program
 {
-    public const string VersionString = "2.4.3";
-    public const string BannerLine = "QUBIT VAULT v2.4.3 · QZip (qz) Post-Quantum 7-Zip & Multi-USB Vault (CROW Innovations · https://crowinnovations.com)";
+    public const string VersionString = "2.4.4";
+    public const string BannerLine = "QUBIT VAULT v2.4.4 · QZip (qz) Post-Quantum 7-Zip & Multi-USB Vault (CROW Innovations · https://crowinnovations.com)";
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool AttachConsole(int dwProcessId);
@@ -129,6 +129,9 @@ public static class Program
     {
         if (args.Length > 0 && args[0].Equals("--watch-usb", StringComparison.OrdinalIgnoreCase))
             return RunUsbInsertionAutoLauncher();
+
+        if (args.Length >= 2 && args[0].Equals("--elevated-wipe-worker", StringComparison.OrdinalIgnoreCase))
+            return CounterForensicCleaner.RunElevatedWipeWorkerCli(args[1..]);
 
         if (args.Length == 0)
         {

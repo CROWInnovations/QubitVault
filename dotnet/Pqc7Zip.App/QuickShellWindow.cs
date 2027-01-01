@@ -52,7 +52,7 @@ public sealed class QuickShellWindow : Window
             _                                   => "QUBIT VAULT · Test Archive Integrity (Qz)",
         };
 
-        Width = action == QuickShellAction.ComputePqcHash ? 640 : 500;
+        Width = action == QuickShellAction.ComputePqcHash ? 640 : 600;
         SizeToContent = SizeToContent.Height;
         CanResize = false;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
@@ -457,7 +457,7 @@ public sealed class QuickShellWindow : Window
                     Avalonia.Threading.Dispatcher.UIThread.Post(() =>
                     {
                         SetInlineProgress(progFill, pct, _preset.BtnBg);
-                        if (!string.IsNullOrWhiteSpace(msg)) SetStatus(status, $"{pct}% — {msg}", false);
+                        if (!string.IsNullOrWhiteSpace(msg)) SetStatus(status, $"{pct}% — {msg}", false, singleLineFixed: true);
                     }), activeCts.Token);
 
                 var res = await Task.Run(() =>
@@ -557,7 +557,12 @@ public sealed class QuickShellWindow : Window
         {
             try
             {
-                using var scope = OperationProgressContext.PushScope(null, zipCts.Token);
+                using var scope = OperationProgressContext.PushScope((pct, msg) =>
+                    Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+                    {
+                        SetInlineProgress(zipProgFill, pct, _preset.BtnBg);
+                        if (!string.IsNullOrWhiteSpace(msg)) SetStatus(status, $"{pct}% — {msg}", false, singleLineFixed: true);
+                    }), zipCts.Token);
                 var res = await Task.Run(() => CodecsAndVolumes.CreateArchiveWith7ZipOptions(
                     [_targetPath], outZip, "DEFLATE", 5,
                     new ArchiveSecurityOptions(),
@@ -668,7 +673,7 @@ public sealed class QuickShellWindow : Window
                     Avalonia.Threading.Dispatcher.UIThread.Post(() =>
                     {
                         SetInlineProgress(opProgFill, pct, _preset.BtnBg);
-                        if (!string.IsNullOrWhiteSpace(msg)) SetStatus(status, $"{pct}% — {msg}", false);
+                        if (!string.IsNullOrWhiteSpace(msg)) SetStatus(status, $"{pct}% — {msg}", false, singleLineFixed: true);
                     }), opCts.Token);
 
                 string msg = await Task.Run(() =>
@@ -755,7 +760,7 @@ public sealed class QuickShellWindow : Window
         var track = new Border
         {
             Height = 12,
-            Width = 462,
+            Width = 562,
             IsVisible = false,
             HorizontalAlignment = HorizontalAlignment.Stretch,
             CornerRadius = new CornerRadius(5),
@@ -770,7 +775,7 @@ public sealed class QuickShellWindow : Window
 
     private static void SetInlineProgress(Border fill, int pct, string colorHex)
     {
-        fill.Width = Math.Max(10.0, (460.0 * Math.Clamp(pct, 0, 100)) / 100.0);
+        fill.Width = Math.Max(10.0, (560.0 * Math.Clamp(pct, 0, 100)) / 100.0);
         fill.Background = ThemeManager.Brush(colorHex);
     }
 
@@ -845,10 +850,16 @@ public sealed class QuickShellWindow : Window
             Child = Txt("", 12, FontWeight.Normal, _preset.TxtPrimary, wrap: true),
         };
 
-    private static void SetStatus(Border b, string msg, bool err)
+    private static void SetStatus(Border b, string msg, bool err, bool singleLineFixed = false)
     {
         b.BorderBrush = ThemeManager.Brush(err ? "#DC2626" : "#10B981");
-        if (b.Child is TextBlock tb) tb.Text = msg;
+        if (b.Child is TextBlock tb)
+        {
+            tb.Text = singleLineFixed ? StepDialogs.CompactStageMiddle(msg, 74) : msg;
+            tb.TextWrapping = singleLineFixed ? TextWrapping.NoWrap : TextWrapping.Wrap;
+            tb.TextTrimming = singleLineFixed ? TextTrimming.CharacterEllipsis : TextTrimming.None;
+            tb.MaxLines = singleLineFixed ? 1 : 0;
+        }
         b.IsVisible = true;
     }
 
