@@ -455,6 +455,7 @@ public static class CounterForensicCleaner
 
             for (int fIdx = 0; fIdx < filesToShred.Count; fIdx++)
             {
+                OperationProgressContext.ThrowIfCancellationRequested();
                 string fp = filesToShred[fIdx];
                 if (!File.Exists(fp)) continue;
 
@@ -480,6 +481,7 @@ public static class CounterForensicCleaner
             OperationProgressContext.Report(94, "Scrubbing directory timestamps & $I30 folder names…");
             foreach (string dir in dirsBottomUp)
             {
+                OperationProgressContext.ThrowIfCancellationRequested();
                 if (!Directory.Exists(dir)) continue;
                 try
                 {
@@ -597,6 +599,7 @@ public static class CounterForensicCleaner
                             long rem = targetAdsLen;
                             while (rem > 0)
                             {
+                                OperationProgressContext.ThrowIfCancellationRequested();
                                 int chunk = (int)Math.Min(Math.Min(workBuf.Length, 65536), rem);
                                 FillPatternBuffer(workBuf, chunk, pat);
                                 afs.Write(workBuf, 0, chunk);
@@ -611,6 +614,7 @@ public static class CounterForensicCleaner
                     try { File.Delete(fullStreamPath); } catch { }
                     adsWiped++;
                 }
+                catch (OperationCanceledException) { throw; }
                 catch { /* filesystem without ADS support (FAT32/exFAT) */ }
             }
         }
@@ -629,6 +633,7 @@ public static class CounterForensicCleaner
                 long rem = wipeLen;
                 while (rem > 0)
                 {
+                    OperationProgressContext.ThrowIfCancellationRequested();
                     int chunk = (int)Math.Min(workBuf.Length, rem);
                     FillPatternBuffer(workBuf, chunk, pat);
                     fs.Write(workBuf, 0, chunk);
@@ -837,8 +842,12 @@ public static class CounterForensicCleaner
             }
         }
 
+        // Reclaim any orphaned scratch folders left behind by a prior power-cut or forced OS process termination
+        PurgeStaleOrphanWipeScratchDirectories(fullTarget);
+
         // Phase B: Free-Space Multi-Pass Unallocated Cluster & Tail-Cluster Wiper
         string scratchDir = Path.Combine(fullTarget, $".qv_freespace_wipe_{Guid.NewGuid():N}");
+        FileStream? activeLockStream = null;
         byte[] workBuf = new byte[WipeBufferBytes];
         byte[] verifyBuf = verifyFinalPass ? new byte[65536] : [];
 
@@ -849,6 +858,15 @@ public static class CounterForensicCleaner
             {
                 try { new DirectoryInfo(scratchDir).Attributes |= FileAttributes.Hidden; } catch { }
             }
+            try
+            {
+                activeLockStream = new FileStream(
+                    Path.Combine(scratchDir, ".active.lock"),
+                    FileMode.CreateNew,
+                    FileAccess.ReadWrite,
+                    FileShare.None);
+            }
+            catch { /* non-fatal on virtual FS */ }
 
             long reserveBytes = (isOnSystemVolume && maxFreeSpaceBytesCapForTesting is null)
                 ? SystemDriveSafetyReserveBytes
@@ -871,6 +889,7 @@ public static class CounterForensicCleaner
 
             while (allocatedSoFar < targetFreeBudget)
             {
+                OperationProgressContext.ThrowIfCancellationRequested();
                 long curAvail = QueryAvailableFreeSpace(fullTarget);
                 long allowedNow = Math.Min(targetFreeBudget - allocatedSoFar, Math.Max(0L, curAvail - reserveBytes));
                 if (allowedNow < ClusterAlignBytes)
@@ -916,6 +935,7 @@ public static class CounterForensicCleaner
                     long rem = segLen;
                     while (rem > 0)
                     {
+                        OperationProgressContext.ThrowIfCancellationRequested();
                         int chunk = (int)Math.Min(workBuf.Length, rem);
                         FillPatternBuffer(workBuf, chunk, pat);
                         fs.Write(workBuf, 0, chunk);
@@ -938,6 +958,7 @@ public static class CounterForensicCleaner
                 byte? expConst = (!finalPat.IsRandom && finalPat.B0 == finalPat.B1 && finalPat.B1 == finalPat.B2) ? finalPat.B0 : null;
                 foreach (var (segPath, segLen) in wipeSegments)
                 {
+                    OperationProgressContext.ThrowIfCancellationRequested();
                     if (!File.Exists(segPath) || segLen <= 0) continue;
                     using var vfs = new FileStream(segPath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.SequentialScan);
                     int toCheck = (int)Math.Min(verifyBuf.Length, segLen);
@@ -980,6 +1001,7 @@ public static class CounterForensicCleaner
                 {
                     for (int m = 0; m < targetRecords; m++)
                     {
+                        OperationProgressContext.ThrowIfCancellationRequested();
                         string mf = Path.Combine(scratchDir, $"M_{GenerateRandomAlphaNum(20)}_{m:D4}.dat");
                         RandomNumberGenerator.Fill(residentPayload);
                         using (var mfs = new FileStream(mf, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1024, FileOptions.WriteThrough))
@@ -996,6 +1018,7 @@ public static class CounterForensicCleaner
                     Array.Clear(residentPayload, 0, residentPayload.Length);
                     for (int m = 0; m < mftFiles.Count; m++)
                     {
+                        OperationProgressContext.ThrowIfCancellationRequested();
                         string mf = mftFiles[m];
                         try
                         {
@@ -1022,12 +1045,8 @@ public static class CounterForensicCleaner
         {
             CryptoEngine.Zeroize(workBuf);
             CryptoEngine.Zeroize(verifyBuf);
-            try
-            {
-                if (Directory.Exists(scratchDir))
-                    Directory.Delete(scratchDir, recursive: true);
-            }
-            catch { }
+            try { activeLockStream?.Dispose(); } catch { }
+            CleanupFreeSpaceScratchDirectory(scratchDir);
         }
 
         sw.Stop();
@@ -1060,6 +1079,7 @@ public static class CounterForensicCleaner
             using var fs = new FileStream(segPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, FileOptions.WriteThrough);
             while (written < targetLen)
             {
+                OperationProgressContext.ThrowIfCancellationRequested();
                 int chunk = (int)Math.Min(workBuf.Length, targetLen - written);
                 try
                 {
@@ -1097,6 +1117,72 @@ public static class CounterForensicCleaner
             try { if (File.Exists(segPath)) File.Delete(segPath); } catch { }
         }
         return written;
+    }
+
+    private static void CleanupFreeSpaceScratchDirectory(string scratchDir)
+    {
+        if (string.IsNullOrWhiteSpace(scratchDir) || !Directory.Exists(scratchDir))
+            return;
+
+        try { new DirectoryInfo(scratchDir).Attributes = FileAttributes.Normal; } catch { }
+
+        for (int attempt = 0; attempt < 6; attempt++)
+        {
+            try
+            {
+                foreach (string file in Directory.EnumerateFiles(scratchDir, "*", SearchOption.AllDirectories).ToList())
+                {
+                    try
+                    {
+                        File.SetAttributes(file, FileAttributes.Normal);
+                        File.Delete(file);
+                    }
+                    catch
+                    {
+                        // Retry on next pass if AV scanner briefly held a handle
+                    }
+                }
+                Directory.Delete(scratchDir, recursive: true);
+                if (!Directory.Exists(scratchDir))
+                    return;
+            }
+            catch
+            {
+                // Backoff and retry
+            }
+            Thread.Sleep(45);
+        }
+    }
+
+    public static void PurgeStaleOrphanWipeScratchDirectories(string volumeOrFolderPath)
+    {
+        if (string.IsNullOrWhiteSpace(volumeOrFolderPath) || !Directory.Exists(volumeOrFolderPath))
+            return;
+
+        try
+        {
+            foreach (string dir in Directory.EnumerateDirectories(volumeOrFolderPath, ".qv_freespace_wipe_*"))
+            {
+                string lockPath = Path.Combine(dir, ".active.lock");
+                bool isLockedByRunningWipe = false;
+                if (File.Exists(lockPath))
+                {
+                    try
+                    {
+                        using var probe = new FileStream(lockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                    }
+                    catch (IOException)
+                    {
+                        isLockedByRunningWipe = true;
+                    }
+                    catch { }
+                }
+
+                if (!isLockedByRunningWipe)
+                    CleanupFreeSpaceScratchDirectory(dir);
+            }
+        }
+        catch { }
     }
 
     private static long QueryAvailableFreeSpace(string path)
@@ -1251,6 +1337,7 @@ public static class CounterForensicCleaner
             var uniqueFiles = candidateFiles.Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal).ToList();
             for (int i = 0; i < uniqueFiles.Count; i++)
             {
+                OperationProgressContext.ThrowIfCancellationRequested();
                 string fp = uniqueFiles[i];
                 if (!File.Exists(fp)) continue;
                 int pct = 50 + (i * 42) / Math.Max(1, uniqueFiles.Count);
@@ -1261,6 +1348,10 @@ public static class CounterForensicCleaner
                     bytesWritten += bw;
                     adsWiped += ads;
                     filesShredded++;
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
                 }
                 catch
                 {

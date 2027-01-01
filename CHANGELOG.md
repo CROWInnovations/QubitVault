@@ -2,6 +2,15 @@
 
 All notable changes to **QUBIT VAULT (`QZip` · `qz`)** are documented in this file.
 
+## [2.4.3] - 2027-01-01
+### Fixed & Added
+- **Windows Explorer Right-Click Menu on Drives in `This PC` + `Wipe Drive / Free Space... (Cleaner)` Option**:
+  - Registered the cascading **`QUBIT VAULT (QZip)`** right-click menu under `Software\Classes\Drive\shell\QubitVault` so right-clicking any local disk, partition, or USB drive in **This PC** displays QUBIT VAULT right alongside 7-Zip (`Add to archive... (QZip PQC)`, `Add to .qz Archive`, `Add to .zip Archive`, `Open / Setup QUBIT VAULT USB Drive`, **`Wipe Drive / Free Space... (Cleaner)`**, and `Compute PQC Hash`).
+  - Added the `--wipe-drive` shell verb opening the **`Cleaner`** page directly with the clicked drive pre-selected, hardened Win32 drive-root `"%1 "` trailing-backslash quote parsing (`I:\`), matched 7-Zip's safe `I_.qz` / `I_.zip` drive-root archive naming while skipping `$RECYCLE.BIN` and `System Volume Information`, and made directory/drive PQC Hash probing instant (`O(1)` UI startup) even on multi-terabyte drives.
+- **Clean `Cancel Operation` Button & Self-Cleaning Cooperative Abort Across Drive Wipes & All Operations**:
+  - Replaced the disabled `"Working…"` button on the live progress modal (`StepDialogs.RunWithProgressModalAsync`) and right-click popups (`QuickShellWindow`) with an active **`Cancel Operation`** button (also triggered cleanly by pressing `Esc` or clicking the progress dialog's `X` close button).
+  - Cancelling a multi-hour 7-Pass DoD / 35-Pass Gutmann drive wipe (or any archive, extraction, integrity test, or checksum run) stops within milliseconds (`4 MiB` chunk boundary), flushes and closes open file handles without crashing, deletes all temporary `.qv_freespace_wipe_*` / `.qz_*` staging containers (with retry backoff and automatic power-loss orphan scratch recovery), and transitions the modal cleanly to **`⏹ Operation Cancelled Safely`**.
+
 ## [2.4.2] - 2027-01-01
 ### Improved (Public Open-Source Release, Corporate/Government Compliance & Attribution)
 - **Canonical SPDX `Apache-2.0` License Recognition, Mandatory Section 4(d) `NOTICE` Attribution & `CITATION.cff`**: Restored the verbatim standard `Apache License, Version 2.0` text and appendix in `LICENSE` (enabling automatic GitHub, corporate SBOM, and government procurement `Apache-2.0` classification), strengthened `NOTICE` for legally required Section 4(d) redistribution credit to **CROW Innovations** (`https://crowinnovations.com`) and Section 6 trademark protection, bundled the updated `LICENSE` and `NOTICE` inside `QubitVault-Setup.exe`, and added `CITATION.cff` for 1-click repository citation.

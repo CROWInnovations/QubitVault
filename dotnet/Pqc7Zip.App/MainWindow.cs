@@ -15,7 +15,7 @@ using AvPath = Avalonia.Controls.Shapes.Path;
 namespace Pqc7Zip.App;
 
 /// <summary>
-/// Qubit Vault 2.4.2 Native Cross-Platform Desktop Interface (Windows & Linux).
+/// Qubit Vault 2.4.3 Native Cross-Platform Desktop Interface (Windows & Linux).
 /// - Full-width spacious pages with flush hairline sections (NO cramped 400 px right sidebar, NO bulky boxes).
 /// - ZERO default directory pre-loaded on startup; targets are chosen explicitly via "Select Directory..."
 ///   or "Select File(s)..." buttons (or drag-and-drop / Explorer right-click) and displayed in a structured
@@ -380,7 +380,19 @@ public sealed class MainWindow : Window
 
     public void ConfigureStartupAction(string actionFlag, string targetPath)
     {
-        string full = Path.GetFullPath(targetPath);
+        string normalized = Program.ValidateCliPath(targetPath, actionFlag);
+        string full = Path.GetFullPath(normalized);
+        if (actionFlag == "--wipe-drive")
+        {
+            string driveRoot = Path.GetPathRoot(full) ?? full;
+            _auditCleanerVolumesOverride = null;
+            _draftCleanerDriveRoot = driveRoot;
+            _activeMode = "Cleaner";
+            SetFooterStatus($"Selected drive {driveRoot} in Counter-Forensic Cleaner — choose Wipe Mode and Overwrite Standard.");
+            RebuildUi();
+            return;
+        }
+
         if (actionFlag == "--usb-target" && Directory.Exists(full))
         {
             RegisterMountedUsbFolder(full);
@@ -618,7 +630,19 @@ public sealed class MainWindow : Window
                 di.LastWriteTime));
 
             if (string.IsNullOrWhiteSpace(_draftArchiveOutput))
-                _draftArchiveOutput = Path.Combine(parentLoc, $"{cleanDirName}.{_draftFormat}");
+            {
+                if (full.Length <= drive.Length)
+                {
+                    string desk = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                    string safeDir = !string.IsNullOrWhiteSpace(desk) && Directory.Exists(desk) ? desk : Path.GetTempPath();
+                    string drvTag = drive.TrimEnd(':', '\\', '/');
+                    _draftArchiveOutput = Path.Combine(safeDir, $"{(string.IsNullOrEmpty(drvTag) ? "Root" : drvTag + "_")}.{_draftFormat}");
+                }
+                else
+                {
+                    _draftArchiveOutput = Path.Combine(parentLoc, $"{cleanDirName}.{_draftFormat}");
+                }
+            }
         }
         else if (File.Exists(full))
         {
@@ -1431,8 +1455,19 @@ public sealed class MainWindow : Window
         if (string.IsNullOrEmpty(outPath))
         {
             var first = _selectedTargets[0];
-            string stem = Path.GetFileNameWithoutExtension(first.FullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-            outPath = Path.Combine(first.DirectoryLocation, $"{stem}.{_draftFormat}");
+            string firstRoot = Path.GetPathRoot(first.FullPath) ?? "";
+            if (first.FullPath.Length <= firstRoot.Length)
+            {
+                string desk = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                string safeDir = !string.IsNullOrWhiteSpace(desk) && Directory.Exists(desk) ? desk : Path.GetTempPath();
+                string drvTag = firstRoot.TrimEnd(':', '\\', '/');
+                outPath = Path.Combine(safeDir, $"{(string.IsNullOrEmpty(drvTag) ? "Drive" : drvTag + "_")}.{_draftFormat}");
+            }
+            else
+            {
+                string stem = Path.GetFileNameWithoutExtension(first.FullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                outPath = Path.Combine(first.DirectoryLocation, $"{stem}.{_draftFormat}");
+            }
             _draftArchiveOutput = outPath;
         }
 
@@ -1719,6 +1754,11 @@ public sealed class MainWindow : Window
             {
                 _lastTestOutput = rep.Summary;
                 SetFooterStatus(rep.Summary);
+            }
+            else if (err is OperationCanceledException)
+            {
+                _lastTestOutput = "Integrity verification cancelled cleanly by operator.";
+                SetFooterStatus("Integrity test cancelled.");
             }
             else if (err is not null)
             {
@@ -2938,6 +2978,8 @@ public sealed class MainWindow : Window
 
             if (ok && rep is not null)
                 _lastCleanerOutput = rep.SummaryText;
+            else if (err is OperationCanceledException)
+                _lastCleanerOutput = $"Drive wipe on {targetRoot} cancelled cleanly by operator — all temporary wipe files were removed.";
             else if (err is not null)
                 _lastCleanerOutput = $"Drive wipe aborted: {err.Message}";
             RebuildUi();
@@ -3010,6 +3052,10 @@ public sealed class MainWindow : Window
             {
                 _selectedTargets.Clear();
                 _lastCleanerOutput = rep.SummaryText;
+            }
+            else if (err is OperationCanceledException)
+            {
+                _lastCleanerOutput = "Shred cancelled cleanly by operator.";
             }
             else if (err is not null)
             {
@@ -3084,6 +3130,8 @@ public sealed class MainWindow : Window
 
             if (ok && rep is not null)
                 _lastCleanerOutput = rep.SummaryText + (clearedClip ? "\nOS Clipboard RAM     : Cleared" : "");
+            else if (err is OperationCanceledException)
+                _lastCleanerOutput = "Forensic trace scrub cancelled cleanly by operator.";
             else if (err is not null)
                 _lastCleanerOutput = $"Forensic scrub error: {err.Message}";
             RebuildUi();
@@ -3205,6 +3253,8 @@ public sealed class MainWindow : Window
 
             if (ok)
                 _lastToolOutput = $"Successfully healed '{dataPath}' ({healedLen:N0} bytes) via GF(2^8) Reed-Solomon parity.";
+            else if (err is OperationCanceledException)
+                _lastToolOutput = "Parity repair cancelled cleanly by operator.";
             else if (err is not null)
                 _lastToolOutput = $"Parity repair failed: {err.Message}";
             RebuildUi();

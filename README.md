@@ -3,7 +3,7 @@
 
   <p>
     <a href="https://crowinnovations.com"><img src="https://img.shields.io/badge/Engineered_by-CROW_Innovations-683AD7?style=flat-square" alt="CROW Innovations" /></a>
-    <img src="https://img.shields.io/badge/Version-2.4.2-5324B4?style=flat-square" alt="Version 2.4.2" />
+    <img src="https://img.shields.io/badge/Version-2.4.3-5324B4?style=flat-square" alt="Version 2.4.3" />
     <img src="https://img.shields.io/badge/NIST_PQC-FIPS_203_%7C_204_%7C_205-0F766E?style=flat-square" alt="NIST FIPS 203 204 205" />
     <img src="https://img.shields.io/badge/Platform-Windows_x64_%7C_Linux_x64-1D4ED8?style=flat-square" alt="Windows and Linux" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-334155?style=flat-square" alt="Apache-2.0 License" /></a>
@@ -22,7 +22,7 @@
 
 QUBIT VAULT opens cleanly with **no pre-loaded default directory**—pick any directory or file(s) via the top action buttons (or drag-and-drop) to inspect them in the structured bottom target table (`Drive`, `Directory Location`, `Selected Folder / File Name(s)`, `Files / Type`, `Total Size`, `Modified`), while right-clicking any file in Explorer or Linux opens an instant standalone **PQC Hash Popup Window**:
 
-![Qubit Vault 2.4.2 Create Archive with Selected Targets](docs/images/ui_main_light.png)
+![Qubit Vault 2.4.3 Create Archive with Selected Targets](docs/images/ui_main_light.png)
 
 | Right-Click Standalone PQC Hash Popup (`BLAKE3` / `SHA-384` / `CRC-32`) | Local User vs Everyone Installer Prompt (`QubitVault-Setup.exe`) |
 | --- | --- |
@@ -32,15 +32,15 @@ QUBIT VAULT opens cleanly with **no pre-loaded default directory**—pick any di
 <summary><b>View Clean Startup, Dark Mode, Settings Scope &amp; About Popup Screenshots</b></summary>
 <br />
 
-![Qubit Vault 2.4.2 Clean Startup](docs/images/ui_clean_startup.png)
+![Qubit Vault 2.4.3 Clean Startup](docs/images/ui_clean_startup.png)
 
-![Qubit Vault 2.4.2 Dark Mode](docs/images/ui_main_dark.png)
+![Qubit Vault 2.4.3 Dark Mode](docs/images/ui_main_dark.png)
 
-![Qubit Vault 2.4.2 Counter-Forensic Cleaner Page](docs/images/ui_cleaner_page.png)
+![Qubit Vault 2.4.3 Counter-Forensic Cleaner Page](docs/images/ui_cleaner_page.png)
 
 ![USER vs SYSTEM Integration Scope](docs/images/ui_settings_scope.png)
 
-![About Qubit Vault 2.4.2](docs/images/ui_about_popup.png)
+![About Qubit Vault 2.4.3](docs/images/ui_about_popup.png)
 </details>
 
 ---
@@ -101,7 +101,7 @@ Every defense layer is operator-controlled so you can dial in the exact security
 Download ready-to-run single-file binaries from **[GitHub Releases](../../releases)**:
 
 1. **`QubitVault.exe`** *(Windows x64 Standalone)* — Zero-install Desktop GUI, full `7z`-compatible CLI (`QubitVault.exe a|x|l|t|h|...`), and self-embedding USB Vault engine.
-2. **`QubitVault-Setup.exe`** *(Windows x64 Local User / Everyone Installer & Uninstaller)* — `SHA-384`-verified progress-bar installer (`Local User Only` in `%LOCALAPPDATA%\Programs\QubitVault` with no Admin required, or `Everyone` in `C:\Program Files\QubitVault` via UAC) that installs `QubitVault.exe`, adds the synchronous **`qz.exe` CLI to Windows `PATH`** (run `qz` anywhere in PowerShell or CMD just like `7z`), registers the Windows Explorer **`QUBIT VAULT (QZip)`** right-click menu, standalone PQC Hash popup, `.qz` file association, USB Vault insertion watcher, and dedicated **`Uninstall.exe`** (in Start Menu & Windows **Settings -> Installed apps**).
+2. **`QubitVault-Setup.exe`** *(Windows x64 Local User / Everyone Installer & Uninstaller)* — `SHA-384`-verified progress-bar installer (`Local User Only` in `%LOCALAPPDATA%\Programs\QubitVault` with no Admin required, or `Everyone` in `C:\Program Files\QubitVault` via UAC) that installs `QubitVault.exe`, adds the synchronous **`qz.exe` CLI to Windows `PATH`** (run `qz` anywhere in PowerShell or CMD just like `7z`), registers the Windows Explorer **`QUBIT VAULT (QZip)`** right-click menu across **files, folders, and drives in This PC** (including **`Wipe Drive / Free Space... (Cleaner)`**, **`Add to .qz Archive`**, **`Open / Setup QUBIT VAULT USB Drive`**, and the standalone PQC Hash popup), `.qz` file association, USB Vault insertion watcher, and dedicated **`Uninstall.exe`** (in Start Menu & Windows **Settings -> Installed apps**).
 3. **`qz-linux-x64`** *(Linux x64 Standalone & Self-Installer)* — Run `./qz-linux-x64` for the Desktop GUI, `./qz-linux-x64 a|x|l|t|h|...` for the CLI, or `./qz-linux-x64 install` to register Nautilus / Dolphin / Nemo right-click menus and `~/.local/bin/qz` on `PATH`.
 
 ---

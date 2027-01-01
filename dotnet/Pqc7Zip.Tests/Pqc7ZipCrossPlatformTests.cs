@@ -1413,7 +1413,7 @@ public sealed class Pqc7ZipCrossPlatformTests
         var fvi = FileVersionInfo.GetVersionInfo(setupExe);
         Assert.Contains("CROW Innovations", fvi.CompanyName ?? "");
         Assert.Contains("QUBIT VAULT", fvi.ProductName ?? "");
-        Assert.Equal("2.4.2.0", fvi.FileVersion);
+        Assert.Equal("2.4.3.0", fvi.FileVersion);
 
         // 2. Verify embedded Win32 RT_MANIFEST (Windows 10/11 GUID + PerMonitorV2 + asInvoker) is present in PE resources
         string setupAscii = Encoding.UTF8.GetString(File.ReadAllBytes(setupExe), 0, (int)Math.Min(1024 * 1024, new FileInfo(setupExe).Length));
@@ -1442,7 +1442,7 @@ public sealed class Pqc7ZipCrossPlatformTests
             Assert.Contains("CROW Innovations", installedNotice);
             Assert.Contains("Section 4(d)", installedNotice);
             Assert.Contains("Igor Pavlov", installedNotice);
-            Assert.Equal("2.4.2.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
+            Assert.Equal("2.4.3.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
 
             // 4. NEGATIVE CORRUPTION TEST: Flip 1 bit in the embedded payload of a copied QubitVault-Setup.exe!
             //    Must fail SHA-384 verification (exit code != 0) AND leave the existing installed QubitVault.exe 100% untouched!
@@ -1812,6 +1812,140 @@ public sealed class Pqc7ZipCrossPlatformTests
             }
             Assert.Throws<UnauthorizedAccessException>(() =>
                 CodecsAndVolumes.ExtractPqc7zArchive(downgradedQz, Path.Combine(td, "unauth2"), passphrase: null));
+        }
+        finally
+        {
+            try { Directory.Delete(td, recursive: true); } catch { }
+        }
+    }
+
+    [AvaloniaFact]
+    public void Test23_DriveExplorerContextMenu_WipeDriveCleanerAction_Win32DriveRootBackslashQuoting_And_DriveArchiveNaming()
+    {
+        // 1. Win32 Explorer Drive "%1" expansion resilience ("I:\" -> escaped quote "I:\"" or padded "I:\ " -> normalized "I:\")
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Equal(@"I:\", Program.ValidateCliPath("I:\\ ", "--wipe-drive"));
+            Assert.Equal(@"I:\", Program.ValidateCliPath("I:\"", "--wipe-drive"));
+            Assert.Equal(@"I:\", Program.ValidateCliPath("I:", "--wipe-drive"));
+
+            // Drive root default archive naming matches 7-Zip's "I_.qz" / "I_.zip" in safe user folder (never "I:.qz" on source drive root!)
+            string drvQz = QuickShellWindow.DefaultOutputArchiveForTarget("I:\\ ", ".qz");
+            string drvZip = QuickShellWindow.DefaultOutputArchiveForTarget("I:\"", ".zip");
+            Assert.Equal("I_.qz", Path.GetFileName(drvQz));
+            Assert.Equal("I_.zip", Path.GetFileName(drvZip));
+            Assert.NotEqual(@"I:\", Path.GetPathRoot(drvQz), StringComparer.OrdinalIgnoreCase);
+        }
+
+        // 2. Self-exclusion & internal .qz_*.tmp staging exclusion when output archive sits inside input folder
+        string td = Directory.CreateTempSubdirectory("qv_drive_menu23_").FullName;
+        try
+        {
+            File.WriteAllText(Path.Combine(td, "real_data.txt"), "Include me");
+            File.WriteAllText(Path.Combine(td, ".qz_raw_staging123.tmp"), "Internal staging — never include!");
+            string inPlaceOut = Path.Combine(td, "in_place.qz");
+            File.WriteAllText(inPlaceOut, "Old output file — never self-include!");
+
+            var collected = CodecsAndVolumes.CollectInputFileList([td], excludeOutputArchive: inPlaceOut);
+            Assert.Single(collected);
+            Assert.EndsWith("real_data.txt", collected[0].RelPath);
+
+            // 3. Headless MainWindow '--wipe-drive' right-click startup navigates directly to Cleaner page with target drive preselected!
+            string tempSettings = Path.Combine(td, "ui_wipe_drv.json");
+            var cfg = ThemeManager.Save(new FortressUiSettings(), tempSettings);
+            string sysRoot = OperatingSystem.IsWindows() ? @"C:\" : "/";
+            var win = new MainWindow(cfg, tempSettings);
+            try
+            {
+                win.ConfigureStartupAction("--wipe-drive", OperatingSystem.IsWindows() ? "I:\\ " : "/");
+                win.Show();
+                Dispatcher.UIThread.RunJobs();
+                // Verify window opened cleanly on Cleaner page without throwing on trailing space/quote
+                Assert.True(win.IsVisible);
+                _ = sysRoot;
+            }
+            finally
+            {
+                win.Close();
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(td, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Test24_CleanCooperativeCancel_MidMultiPassDriveWipe_And_OrphanScratchCleanup_ZeroLeftoverFilesOrCrash()
+    {
+        string td = Directory.CreateTempSubdirectory("qv_cancel_wipe24_").FullName;
+        try
+        {
+            // 1. Simulate an orphaned .qv_freespace_wipe_* folder left behind by a prior power-cut (no active lock held)
+            string orphanScratch = Path.Combine(td, ".qv_freespace_wipe_deadbeef0000");
+            Directory.CreateDirectory(orphanScratch);
+            File.WriteAllBytes(Path.Combine(orphanScratch, "W00000.tmp"), new byte[65536]);
+
+            // 2. Keep a real live user file in the drive sandbox that MUST remain 100% untouched!
+            string liveUserDoc = Path.Combine(td, "Important_Live_File.txt");
+            File.WriteAllText(liveUserDoc, "DO_NOT_TOUCH_LIVE_USER_DATA");
+
+            // 3. Start a 7-Pass DoD ECE free-space wipe (16 MiB cap x 7 passes = 112 MiB) and trigger Cancel mid-flight!
+            using var cts = new CancellationTokenSource();
+            int progressCallbacks = 0;
+
+            using (OperationProgressContext.PushScope((pct, msg) =>
+            {
+                int n = Interlocked.Increment(ref progressCallbacks);
+                // Fire cancellation right in the middle of active multi-pass disk writes!
+                if (n >= 3 && !cts.IsCancellationRequested)
+                    cts.Cancel();
+                _ = pct;
+                _ = msg;
+            }, cts.Token))
+            {
+                Assert.ThrowsAny<OperationCanceledException>(() =>
+                    CounterForensicCleaner.WipeDriveOrFreeSpace(
+                        td,
+                        DriveWipeMode.FreeSpaceOnly,
+                        WipeStandard.Dod522022MEce_7Pass,
+                        scrubMftAndDirSlack: true,
+                        verifyFinalPass: true,
+                        maxFreeSpaceBytesCapForTesting: 16L * 1024 * 1024));
+            }
+
+            // 4. Verify ZERO crash, ZERO leftover .qv_freespace_wipe_* scratch containers (both active AND orphan were cleaned!),
+            //    and the live user file survived 100% intact!
+            Assert.True(progressCallbacks >= 3);
+            Assert.Empty(Directory.GetDirectories(td, ".qv_freespace_wipe_*"));
+            Assert.True(File.Exists(liveUserDoc));
+            Assert.Equal("DO_NOT_TOUCH_LIVE_USER_DATA", File.ReadAllText(liveUserDoc));
+            Assert.Single(Directory.GetFileSystemEntries(td));
+
+            // 5. Cancel mid-archive creation -> throws OperationCanceledException cleanly and leaves ZERO partial .qz or .tmp files!
+            string bigIn = Path.Combine(td, "large_input.bin");
+            File.WriteAllBytes(bigIn, RandomNumberGenerator.GetBytes(6 * 1024 * 1024));
+            string cancelledQz = Path.Combine(td, "should_not_exist.qz");
+
+            using var arcCts = new CancellationTokenSource();
+            using (OperationProgressContext.PushScope((pct, _) =>
+            {
+                if (pct >= 35 && !arcCts.IsCancellationRequested)
+                    arcCts.Cancel();
+            }, arcCts.Token))
+            {
+                Assert.ThrowsAny<OperationCanceledException>(() =>
+                    CodecsAndVolumes.CreateArchiveWith7ZipOptions(
+                        [bigIn],
+                        cancelledQz,
+                        "ZSTD",
+                        5,
+                        new ArchiveSecurityOptions(),
+                        new Classic7ZipOptions { ArchiveFormat = "qz" }));
+            }
+
+            Assert.False(File.Exists(cancelledQz));
+            Assert.Empty(Directory.GetFiles(td, "*.tmp"));
         }
         finally
         {

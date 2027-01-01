@@ -95,9 +95,11 @@ public static class ShellIntegration
             try
             {
                 using var ku = Registry.CurrentUser.OpenSubKey($@"Software\Classes\*\shell\{WinMenuKeyName}");
-                userMenu = ku is not null;
+                using var kuDrv = Registry.CurrentUser.OpenSubKey($@"Software\Classes\Drive\shell\{WinMenuKeyName}");
+                userMenu = ku is not null && kuDrv is not null;
                 using var km = Registry.LocalMachine.OpenSubKey($@"Software\Classes\*\shell\{WinMenuKeyName}");
-                sysMenu = km is not null;
+                using var kmDrv = Registry.LocalMachine.OpenSubKey($@"Software\Classes\Drive\shell\{WinMenuKeyName}");
+                sysMenu = km is not null && kmDrv is not null;
 
                 using var au = Registry.CurrentUser.OpenSubKey(@"Software\Classes\.qz");
                 using var am = Registry.LocalMachine.OpenSubKey(@"Software\Classes\.qz");
@@ -173,6 +175,7 @@ public static class ShellIntegration
 
         TryDeleteTree(hive, $@"Software\Classes\*\shell\{LegacyWinMenuKeyName}");
         TryDeleteTree(hive, $@"Software\Classes\Directory\shell\{LegacyWinMenuKeyName}");
+        TryDeleteTree(hive, $@"Software\Classes\Drive\shell\{LegacyWinMenuKeyName}");
 
         using (var extQz = hive.CreateSubKey(@"Software\Classes\.qz"))
             extQz.SetValue("", WinProgId, RegistryValueKind.String);
@@ -211,7 +214,20 @@ public static class ShellIntegration
             ("04_UsbVault",  "Open / Setup QUBIT VAULT USB Drive",        "--usb-target"),
             ("05_Checksum",  "Compute PQC Hash (BLAKE3 / SHA-384 / CRC)", "--hash-file"),
         ];
-        WriteCascadingVerbTree(hive, $@"Software\Classes\Directory\shell\{WinMenuKeyName}", guiExe, iconSpec, "%1", dirVerbs);
+        WriteCascadingVerbTree(hive, $@"Software\Classes\Directory\shell\{WinMenuKeyName}", guiExe, iconSpec, "%1 ", dirVerbs);
+
+        // Drives in "This PC" (Local Disk C:/I:, USB flash drives, external SSDs) use Software\Classes\Drive\shell
+        // (Note trailing space in "%1 " prevents Drive root "I:\" from escaping the closing quote in Win32 CommandLineToArgvW!)
+        (string Id, string Label, string ArgFlag)[] driveVerbs =
+        [
+            ("01_AddDialog", "Add to archive... (QZip PQC)",              "--add-dialog"),
+            ("02_QuickQz",   "Add to .qz Archive (PQC-Enabled)",          "--quick-qz"),
+            ("03_QuickZip",  "Add to .zip Archive",                       "--quick-zip"),
+            ("04_UsbVault",  "Open / Setup QUBIT VAULT USB Drive",        "--usb-target"),
+            ("05_WipeDrive", "Wipe Drive / Free Space... (Cleaner)",      "--wipe-drive"),
+            ("06_Checksum",  "Compute PQC Hash (BLAKE3 / SHA-384 / CRC)", "--hash-file"),
+        ];
+        WriteCascadingVerbTree(hive, $@"Software\Classes\Drive\shell\{WinMenuKeyName}", guiExe, iconSpec, "%1 ", driveVerbs);
 
         using (var bg = hive.CreateSubKey($@"Software\Classes\Directory\Background\shell\{WinMenuKeyName}"))
         {
@@ -285,8 +301,10 @@ public static class ShellIntegration
             $@"Software\Classes\*\shell\{WinMenuKeyName}",
             $@"Software\Classes\Directory\shell\{WinMenuKeyName}",
             $@"Software\Classes\Directory\Background\shell\{WinMenuKeyName}",
+            $@"Software\Classes\Drive\shell\{WinMenuKeyName}",
             $@"Software\Classes\*\shell\{LegacyWinMenuKeyName}",
             $@"Software\Classes\Directory\shell\{LegacyWinMenuKeyName}",
+            $@"Software\Classes\Drive\shell\{LegacyWinMenuKeyName}",
             $@"Software\Classes\{WinProgId}",
             @"Software\Classes\.qz",
         ];

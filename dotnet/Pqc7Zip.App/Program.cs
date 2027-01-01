@@ -65,8 +65,8 @@ public sealed class FortressAvaloniaApp : Application
 
 public static class Program
 {
-    public const string VersionString = "2.4.2";
-    public const string BannerLine = "QUBIT VAULT v2.4.2 · QZip (qz) Post-Quantum 7-Zip & Multi-USB Vault (CROW Innovations · https://crowinnovations.com)";
+    public const string VersionString = "2.4.3";
+    public const string BannerLine = "QUBIT VAULT v2.4.3 · QZip (qz) Post-Quantum 7-Zip & Multi-USB Vault (CROW Innovations · https://crowinnovations.com)";
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool AttachConsole(int dwProcessId);
@@ -75,7 +75,7 @@ public static class Program
     [
         "--add-dialog", "--quick-qz", "--quick-zip", "--open-archive",
         "--extract-dialog", "--extract-here", "--extract-subdir",
-        "--test-archive", "--hash-file", "--usb-target",
+        "--test-archive", "--hash-file", "--usb-target", "--wipe-drive",
     ];
 
     public static (string LaunchMode, string? TargetVaultPath) DetectStartupModeForDirectory(string exeDirectory, string[] args)
@@ -263,9 +263,12 @@ public static class Program
         }
     }
 
-    private static string ValidateCliPath(string raw, string flagName)
+    public static string ValidateCliPath(string raw, string flagName)
     {
-        string s = (raw ?? "").Trim();
+        // Strip surrounding spaces and any trailing '"' produced if Windows Explorer expands "%1" for a drive root ("I:\")
+        string s = (raw ?? "").Trim().Trim('"').Trim();
+        if (OperatingSystem.IsWindows() && s.Length == 2 && char.IsLetter(s[0]) && s[1] == ':')
+            s += "\\";
         if (s.Length is < 1 or > 1024 || s.StartsWith('-') || s.Contains('\0'))
             throw new ArgumentException($"Blocked unsafe or invalid path in {flagName}: {raw}");
         return s;

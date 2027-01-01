@@ -11,7 +11,7 @@ using Pqc7Zip.Core;
 namespace Pqc7Zip.App;
 
 /// <summary>
-/// Dedicated Passphrase, Confirmation, Alert & Live Streaming Progress Modal Dialogs for Qubit Vault 2.4.2.
+/// Dedicated Passphrase, Confirmation, Alert & Live Streaming Progress Modal Dialogs for Qubit Vault 2.4.3.
 /// Every modal properly awaits Window.ShowDialog(owner) so owner Win32 HWND focus is 100% restored before
 /// sequential modals open, and RunWithProgressModalAsync guarantees every operation (whether 5 ms or 50 GB)
 /// displays a live 0–100% progress bar and stays on screen with a clear success or error summary until closed.
@@ -286,47 +286,92 @@ public static class StepDialogs
             Child = new ScrollViewer { Content = detailTxt },
         };
 
-        var doneBtn = MakePrimaryBtn("Working…", preset, cfg);
-        doneBtn.IsEnabled = false;
+        var actionBtn = new Button
+        {
+            Content = "Cancel Operation",
+            Height = 40,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            CornerRadius = new CornerRadius(7),
+            FontSize = 14,
+            FontWeight = FontWeight.SemiBold,
+            Background = ThemeManager.Brush(preset.InputBg),
+            Foreground = ThemeManager.Brush("#DC2626"),
+            BorderBrush = ThemeManager.Brush("#FCA5A5"),
+            BorderThickness = new Thickness(1),
+            IsEnabled = true,
+        };
+        actionBtn.Classes.Add("pqc-danger");
 
         var root = new StackPanel
         {
             Spacing = 12,
             Margin = new Thickness(24, 22),
-            Children = { topGrid, barTrack, stageTxt, detailHost, doneBtn },
+            Children = { topGrid, barTrack, stageTxt, detailHost, actionBtn },
         };
         dlg.Content = root;
 
         bool isRunning = true;
+        bool cancelRequested = false;
         int currentPct = 2;
         var sw = Stopwatch.StartNew();
         long lastUiPostMs = 0;
+        var cts = new CancellationTokenSource();
+
+        void RequestCleanCancel()
+        {
+            if (!isRunning || cancelRequested) return;
+            cancelRequested = true;
+            actionBtn.IsEnabled = false;
+            actionBtn.Content = "Cancelling & cleaning up…";
+            stageTxt.Text = "Stopping cleanly and removing temporary wipe/staging files…";
+            footerSink?.Invoke("Cancelling operation & cleaning up temporary files…");
+            try { cts.Cancel(); } catch { }
+        }
 
         dlg.Closing += (_, e) =>
         {
-            if (isRunning) e.Cancel = true;
+            if (isRunning)
+            {
+                e.Cancel = true;
+                RequestCleanCancel();
+            }
         };
 
-        doneBtn.Click += (_, _) =>
+        actionBtn.Click += (_, _) =>
         {
-            if (!isRunning) dlg.Close();
+            if (isRunning)
+                RequestCleanCancel();
+            else
+                dlg.Close();
         };
         dlg.KeyDown += (_, e) =>
         {
-            if (!isRunning && e.Key is Key.Enter or Key.Escape or Key.Space)
+            if (isRunning)
+            {
+                if (e.Key == Key.Escape) RequestCleanCancel();
+            }
+            else if (e.Key is Key.Enter or Key.Escape or Key.Space)
+            {
                 dlg.Close();
+            }
         };
 
         var elapsedTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
         elapsedTimer.Tick += (_, _) =>
         {
             if (isRunning)
-                pctTimeTxt.Text = $"{currentPct}%  ·  {sw.Elapsed.TotalSeconds:F1}s";
+            {
+                pctTimeTxt.Text = cancelRequested
+                    ? $"CANCELLING  ·  {sw.Elapsed.TotalSeconds:F1}s"
+                    : $"{currentPct}%  ·  {sw.Elapsed.TotalSeconds:F1}s";
+            }
         };
 
         void ApplyProgressOnUi(int pct, string msg)
         {
-            if (!isRunning) return;
+            if (!isRunning || cancelRequested) return;
             currentPct = Math.Clamp(Math.Max(currentPct, pct), 2, 99);
             fillRect.Width = Math.Max(8.0, (barInnerWidth * currentPct) / 100.0);
             pctTimeTxt.Text = $"{currentPct}%  ·  {sw.Elapsed.TotalSeconds:F1}s";
@@ -346,14 +391,14 @@ public static class StepDialogs
             elapsedTimer.Start();
             try
             {
-                using var scope = OperationProgressContext.PushSink((pct, msg) =>
+                using var scope = OperationProgressContext.PushScope((pct, msg) =>
                 {
                     long now = sw.ElapsedMilliseconds;
                     if (pct < 99 && now - Interlocked.Read(ref lastUiPostMs) < 25)
                         return;
                     Interlocked.Exchange(ref lastUiPostMs, now);
                     Dispatcher.UIThread.Post(() => ApplyProgressOnUi(pct, msg));
-                });
+                }, cts.Token);
 
                 finalVal = await operation();
                 succeeded = true;
@@ -375,9 +420,39 @@ public static class StepDialogs
                 detailHost.IsVisible = !string.IsNullOrWhiteSpace(summary);
                 footerSink?.Invoke(successTitle);
 
-                doneBtn.Content = "Done";
-                doneBtn.IsEnabled = true;
-                doneBtn.Focus();
+                actionBtn.Classes.Remove("pqc-danger");
+                actionBtn.Classes.Add("pqc-primary");
+                actionBtn.Content = "Done";
+                actionBtn.Background = ThemeManager.Brush(preset.BtnBg, cfg.ButtonBrightness);
+                actionBtn.Foreground = ThemeManager.Brush(preset.BtnFg);
+                actionBtn.BorderBrush = ThemeManager.Brush(preset.BtnBg, cfg.ButtonBrightness);
+                actionBtn.IsEnabled = true;
+                actionBtn.Focus();
+            }
+            catch (OperationCanceledException ex)
+            {
+                finalErr = ex;
+                sw.Stop();
+                isRunning = false;
+                elapsedTimer.Stop();
+
+                dlg.Title = "Operation Cancelled";
+                headTxt.Text = "⏹ Operation Cancelled Safely";
+                headTxt.Foreground = ThemeManager.Brush("#D97706");
+                fillRect.Background = ThemeManager.Brush("#D97706");
+                pctTimeTxt.Text = $"CANCELLED  ·  {sw.Elapsed.TotalSeconds:F1}s";
+                pctTimeTxt.Foreground = ThemeManager.Brush("#D97706");
+                stageTxt.Text = "Stopped cleanly — all temporary staging and wipe containers were removed without errors.";
+                footerSink?.Invoke("Operation cancelled cleanly — temporary files removed.");
+
+                actionBtn.Classes.Remove("pqc-danger");
+                actionBtn.Classes.Add("pqc-primary");
+                actionBtn.Content = "Close";
+                actionBtn.Background = ThemeManager.Brush(preset.BtnBg, cfg.ButtonBrightness);
+                actionBtn.Foreground = ThemeManager.Brush(preset.BtnFg);
+                actionBtn.BorderBrush = ThemeManager.Brush(preset.BtnBg, cfg.ButtonBrightness);
+                actionBtn.IsEnabled = true;
+                actionBtn.Focus();
             }
             catch (Exception ex)
             {
@@ -400,11 +475,16 @@ public static class StepDialogs
                 detailHost.IsVisible = true;
                 footerSink?.Invoke($"{failureTitle}: {ex.Message}");
 
-                doneBtn.Content = "Close";
-                doneBtn.Background = ThemeManager.Brush("#DC2626");
-                doneBtn.BorderBrush = ThemeManager.Brush("#DC2626");
-                doneBtn.IsEnabled = true;
-                doneBtn.Focus();
+                actionBtn.Content = "Close";
+                actionBtn.Background = ThemeManager.Brush("#DC2626");
+                actionBtn.Foreground = Brushes.White;
+                actionBtn.BorderBrush = ThemeManager.Brush("#DC2626");
+                actionBtn.IsEnabled = true;
+                actionBtn.Focus();
+            }
+            finally
+            {
+                cts.Dispose();
             }
         };
 

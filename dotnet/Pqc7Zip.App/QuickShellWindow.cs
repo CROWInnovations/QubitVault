@@ -37,7 +37,7 @@ public sealed class QuickShellWindow : Window
     public QuickShellWindow(QuickShellAction action, string targetPath, FortressUiSettings? initialSettings = null)
     {
         _action = action;
-        _targetPath = Path.GetFullPath(targetPath);
+        _targetPath = Path.GetFullPath(Program.ValidateCliPath(targetPath, "target"));
         _settings = initialSettings ?? ThemeManager.Load();
         _preset = ThemeManager.GetPreset(_settings.ThemeId);
 
@@ -105,30 +105,33 @@ public sealed class QuickShellWindow : Window
         {
             if (Directory.Exists(_targetPath))
             {
-                var files = Directory.EnumerateFiles(_targetPath, "*", CodecsAndVolumes.SafeRecursiveEnumOpts)
-                    .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+                var quickSample = Directory.EnumerateFiles(_targetPath, "*", CodecsAndVolumes.SafeRecursiveEnumOpts)
+                    .Take(251)
                     .ToList();
                 long quickProbeBytes = 0;
-                foreach (string pf in files.Take(250))
+                foreach (string pf in quickSample.Take(250))
                 {
                     try { quickProbeBytes += new FileInfo(pf).Length; } catch { }
                     if (quickProbeBytes > 64L * 1024 * 1024) break;
                 }
 
-                if (files.Count <= 250 && quickProbeBytes <= 64L * 1024 * 1024)
+                if (quickSample.Count <= 250 && quickProbeBytes <= 64L * 1024 * 1024)
                 {
-                    PopulateDirectoryHashPanel(panel, files);
+                    PopulateDirectoryHashPanel(panel, quickSample.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToList());
                 }
                 else
                 {
-                    panel.Children.Add(Field("Directory", Txt(_targetPath, 12, FontWeight.SemiBold, _preset.TxtPrimary, mono: true, wrap: true)));
-                    var waitTxt = Txt("Streaming BLAKE3-256 & SHA-384 across directory on background thread…", 12, FontWeight.SemiBold, _preset.TxtSecondary);
+                    panel.Children.Add(Field("Directory / Drive", Txt(_targetPath, 12, FontWeight.SemiBold, _preset.TxtPrimary, mono: true, wrap: true)));
+                    var waitTxt = Txt("Streaming BLAKE3-256 & SHA-384 across directory/drive on background thread…", 12, FontWeight.SemiBold, _preset.TxtSecondary);
                     panel.Children.Add(waitTxt);
                     _ = Task.Run(() =>
                     {
+                        var allFiles = Directory.EnumerateFiles(_targetPath, "*", CodecsAndVolumes.SafeRecursiveEnumOpts)
+                            .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+                            .ToList();
                         long totalBytes = 0;
                         var manifestSb = new StringBuilder();
-                        foreach (string f in files)
+                        foreach (string f in allFiles)
                         {
                             var rep = CodecsAndVolumes.ComputeFileChecksums(f);
                             totalBytes += rep.SizeBytes;
@@ -138,7 +141,7 @@ public sealed class QuickShellWindow : Window
                         byte[] manifestBytes = Encoding.UTF8.GetBytes(manifestSb.ToString());
                         var dual = CryptoEngine.ComputeDualDigest(manifestBytes);
                         string dirSha256 = Convert.ToHexStringLower(SHA256.HashData(manifestBytes));
-                        return (totalBytes, dual.Blake3, dual.Sha384, dirSha256);
+                        return (allFiles.Count, totalBytes, dual.Blake3, dual.Sha384, dirSha256);
                     }).ContinueWith(t =>
                     {
                         Avalonia.Threading.Dispatcher.UIThread.Post(() =>
@@ -151,8 +154,8 @@ public sealed class QuickShellWindow : Window
                                 panel.Children.Add(st);
                                 return;
                             }
-                            var (totalBytes, dirBlake3, dirSha384, dirSha256) = t.Result;
-                            AppendDirectoryHashRows(panel, files.Count, totalBytes, dirBlake3, dirSha384, dirSha256);
+                            var (fileCount, totalBytes, dirBlake3, dirSha384, dirSha256) = t.Result;
+                            AppendDirectoryHashRows(panel, fileCount, totalBytes, dirBlake3, dirSha384, dirSha256);
                         });
                     });
                 }
@@ -368,9 +371,23 @@ public sealed class QuickShellWindow : Window
         return BtnRow(copyAllBtn, closeBtn);
     }
 
-    private static string DefaultOutputArchiveForTarget(string targetPath, string ext)
+    public static string DefaultOutputArchiveForTarget(string targetPath, string ext)
     {
-        string trimmed = targetPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string full = Path.GetFullPath(Program.ValidateCliPath(targetPath, "target"));
+        string root = Path.GetPathRoot(full) ?? "";
+        string trimmed = full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string trimmedRoot = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+        // Drive root (e.g. "I:\" -> "I_.qz" / "I_.zip" on Desktop, matching 7-Zip's "I_.7z" naming without writing onto the source drive root!)
+        if (trimmed.Length <= trimmedRoot.Length)
+        {
+            string drvLetter = trimmedRoot.TrimEnd(':');
+            string baseName = string.IsNullOrEmpty(drvLetter) ? "Drive" : (drvLetter + "_");
+            string desk = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            string safeDir = !string.IsNullOrWhiteSpace(desk) && Directory.Exists(desk) ? desk : Path.GetTempPath();
+            return Path.Combine(safeDir, baseName + ext);
+        }
+
         if (File.Exists(trimmed))
         {
             string dir = Path.GetDirectoryName(trimmed) ?? ".";
@@ -400,11 +417,26 @@ public sealed class QuickShellWindow : Window
         var (progTrack, progFill) = MakeInlineProgressBar();
         var status = MakeStatus();
 
+        CancellationTokenSource? activeCts = null;
         var cancelBtn = MakeBtn("Cancel", primary: false);
-        cancelBtn.Click += (_, _) => Close();
+        cancelBtn.Click += (_, _) =>
+        {
+            if (activeCts is not null)
+            {
+                cancelBtn.IsEnabled = false;
+                cancelBtn.Content = "Cancelling…";
+                try { activeCts.Cancel(); } catch { }
+            }
+            else
+            {
+                Close();
+            }
+        };
+        Closing += (_, _) => { try { activeCts?.Cancel(); } catch { } };
         var sealBtn = MakeBtn("Seal .qz Archive", primary: true);
         sealBtn.Click += async (_, _) =>
         {
+            activeCts = new CancellationTokenSource();
             try
             {
                 string pw = pass1.Text ?? "";
@@ -421,12 +453,12 @@ public sealed class QuickShellWindow : Window
                 SetInlineProgress(progFill, 5, _preset.BtnBg);
                 SetStatus(status, hasEncryption ? "Streaming & PQC-encrypting .qz archive…" : "Streaming & compressing .qz archive (no password)…", false);
 
-                using var sink = OperationProgressContext.PushSink((pct, msg) =>
+                using var sink = OperationProgressContext.PushScope((pct, msg) =>
                     Avalonia.Threading.Dispatcher.UIThread.Post(() =>
                     {
                         SetInlineProgress(progFill, pct, _preset.BtnBg);
                         if (!string.IsNullOrWhiteSpace(msg)) SetStatus(status, $"{pct}% — {msg}", false);
-                    }));
+                    }), activeCts.Token);
 
                 var res = await Task.Run(() =>
                 {
@@ -451,13 +483,29 @@ public sealed class QuickShellWindow : Window
                 SetInlineProgress(progFill, 100, "#10B981");
                 SetStatus(status, $"✓ 100% — Sealed {res.FileCount} file(s) -> {Path.GetFileName(res.Parts[0])} ({res.TotalEncryptedBytes:N0} B · BLAKE3 {res.ContainerDigests.Blake3[..12]}..)", false);
                 cancelBtn.Content = "Done";
+                cancelBtn.IsEnabled = true;
+            }
+            catch (OperationCanceledException)
+            {
+                sealBtn.IsEnabled = true;
+                cancelBtn.Content = "Close";
+                cancelBtn.IsEnabled = true;
+                SetInlineProgress(progFill, 100, "#D97706");
+                SetStatus(status, "⏹ Cancelled cleanly — temporary staging files removed.", false);
             }
             catch (Exception ex)
             {
                 sealBtn.IsEnabled = true;
+                cancelBtn.Content = "Cancel";
+                cancelBtn.IsEnabled = true;
                 progTrack.IsVisible = true;
                 SetInlineProgress(progFill, 100, "#DC2626");
                 SetStatus(status, ex.Message, true);
+            }
+            finally
+            {
+                activeCts?.Dispose();
+                activeCts = null;
             }
         };
 
@@ -487,24 +535,58 @@ public sealed class QuickShellWindow : Window
         SetInlineProgress(zipProgFill, 12, _preset.BtnBg);
         var status = MakeStatus();
         SetStatus(status, $"Streaming {_targetPath} -> {Path.GetFileName(outZip)}…", false);
-        var closeBtn = MakeBtn("Close", primary: true);
-        closeBtn.Click += (_, _) => Close();
+        var zipCts = new CancellationTokenSource();
+        var closeBtn = MakeBtn("Cancel", primary: false);
+        bool zipRunning = true;
+        closeBtn.Click += (_, _) =>
+        {
+            if (zipRunning)
+            {
+                closeBtn.IsEnabled = false;
+                closeBtn.Content = "Cancelling…";
+                try { zipCts.Cancel(); } catch { }
+            }
+            else
+            {
+                Close();
+            }
+        };
+        Closing += (_, _) => { try { zipCts.Cancel(); } catch { } };
 
         Opened += async (_, _) =>
         {
             try
             {
+                using var scope = OperationProgressContext.PushScope(null, zipCts.Token);
                 var res = await Task.Run(() => CodecsAndVolumes.CreateArchiveWith7ZipOptions(
                     [_targetPath], outZip, "DEFLATE", 5,
                     new ArchiveSecurityOptions(),
                     new Classic7ZipOptions { ArchiveFormat = "zip" }));
+                zipRunning = false;
+                closeBtn.Content = "Close";
+                closeBtn.IsEnabled = true;
                 SetInlineProgress(zipProgFill, 100, "#10B981");
                 SetStatus(status, $"✓ 100% — Created {outZip} ({res.FileCount} item(s) · {res.TotalEncryptedBytes:N0} B).", false);
             }
+            catch (OperationCanceledException)
+            {
+                zipRunning = false;
+                closeBtn.Content = "Close";
+                closeBtn.IsEnabled = true;
+                SetInlineProgress(zipProgFill, 100, "#D97706");
+                SetStatus(status, "⏹ Cancelled cleanly — temporary staging files removed.", false);
+            }
             catch (Exception ex)
             {
+                zipRunning = false;
+                closeBtn.Content = "Close";
+                closeBtn.IsEnabled = true;
                 SetInlineProgress(zipProgFill, 100, "#DC2626");
                 SetStatus(status, ex.Message, true);
+            }
+            finally
+            {
+                zipCts.Dispose();
             }
         };
 
@@ -550,14 +632,29 @@ public sealed class QuickShellWindow : Window
         };
         var (opProgTrack, opProgFill) = MakeInlineProgressBar();
         var status = MakeStatus();
+        CancellationTokenSource? opCts = null;
         var closeBtn = MakeBtn("Cancel", primary: false);
-        closeBtn.Click += (_, _) => Close();
+        closeBtn.Click += (_, _) =>
+        {
+            if (opCts is not null)
+            {
+                closeBtn.IsEnabled = false;
+                closeBtn.Content = "Cancelling…";
+                try { opCts.Cancel(); } catch { }
+            }
+            else
+            {
+                Close();
+            }
+        };
+        Closing += (_, _) => { try { opCts?.Cancel(); } catch { } };
 
         string primaryLabel = _action == QuickShellAction.TestArchive ? "Test Archive" : "Extract Now";
         var goBtn = MakeBtn(primaryLabel, primary: true);
 
         async Task RunOperationAsync()
         {
+            opCts = new CancellationTokenSource();
             try
             {
                 goBtn.IsEnabled = false;
@@ -567,12 +664,12 @@ public sealed class QuickShellWindow : Window
                 var oMode = Enum.Parse<ExtractOverwriteMode>(((ComboOption?)overwriteCombo.SelectedItem)?.Value ?? "OverwriteExisting");
                 SetStatus(status, "Streaming & verifying archive…", false);
 
-                using var sink = OperationProgressContext.PushSink((pct, msg) =>
+                using var sink = OperationProgressContext.PushScope((pct, msg) =>
                     Avalonia.Threading.Dispatcher.UIThread.Post(() =>
                     {
                         SetInlineProgress(opProgFill, pct, _preset.BtnBg);
                         if (!string.IsNullOrWhiteSpace(msg)) SetStatus(status, $"{pct}% — {msg}", false);
-                    }));
+                    }), opCts.Token);
 
                 string msg = await Task.Run(() =>
                 {
@@ -596,13 +693,29 @@ public sealed class QuickShellWindow : Window
                 SetInlineProgress(opProgFill, 100, "#10B981");
                 SetStatus(status, "✓ 100% — " + msg, false);
                 closeBtn.Content = "Done";
+                closeBtn.IsEnabled = true;
+            }
+            catch (OperationCanceledException)
+            {
+                goBtn.IsEnabled = true;
+                closeBtn.Content = "Close";
+                closeBtn.IsEnabled = true;
+                SetInlineProgress(opProgFill, 100, "#D97706");
+                SetStatus(status, "⏹ Cancelled cleanly — temporary staging files removed.", false);
             }
             catch (Exception ex)
             {
                 goBtn.IsEnabled = true;
+                closeBtn.Content = "Cancel";
+                closeBtn.IsEnabled = true;
                 opProgTrack.IsVisible = true;
                 SetInlineProgress(opProgFill, 100, "#DC2626");
                 SetStatus(status, ex.Message, true);
+            }
+            finally
+            {
+                opCts?.Dispose();
+                opCts = null;
             }
         }
 

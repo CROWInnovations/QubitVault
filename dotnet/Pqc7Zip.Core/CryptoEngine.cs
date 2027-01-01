@@ -26,12 +26,24 @@ namespace Pqc7Zip.Core;
 public static class OperationProgressContext
 {
     private static readonly AsyncLocal<Action<int, string>?> CurrentSink = new();
+    private static readonly AsyncLocal<CancellationToken> CurrentToken = new();
 
-    public static IDisposable PushSink(Action<int, string>? sink)
+    public static CancellationToken CancellationToken => CurrentToken.Value;
+    public static bool IsCancellationRequested => CurrentToken.Value.IsCancellationRequested;
+
+    public static void ThrowIfCancellationRequested() =>
+        CurrentToken.Value.ThrowIfCancellationRequested();
+
+    public static IDisposable PushSink(Action<int, string>? sink) =>
+        PushScope(sink, CurrentToken.Value);
+
+    public static IDisposable PushScope(Action<int, string>? sink, CancellationToken cancellationToken)
     {
-        var prev = CurrentSink.Value;
+        var prevSink = CurrentSink.Value;
+        var prevToken = CurrentToken.Value;
         CurrentSink.Value = sink;
-        return new ScopeReset(prev);
+        CurrentToken.Value = cancellationToken;
+        return new ScopeReset(prevSink, prevToken);
     }
 
     public static void Report(int percent, string stage)
@@ -45,9 +57,13 @@ public static class OperationProgressContext
         catch { /* never allow UI listener exceptions to disrupt crypto/file streams */ }
     }
 
-    private sealed class ScopeReset(Action<int, string>? previous) : IDisposable
+    private sealed class ScopeReset(Action<int, string>? previousSink, CancellationToken previousToken) : IDisposable
     {
-        public void Dispose() => CurrentSink.Value = previous;
+        public void Dispose()
+        {
+            CurrentSink.Value = previousSink;
+            CurrentToken.Value = previousToken;
+        }
     }
 }
 
@@ -1273,6 +1289,7 @@ public static class CryptoEngine
             ulong chunkIdx = 0;
             while (true)
             {
+                OperationProgressContext.ThrowIfCancellationRequested();
                 if (chunkIdx >= uint.MaxValue)
                     throw new InvalidOperationException("Archive exceeds 1-petabyte PQC7Z v1 chunk index space.");
 
@@ -1568,6 +1585,7 @@ public static class CryptoEngine
                 Span<byte> aadTail = stackalloc byte[9];
                 for (uint idx = 0; idx < chunkCount; idx++)
                 {
+                    OperationProgressContext.ThrowIfCancellationRequested();
                     ReadExact(containerStream, frameHdr);
                     uint cLen = BinaryPrimitives.ReadUInt32BigEndian(frameHdr[..4]);
                     byte isFinal = frameHdr[4];

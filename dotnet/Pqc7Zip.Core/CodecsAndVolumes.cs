@@ -353,6 +353,7 @@ public static class CodecsAndVolumes
         int read;
         while ((read = src.Read(buf, 0, buf.Length)) > 0)
         {
+            OperationProgressContext.ThrowIfCancellationRequested();
             if (cap - total < read)
                 throw new InvalidDataException($"{label} stream exceeds {cap}-byte decompression safety cap.");
             total += read;
@@ -432,8 +433,43 @@ public static class CodecsAndVolumes
     // Safe 64-Bit Streaming Input Packing (Refuses Symlinks & Duplicate Paths)
     // -------------------------------------------------------------------------
 
-    public static List<(string RelPath, FileInfo Info)> CollectInputFileList(IReadOnlyList<string> inputPaths)
+    private static bool IsInternalStagingOrProtectedVolumeEntry(string fullPath, string? excludedOutputFull)
     {
+        if (!string.IsNullOrEmpty(excludedOutputFull) &&
+            string.Equals(fullPath, excludedOutputFull, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+            return true;
+
+        string fn = Path.GetFileName(fullPath);
+        if (fn.StartsWith('.') && fn.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) &&
+            (fn.StartsWith(".qz_", StringComparison.OrdinalIgnoreCase) ||
+             fn.StartsWith(".zip_", StringComparison.OrdinalIgnoreCase) ||
+             fn.StartsWith(".tar_", StringComparison.OrdinalIgnoreCase) ||
+             fn.StartsWith(".pqcpar_", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        // Skip Windows / macOS root volume metadata folders ($RECYCLE.BIN, System Volume Information) when archiving a whole drive root
+        string root = Path.GetPathRoot(fullPath) ?? "";
+        if (!string.IsNullOrEmpty(root) && fullPath.StartsWith(root, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+        {
+            string relFromRoot = fullPath[root.Length..].TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            int sep = relFromRoot.IndexOfAny([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar]);
+            string firstSeg = sep >= 0 ? relFromRoot[..sep] : relFromRoot;
+            if (firstSeg.Equals("System Volume Information", StringComparison.OrdinalIgnoreCase) ||
+                firstSeg.Equals("$RECYCLE.BIN", StringComparison.OrdinalIgnoreCase) ||
+                firstSeg.Equals(".Spotlight-V100", StringComparison.OrdinalIgnoreCase) ||
+                firstSeg.Equals(".fseventsd", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static List<(string RelPath, FileInfo Info)> CollectInputFileList(IReadOnlyList<string> inputPaths, string? excludeOutputArchive = null)
+    {
+        string? excludedFull = string.IsNullOrWhiteSpace(excludeOutputArchive) ? null : Path.GetFullPath(excludeOutputArchive);
         var collected = new List<(string RelPath, FileInfo Info)>();
         var seenRelpaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -450,6 +486,8 @@ public static class CodecsAndVolumes
             string full = Path.GetFullPath(rawIn);
             if (File.Exists(full))
             {
+                if (IsInternalStagingOrProtectedVolumeEntry(full, excludedFull))
+                    continue;
                 var fi = new FileInfo(full);
                 if (fi.LinkTarget is not null)
                     throw new ArgumentException($"Refusing symlink input for safety: {full}");
@@ -458,11 +496,13 @@ public static class CodecsAndVolumes
             else if (Directory.Exists(full))
             {
                 var di = new DirectoryInfo(full);
-                if (di.LinkTarget is not null)
+                if (di.Parent is not null && di.LinkTarget is not null)
                     throw new ArgumentException($"Refusing symlink directory input: {full}");
                 string baseParent = di.Parent?.FullName ?? di.FullName;
                 foreach (string childPath in Directory.EnumerateFiles(full, "*", SafeRecursiveEnumOpts).OrderBy(p => p, StringComparer.Ordinal))
                 {
+                    if (IsInternalStagingOrProtectedVolumeEntry(childPath, excludedFull))
+                        continue;
                     var cfi = new FileInfo(childPath);
                     if (cfi.LinkTarget is not null)
                         continue;
@@ -483,9 +523,10 @@ public static class CodecsAndVolumes
 
     public static (JsonArray Entries, long TotalBytes, DualDigest BlobDigests) PackInputsToStream(
         IReadOnlyList<string> inputPaths,
-        Stream blobOut)
+        Stream blobOut,
+        string? excludeOutputArchive = null)
     {
-        var files = CollectInputFileList(inputPaths);
+        var files = CollectInputFileList(inputPaths, excludeOutputArchive);
         var entries = new JsonArray();
         bool singleFile = files.Count == 1;
         using var blobSha384 = singleFile ? null : IncrementalHash.CreateHash(HashAlgorithmName.SHA384);
@@ -499,6 +540,7 @@ public static class CodecsAndVolumes
 
         foreach (var (normRel, fi) in files)
         {
+            OperationProgressContext.ThrowIfCancellationRequested();
             fileOrdinal++;
             OperationProgressContext.Report(
                 4 + (int)((currentOffset * 30L) / Math.Max(1L, expectedTotalIn)),
@@ -513,6 +555,7 @@ public static class CodecsAndVolumes
                 int read;
                 while ((read = fs.Read(buf, 0, buf.Length)) > 0)
                 {
+                    OperationProgressContext.ThrowIfCancellationRequested();
                     blobOut.Write(buf, 0, read);
                     ReadOnlySpan<byte> span = buf.AsSpan(0, read);
                     fileSha384.AppendData(span);
@@ -756,7 +799,7 @@ public static class CodecsAndVolumes
             DualDigest blobDig;
             using (var rawFs = new FileStream(tmpRaw, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, IoBufSize))
             {
-                (entries, uncompressedLen, blobDig) = PackInputsToStream(inputPaths, rawFs);
+                (entries, uncompressedLen, blobDig) = PackInputsToStream(inputPaths, rawFs, outFull);
             }
 
             CheckFat32SingleFileLimit(outFull, uncompressedLen, splitSizeBytes);
@@ -830,6 +873,7 @@ public static class CodecsAndVolumes
                             {
                                 while (rem > 0)
                                 {
+                                    OperationProgressContext.ThrowIfCancellationRequested();
                                     int take = (int)Math.Min(copyBuf.Length, rem);
                                     int got = sealRead.Read(copyBuf, 0, take);
                                     if (got <= 0) break;
@@ -844,6 +888,10 @@ public static class CodecsAndVolumes
                         catch
                         {
                             try { if (File.Exists(partTmp)) File.Delete(partTmp); } catch { }
+                            foreach (string prevPart in parts)
+                            {
+                                try { if (File.Exists(prevPart)) File.Delete(prevPart); } catch { }
+                            }
                             throw;
                         }
                     }
@@ -1152,6 +1200,7 @@ public static class CodecsAndVolumes
                             long rem = sz;
                             while (rem > 0)
                             {
+                                OperationProgressContext.ThrowIfCancellationRequested();
                                 int take = (int)Math.Min(copyBuf.Length, rem);
                                 int got = rawRead.Read(copyBuf, 0, take);
                                 if (got <= 0)
@@ -1454,7 +1503,7 @@ public static class CodecsAndVolumes
         }
         else if (fmt == "zip")
         {
-            var files = CollectInputFileList(inputPaths);
+            var files = CollectInputFileList(inputPaths, outFull);
             long uncompTotal = 0;
             string tmpZip = CreateTempStagingPath(outFull, "zip");
             try
@@ -1501,7 +1550,7 @@ public static class CodecsAndVolumes
         }
         else if (fmt is "tar" or "tar.zst")
         {
-            var files = CollectInputFileList(inputPaths);
+            var files = CollectInputFileList(inputPaths, outFull);
             long uncompTotal = 0;
             string tmpTar = CreateTempStagingPath(outFull, "tar");
             try
@@ -2266,6 +2315,7 @@ public static class CodecsAndVolumes
         int read;
         while ((read = fs.Read(buf, 0, buf.Length)) > 0)
         {
+            OperationProgressContext.ThrowIfCancellationRequested();
             totalBytes += read;
             ReadOnlySpan<byte> span = buf.AsSpan(0, read);
             h256.AppendData(span);
