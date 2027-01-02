@@ -28,7 +28,7 @@ public sealed class AppVaultLauncherWindow : Window
     private AppVaultSummary? _summary;
     private AppVaultActiveSession? _activeSession;
     private int _sealingInProgress;
-    private readonly DispatcherTimer _watchTimer;
+    private CancellationTokenSource? _watchCts;
     private readonly Action<string> _lockHandler;
 
     public event Action? VaultStateChanged;
@@ -61,21 +61,26 @@ public sealed class AppVaultLauncherWindow : Window
         FontSize = _settings.FontBodyPx;
         ThemeManager.ApplyInteractiveHoverStyles(this, _preset, _settings);
 
-        _watchTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1400) };
-        _watchTimer.Tick += async (_, _) => await PollActiveSessionAsync();
-
-        Closing += async (_, e) =>
+        Closing += (_, e) =>
         {
+            // While the unlocked application is actively running in the background, NEVER kill the user's app
+            // if a window-close event occurs — stay completely hidden in the background until the app itself exits!
             if (_activeSession is not null && Volatile.Read(ref _sealingInProgress) == 0)
             {
                 e.Cancel = true;
-                await SealRunningAppAsync(forceCloseApp: true, reason: "Window closed — sealing PQC App Vault…");
+                ShowInTaskbar = false;
+                Hide();
+            }
+            else if (Volatile.Read(ref _sealingInProgress) != 0 && _activeSession is not null)
+            {
+                // Prevent interrupting an active 3-pass re-seal mid-write
+                e.Cancel = true;
             }
         };
 
         Closed += (_, _) =>
         {
-            _watchTimer.Stop();
+            StopBackgroundSessionMonitor();
             HostSessionLockMonitor.SessionLockedOrSuspending -= _lockHandler;
         };
 
@@ -85,7 +90,8 @@ public sealed class AppVaultLauncherWindow : Window
             try
             {
                 string? badgedIco = Directory.Exists(_summary.VaultDir)
-                    ? (Directory.EnumerateFiles(_summary.VaultDir, "app_vault_v2_badge_*.*").FirstOrDefault()
+                    ? (Directory.EnumerateFiles(_summary.VaultDir, "app_vault_v3_badge_*.*").FirstOrDefault()
+                       ?? Directory.EnumerateFiles(_summary.VaultDir, "app_vault_v2_badge_*.*").FirstOrDefault()
                        ?? Directory.EnumerateFiles(_summary.VaultDir, "app_vault_badge_*.*").FirstOrDefault())
                     : null;
                 if (!string.IsNullOrEmpty(badgedIco) && File.Exists(badgedIco))
@@ -115,6 +121,18 @@ public sealed class AppVaultLauncherWindow : Window
             closeBtn.Click += (_, _) => Close();
             errPanel.Children.Add(closeBtn);
             Content = errPanel;
+            return;
+        }
+
+        // Safety belt: if opened in launch mode while the app is ALREADY unlocked and running, focus the running app
+        // and close this gate without ever prompting or locking!
+        if (!_startInUnvaultMode &&
+            _summary.CurrentlyUnlocked &&
+            _summary.HasRunningAppProcesses &&
+            AppVaultEngine.TryFocusOrActivateAlreadyRunningAppVault(_vaultId, _stateDirOverride))
+        {
+            ShowInTaskbar = false;
+            Dispatcher.UIThread.Post(Close);
             return;
         }
 
@@ -474,11 +492,13 @@ public sealed class AppVaultLauncherWindow : Window
                 if (totpBox is not null) totpBox.Text = "";
                 _activeSession = session;
                 VaultStateChanged?.Invoke();
-                BuildActiveMonitorUi(session);
-                _watchTimer.Start();
+                PrepareAutoSealProgressUi(session);
 
-                // Minimize out of the user's way so their unlocked app takes center stage
-                WindowState = WindowState.Minimized;
+                // Completely disappear from screen, taskbar, and Alt+Tab while the user uses their unlocked app!
+                // Zero window clutter — only pops up a compact 0–100% progress bar when the app closes (or Win+L locks) to re-seal.
+                ShowInTaskbar = false;
+                Hide();
+                StartBackgroundSessionMonitor();
             }
             else
             {
@@ -581,30 +601,28 @@ public sealed class AppVaultLauncherWindow : Window
     private TextBlock? _liveSealPctTxt;
     private Border? _liveSealBarTrack;
     private Border? _liveSealBarFill;
-    private Button? _liveSealNowBtn;
 
-    private void BuildActiveMonitorUi(AppVaultActiveSession session)
+    private void PrepareAutoSealProgressUi(AppVaultActiveSession session)
     {
-        Title = $"QZip Shield · {session.AppName} (Unlocked)";
+        Title = $"QZip · Sealing {session.AppName} Vault…";
         var root = new StackPanel { Spacing = 10, Margin = new Thickness(24, 20) };
-        root.Children.Add(Txt($"● {session.AppName} — Active PQC App Shield", 17.5, FontWeight.Bold, "#10B981"));
-        root.Children.Add(Txt(
-            "Isolated TEMP/AppData active. Keep this shield minimized — closing the app (or pressing Win+L) automatically re-encrypts changes and 3-pass shreds all session files.",
-            12.5, FontWeight.Normal, _preset.TxtSecondary, wrap: true));
 
-        string policyLine = $"Auto-seal on app exit: ON  ·  Win+L / Sleep lock: {(session.AutoSealOnScreenLockOrSleep ? "ON" : "Off")}  ·  Idle timer: {(session.IdleAutoLockMinutes > 0 ? $"{session.IdleAutoLockMinutes} min" : "Off")}";
-        root.Children.Add(Txt(policyLine, 12, FontWeight.SemiBold, _preset.TxtPrimary));
-
+        var headTxt = Txt($"Sealing {session.AppName} Back Into Qubit Vault…", 17, FontWeight.Bold, _preset.TxtPrimary);
         _liveSealPctTxt = new TextBlock
         {
-            Text = "",
-            IsVisible = false,
+            Text = "3%  ·  0.0s",
             FontSize = 12.5,
             FontWeight = FontWeight.Bold,
             Foreground = ThemeManager.Brush(_preset.IsLight ? "#5326BA" : "#C4B5FD"),
             FontFamily = new FontFamily("Consolas, JetBrains Mono, monospace"),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center,
         };
-        root.Children.Add(_liveSealPctTxt);
+        var topRow = new SpacedGrid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 8 };
+        topRow.Children.Add(headTxt);
+        Grid.SetColumn(_liveSealPctTxt, 1);
+        topRow.Children.Add(_liveSealPctTxt);
+        root.Children.Add(topRow);
 
         _liveSealBarFill = new Border
         {
@@ -618,7 +636,6 @@ public sealed class AppVaultLauncherWindow : Window
         {
             Height = 15,
             Width = 482,
-            IsVisible = false,
             HorizontalAlignment = HorizontalAlignment.Stretch,
             CornerRadius = new CornerRadius(6),
             Background = ThemeManager.Brush(_preset.InputBg),
@@ -631,24 +648,16 @@ public sealed class AppVaultLauncherWindow : Window
 
         _liveMonitorStatusTxt = new TextBlock
         {
-            Text = $"Monitoring PID #{session.PrimaryProcessId} (Win32 Job Object active)…",
+            Text = $"Re-encrypting changes & 3-pass shredding {session.AppName} session files…",
             Height = 20,
             MaxLines = 1,
-            FontSize = 12,
-            FontWeight = FontWeight.Normal,
-            Foreground = ThemeManager.Brush(_preset.TxtMuted),
+            FontSize = 12.5,
+            FontWeight = FontWeight.Medium,
+            Foreground = ThemeManager.Brush(_preset.TxtSecondary),
             TextWrapping = TextWrapping.NoWrap,
             TextTrimming = TextTrimming.CharacterEllipsis,
         };
         root.Children.Add(_liveMonitorStatusTxt);
-
-        _liveSealNowBtn = MakeBtn($"Close {session.AppName} & Seal Vault Now", danger: true);
-        _liveSealNowBtn.Click += async (_, _) =>
-        {
-            _liveSealNowBtn.IsEnabled = false;
-            await SealRunningAppAsync(forceCloseApp: true, reason: $"Closing {session.AppName} & 3-pass shredding session…");
-        };
-        root.Children.Add(_liveSealNowBtn);
         Content = root;
     }
 
@@ -663,26 +672,63 @@ public sealed class AppVaultLauncherWindow : Window
         });
     }
 
-    private async Task PollActiveSessionAsync()
+    private void StopBackgroundSessionMonitor()
     {
-        var sess = _activeSession;
-        if (sess is null || Volatile.Read(ref _sealingInProgress) != 0)
-            return;
-
-        if (!AppVaultEngine.IsAppVaultSessionProcessAlive(sess))
+        var cts = Interlocked.Exchange(ref _watchCts, null);
+        if (cts is not null)
         {
-            await SealRunningAppAsync(forceCloseApp: false, reason: $"{sess.AppName} closed — re-encrypting & 3-pass shredding session…");
-            return;
+            try { cts.Cancel(); } catch { }
+            try { cts.Dispose(); } catch { }
         }
+    }
 
-        if (sess.IdleAutoLockMinutes > 0)
+    private void StartBackgroundSessionMonitor()
+    {
+        StopBackgroundSessionMonitor();
+        var cts = new CancellationTokenSource();
+        _watchCts = cts;
+        var token = cts.Token;
+
+        _ = Task.Run(async () =>
         {
-            double idleSec = HostSessionLockMonitor.GetUserIdleSeconds();
-            if (idleSec >= sess.IdleAutoLockMinutes * 60.0)
+            while (!token.IsCancellationRequested)
             {
-                await SealRunningAppAsync(forceCloseApp: true, reason: $"Idle timeout ({sess.IdleAutoLockMinutes}m) — auto-sealing & shredding session…");
+                try
+                {
+                    await Task.Delay(900, token);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+
+                var sess = _activeSession;
+                if (sess is null || Volatile.Read(ref _sealingInProgress) != 0)
+                    return;
+
+                if (!AppVaultEngine.IsAppVaultSessionProcessAlive(sess, _stateDirOverride))
+                {
+                    Dispatcher.UIThread.Post(async () =>
+                    {
+                        await SealRunningAppAsync(forceCloseApp: false, reason: $"{sess.AppName} closed — re-encrypting & 3-pass shredding session…");
+                    });
+                    return;
+                }
+
+                if (sess.IdleAutoLockMinutes > 0)
+                {
+                    double idleSec = HostSessionLockMonitor.GetUserIdleSeconds();
+                    if (idleSec >= sess.IdleAutoLockMinutes * 60.0)
+                    {
+                        Dispatcher.UIThread.Post(async () =>
+                        {
+                            await SealRunningAppAsync(forceCloseApp: true, reason: $"Idle timeout ({sess.IdleAutoLockMinutes}m) — auto-sealing & shredding session…");
+                        });
+                        return;
+                    }
+                }
             }
-        }
+        });
     }
 
     private async Task SealRunningAppAsync(bool forceCloseApp, string reason)
@@ -691,11 +737,14 @@ public sealed class AppVaultLauncherWindow : Window
         if (sess is null || Interlocked.Exchange(ref _sealingInProgress, 1) != 0)
             return;
 
-        _watchTimer.Stop();
+        StopBackgroundSessionMonitor();
+        // Pop up ONLY the compact 0–100% Sealing progress bar while re-encrypting & shredding after the app exits,
+        // then close and exit automatically the instant it reaches 100%!
+        ShowInTaskbar = true;
+        if (!IsVisible)
+            Show();
         if (WindowState == WindowState.Minimized)
             WindowState = WindowState.Normal;
-        if (_liveSealNowBtn is not null)
-            _liveSealNowBtn.IsVisible = false;
         if (_liveSealBarTrack is not null)
             _liveSealBarTrack.IsVisible = true;
         if (_liveSealPctTxt is not null)

@@ -35,30 +35,39 @@ public static class AppIconBadger
 
             _ = qubitVaultGuiExeOverride;
 
-            // 2. Build multi-resolution Option-1 Vault Frame + Gold Padlock layers (256, 64, 48, 32, 16)
-            var pngLayers = new List<(int Size, byte[] PngBytes)>(IcoLayerSizes.Length);
+            // 2. Build multi-resolution Option-1 Vault Frame + Gold Padlock layers (256 PNG + 64, 48, 32, 16 standard 32-bpp BMP DIB)
+            // Using standard 32-bit BGRA BMP DIB frames for < 256 px and PNG for 256 px matches Microsoft's official
+            // Windows .ICO specification so Windows 11 Desktop, Taskbar, OneDrive, Win32 LoadImage, and Avalonia WindowIcon
+            // render every size razor-sharp and NEVER fall back to QubitVault.exe's executable icon!
+            var icoLayers = new List<(int Size, byte[] FrameBytes)>(IcoLayerSizes.Length);
             byte[]? png256Out = null;
 
             foreach (int sz in IcoLayerSizes)
             {
                 byte[] layerBgra = sz == 256 ? (byte[])baseBgra256.Clone() : ResizeBgraBilinear(baseBgra256, 256, 256, sz, sz);
                 OverlayCornerQubitVaultBadge(layerBgra, sz);
-                byte[] png = EncodeBgraToPng(layerBgra, sz, sz);
-                if (sz == 256) png256Out = png;
-                pngLayers.Add((sz, png));
+                if (sz >= 256)
+                {
+                    png256Out = EncodeBgraToPng(layerBgra, sz, sz);
+                    icoLayers.Add((sz, png256Out));
+                }
+                else
+                {
+                    icoLayers.Add((sz, EncodeBgraToIcoBmpDib(layerBgra, sz)));
+                }
             }
 
-            // Unique v2 content-derived suffix busts Windows Explorer's iconcache.db and auto-upgrades older v1 badges
+            // Unique v3 content-derived suffix busts Windows Explorer's iconcache.db and auto-upgrades older v1/v2 badges
             string tag = Convert.ToHexStringLower(SHA256.HashData(png256Out!))[..8];
             if (OperatingSystem.IsWindows())
             {
-                string outIco = Path.Combine(vaultDir, $"app_vault_v2_badge_{tag}.ico");
-                CodecsAndVolumes.AtomicWrite(outIco, PackPngLayersIntoIco(pngLayers));
+                string outIco = Path.Combine(vaultDir, $"app_vault_v3_badge_{tag}.ico");
+                CodecsAndVolumes.AtomicWrite(outIco, PackPngLayersIntoIco(icoLayers));
                 return outIco;
             }
             else
             {
-                string outPng = Path.Combine(vaultDir, $"app_vault_v2_badge_{tag}.png");
+                string outPng = Path.Combine(vaultDir, $"app_vault_v3_badge_{tag}.png");
                 CodecsAndVolumes.AtomicWrite(outPng, png256Out!);
                 return outPng;
             }
@@ -420,6 +429,49 @@ public static class AppIconBadger
         return ms.ToArray();
     }
 
+    /// <summary>
+    /// Encodes a top-down 32-bit straight-BGRA square buffer into a standard Windows .ICO 32-bpp BMP DIB frame
+    /// (40-byte BITMAPINFOHEADER with biHeight = 2*size + bottom-up BGRA XOR bitmap + DWORD-padded 1-bpp AND mask).
+    /// </summary>
+    public static byte[] EncodeBgraToIcoBmpDib(byte[] bgra, int size)
+    {
+        int xorBytes = size * size * 4;
+        int andRowStride = ((size + 31) / 32) * 4;
+        int andBytes = andRowStride * size;
+        byte[] dib = new byte[40 + xorBytes + andBytes];
+
+        Span<byte> hdr = dib.AsSpan(0, 40);
+        BinaryPrimitives.WriteUInt32LittleEndian(hdr[..4], 40u);                    // biSize
+        BinaryPrimitives.WriteInt32LittleEndian(hdr.Slice(4, 4), size);             // biWidth
+        BinaryPrimitives.WriteInt32LittleEndian(hdr.Slice(8, 4), size * 2);         // biHeight (XOR + AND)
+        BinaryPrimitives.WriteUInt16LittleEndian(hdr.Slice(12, 2), 1);              // biPlanes
+        BinaryPrimitives.WriteUInt16LittleEndian(hdr.Slice(14, 2), 32);             // biBitCount = 32-bit BGRA
+        BinaryPrimitives.WriteUInt32LittleEndian(hdr.Slice(16, 4), 0u);             // BI_RGB
+        BinaryPrimitives.WriteUInt32LittleEndian(hdr.Slice(20, 4), (uint)(xorBytes + andBytes));
+
+        int xorStart = 40;
+        int andStart = 40 + xorBytes;
+        for (int y = 0; y < size; y++)
+        {
+            // BMP DIB inside .ICO is bottom-up: row 0 in DIB is bottom row (size - 1 - y) of top-down source
+            int srcRow = (size - 1 - y) * size * 4;
+            int dstXorRow = xorStart + y * size * 4;
+            int dstAndRow = andStart + y * andRowStride;
+            Buffer.BlockCopy(bgra, srcRow, dib, dstXorRow, size * 4);
+
+            for (int x = 0; x < size; x++)
+            {
+                byte alpha = bgra[srcRow + x * 4 + 3];
+                if (alpha == 0)
+                {
+                    dib[dstAndRow + (x >> 3)] |= (byte)(0x80 >> (x & 7));
+                }
+            }
+        }
+
+        return dib;
+    }
+
     public static byte[] PackPngLayersIntoIco(IReadOnlyList<(int Size, byte[] PngBytes)> layers)
     {
         using var ms = new MemoryStream();
@@ -483,36 +535,52 @@ public static class AppIconBadger
     // WIN32 HICON -> 32-BIT BGRA DIB EXTRACTOR (.EXE / .LNK / .ICO)
     // =========================================================================
 
+    private static bool IsQubitVaultOrExistingBadgeIconPath(string? candidatePath)
+    {
+        if (string.IsNullOrWhiteSpace(candidatePath)) return true;
+        string fn = Path.GetFileName(candidatePath.Trim().Trim('"'));
+        return fn.Equals("QubitVault.exe", StringComparison.OrdinalIgnoreCase)
+            || fn.Equals("qz.exe", StringComparison.OrdinalIgnoreCase)
+            || fn.Equals("qz-linux-x64", StringComparison.OrdinalIgnoreCase)
+            || fn.Equals("Uninstall.exe", StringComparison.OrdinalIgnoreCase)
+            || fn.Equals("qubit_vault.ico", StringComparison.OrdinalIgnoreCase)
+            || fn.StartsWith("app_vault_", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static byte[]? TryExtractBestAppIconBgra256(string resolvedExePath, string? originalShortcutPath)
     {
         if (!OperatingSystem.IsWindows())
             return null;
 
-        // 1. Check if original .lnk shortcut specified a custom IconLocation ("path,index")
+        // 1. ALWAYS extract the authentic embedded 256x256 icon directly from the target application's .exe PE resource FIRST!
+        //    (Prevents ever capturing an old QubitVault.exe icon or double-badging an older app_vault_badge_*.ico on a re-vaulted .lnk!)
+        if (File.Exists(resolvedExePath) && !IsQubitVaultOrExistingBadgeIconPath(resolvedExePath))
+        {
+            byte[]? fromExe = TryExtractWin32IconBgra(resolvedExePath, 0, 256);
+            if (fromExe is not null) return fromExe;
+        }
+
+        // 2. Fallback: check if original .lnk shortcut specified a custom non-QubitVault IconLocation ("path,index")
         if (!string.IsNullOrWhiteSpace(originalShortcutPath) &&
             originalShortcutPath.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) &&
             File.Exists(originalShortcutPath))
         {
             var (lnkIconFile, lnkIconIdx) = TryReadLnkCustomIconLocation(originalShortcutPath);
-            if (!string.IsNullOrWhiteSpace(lnkIconFile) && File.Exists(lnkIconFile))
+            if (!string.IsNullOrWhiteSpace(lnkIconFile) &&
+                File.Exists(lnkIconFile) &&
+                !IsQubitVaultOrExistingBadgeIconPath(lnkIconFile))
             {
                 byte[]? fromLnk = TryExtractWin32IconBgra(lnkIconFile, lnkIconIdx, 256);
                 if (fromLnk is not null) return fromLnk;
             }
         }
 
-        // 2. Extract embedded 256x256 icon directly from the target application's .exe PE resource!
-        if (File.Exists(resolvedExePath))
-        {
-            byte[]? fromExe = TryExtractWin32IconBgra(resolvedExePath, 0, 256);
-            if (fromExe is not null) return fromExe;
-        }
-
         // 3. Check for any loose .ico file in the application's directory
         string? dir = Path.GetDirectoryName(resolvedExePath);
         if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
         {
-            string? looseIco = Directory.EnumerateFiles(dir, "*.ico", SearchOption.TopDirectoryOnly).FirstOrDefault();
+            string? looseIco = Directory.EnumerateFiles(dir, "*.ico", SearchOption.TopDirectoryOnly)
+                .FirstOrDefault(p => !IsQubitVaultOrExistingBadgeIconPath(p));
             if (!string.IsNullOrEmpty(looseIco))
             {
                 byte[]? fromIco = TryExtractWin32IconBgra(looseIco, 0, 256);

@@ -351,6 +351,8 @@ public sealed class MainWindow : Window
     private int _openUsbVaultEpoch;
     private List<VaultFileItem> _openUsbVaultFiles = [];
     private readonly Avalonia.Threading.DispatcherTimer _usbQuorumWatchTimer;
+    private CancellationTokenSource? _usbLooseProbeCts;
+    private UsbTopology3DControl? _activeUsb3DStage;
 
     // New USB vault provisioning drafts
     private string _draftUsbLabel = "QUBIT-VAULT-USB";
@@ -434,10 +436,20 @@ public sealed class MainWindow : Window
         _usbQuorumWatchTimer.Tick += (_, _) => MonitorOpenUsbVaultQuorum();
         _usbQuorumWatchTimer.Start();
 
+        Closing += (_, _) =>
+        {
+            _windowClosed = true;
+            _usbQuorumWatchTimer.Stop();
+            CancelPendingUsbLooseProbe();
+            _activeUsb3DStage?.StopAnimation();
+        };
+
         Closed += (_, _) =>
         {
             _windowClosed = true;
             _usbQuorumWatchTimer.Stop();
+            CancelPendingUsbLooseProbe();
+            _activeUsb3DStage?.StopAnimation();
             HostSessionLockMonitor.SessionLockedOrSuspending -= _hostSessionLockHandler;
             _browsingArchivePassphraseInMem = null;
             LockOpenUsbVaultSession(rebuild: false);
@@ -892,18 +904,34 @@ public sealed class MainWindow : Window
         _mountedUsbFolders.Add((full, name, uid, totalB));
     }
 
+    private void CancelPendingUsbLooseProbe()
+    {
+        var prev = Interlocked.Exchange(ref _usbLooseProbeCts, null);
+        if (prev is not null)
+        {
+            try { prev.Cancel(); } catch { }
+            try { prev.Dispose(); } catch { }
+        }
+    }
+
     private void RefreshDetectedUsbDrives()
     {
         try
         {
-            _detectedUsbDrives = UsbVaultEngine.ScanUsbStorage().MountedDrives.ToList();
+            _detectedUsbDrives = UsbVaultEngine.ScanUsbStorage(includeUnmountedDiskHints: false).MountedDrives.ToList();
             foreach (var d in _detectedUsbDrives)
             {
                 if (d.HasPqcVault && _selectedUsbRoots.Count == 0)
                     _selectedUsbRoots.Add(d.RootPath);
             }
-            if (_selectedUsbRoots.Count == 0 && _detectedUsbDrives.Count == 1)
+            // Only auto-preselect a single uninitialized USB stick when <= 512 GB (typical flash thumb drive) —
+            // never auto-check a user's multi-terabyte external USB backup hard drive without an explicit click!
+            if (_selectedUsbRoots.Count == 0 &&
+                _detectedUsbDrives.Count == 1 &&
+                _detectedUsbDrives[0].TotalBytes <= 512L * 1024 * 1024 * 1024)
+            {
                 _selectedUsbRoots.Add(_detectedUsbDrives[0].RootPath);
+            }
         }
         catch
         {
@@ -989,6 +1017,13 @@ public sealed class MainWindow : Window
     {
         if (_windowClosed)
             return;
+
+        CancelPendingUsbLooseProbe();
+        if (_activeUsb3DStage is not null)
+        {
+            _activeUsb3DStage.StopAnimation();
+            _activeUsb3DStage = null;
+        }
         _preset = ThemeManager.GetPreset(_settings.ThemeId);
         Background = ThemeManager.Brush(_preset.WindowBg, _settings.MasterBrightness);
         FontSize = _settings.FontBodyPx;
@@ -2720,6 +2755,7 @@ public sealed class MainWindow : Window
             Height = visualNodes.Count > 5 ? 295 : 230,
         };
         usb3DStage.SetNodes(visualNodes, stageRaidMode, isOpen, stageHeader);
+        _activeUsb3DStage = usb3DStage;
         root.Children.Add(usb3DStage);
 
         // Bottom 2-Column Flush Sections:
@@ -3119,13 +3155,93 @@ public sealed class MainWindow : Window
 
         if (selectedForInit.Count > 0)
         {
-            var (looseCount, looseBytes) = UsbVaultEngine.InspectExistingLooseDriveData(selectedForInit.Select(d => d.Root).ToList());
-            string looseMsg = looseCount == 0
-                ? "Detected on selected drive(s): 0 pre-existing files."
-                : (_draftUsbWipeExisting
-                    ? $"Detected {looseCount:N0} existing file(s) ({FormatHumanBytes(looseBytes)}) — will be permanently 3-pass wiped before empty vault starts."
-                    : $"Detected {looseCount:N0} existing file(s) ({FormatHumanBytes(looseBytes)}) — will be encrypted file-by-file into vault & 3-pass shredded.");
-            right.Children.Add(Txt(looseMsg, 12, FontWeight.Medium, _draftUsbWipeExisting && looseCount > 0 ? "#DC2626" : _preset.TxtSecondary, wrap: true));
+            var probeRoots = selectedForInit.Select(d => d.Root).ToList();
+            bool hasAnyLoose = UsbVaultEngine.HasAnyLooseUnencryptedEntries(probeRoots);
+            if (!hasAnyLoose)
+            {
+                right.Children.Add(Txt("Detected on selected drive(s): 0 pre-existing files.", 12, FontWeight.Medium, _preset.TxtSecondary, wrap: true));
+            }
+            else
+            {
+                bool wipeSnap = _draftUsbWipeExisting;
+                var looseInfoTxt = Txt(
+                    "Checking pre-existing files on selected drive(s) in background…",
+                    12,
+                    FontWeight.Medium,
+                    wipeSnap ? "#DC2626" : _preset.TxtSecondary,
+                    wrap: true);
+                right.Children.Add(looseInfoTxt);
+
+                var cts = new CancellationTokenSource();
+                _usbLooseProbeCts = cts;
+                var token = cts.Token;
+                _ = Task.Run(() =>
+                {
+                    int files = 0;
+                    long bytes = 0;
+                    var swProbe = Stopwatch.StartNew();
+                    long lastUiMs = 0;
+                    var safeEnum = CodecsAndVolumes.SafeRecursiveEnumOpts;
+
+                    foreach (string r in probeRoots)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        if (string.IsNullOrWhiteSpace(r) || !Directory.Exists(r)) continue;
+                        foreach (string loose in UsbVaultEngine.CollectLooseUnencryptedEntriesForPreview(r))
+                        {
+                            token.ThrowIfCancellationRequested();
+                            try
+                            {
+                                if (File.Exists(loose))
+                                {
+                                    files++;
+                                    bytes += new FileInfo(loose).Length;
+                                }
+                                else if (Directory.Exists(loose))
+                                {
+                                    foreach (string f in Directory.EnumerateFiles(loose, "*", safeEnum))
+                                    {
+                                        if ((files & 127) == 0)
+                                        {
+                                            token.ThrowIfCancellationRequested();
+                                            if (swProbe.ElapsedMilliseconds - lastUiMs >= 250)
+                                            {
+                                                lastUiMs = swProbe.ElapsedMilliseconds;
+                                                int fSnap = files;
+                                                long bSnap = bytes;
+                                                Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+                                                {
+                                                    if (!token.IsCancellationRequested && !_windowClosed)
+                                                        looseInfoTxt.Text = $"Scanning drive in background: {fSnap:N0} existing file(s) ({FormatHumanBytes(bSnap)}) counted so far…";
+                                                });
+                                            }
+                                        }
+                                        files++;
+                                        try { bytes += new FileInfo(f).Length; } catch { }
+                                    }
+                                }
+                            }
+                            catch (OperationCanceledException) { throw; }
+                            catch { }
+                        }
+                    }
+                    return (files, bytes);
+                }, token).ContinueWith(t =>
+                {
+                    if (t.IsCanceled || t.IsFaulted || token.IsCancellationRequested || _windowClosed)
+                        return;
+                    var (looseCount, looseBytes) = t.Result;
+                    Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+                    {
+                        if (token.IsCancellationRequested || _windowClosed) return;
+                        looseInfoTxt.Text = looseCount == 0
+                            ? "Detected on selected drive(s): 0 pre-existing files."
+                            : (wipeSnap
+                                ? $"Detected {looseCount:N0} existing file(s) ({FormatHumanBytes(looseBytes)}) — will be permanently 3-pass wiped before empty vault starts."
+                                : $"Detected {looseCount:N0} existing file(s) ({FormatHumanBytes(looseBytes)}) — will be encrypted file-by-file into vault & 3-pass shredded.");
+                    });
+                }, TaskContinuationOptions.ExecuteSynchronously);
+            }
         }
 
         var locksWrap = new WrapPanel { Orientation = Orientation.Horizontal };

@@ -55,6 +55,8 @@ public sealed class UsbTopology3DControl : Control
         InvalidateVisual();
     }
 
+    public void StopAnimation() => _timer.Stop();
+
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
     {
         base.OnAttachedToVisualTree(e);

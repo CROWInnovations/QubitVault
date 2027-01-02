@@ -1461,7 +1461,7 @@ public sealed class Pqc7ZipCrossPlatformTests
         var fvi = FileVersionInfo.GetVersionInfo(setupExe);
         Assert.Contains("CROW Innovations", fvi.CompanyName ?? "");
         Assert.Contains("QUBIT VAULT", fvi.ProductName ?? "");
-        Assert.Equal("2.6.2.0", fvi.FileVersion);
+        Assert.Equal("2.6.3.0", fvi.FileVersion);
 
         // 2. Verify embedded Win32 RT_MANIFEST (Windows 10/11 GUID + PerMonitorV2 + asInvoker) is present in PE resources
         string setupAscii = Encoding.UTF8.GetString(File.ReadAllBytes(setupExe), 0, (int)Math.Min(1024 * 1024, new FileInfo(setupExe).Length));
@@ -1490,7 +1490,7 @@ public sealed class Pqc7ZipCrossPlatformTests
             Assert.Contains("CROW Innovations", installedNotice);
             Assert.Contains("Section 4(d)", installedNotice);
             Assert.Contains("Igor Pavlov", installedNotice);
-            Assert.Equal("2.6.2.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
+            Assert.Equal("2.6.3.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
 
             // 4. NEGATIVE CORRUPTION TEST: Flip 1 bit in the embedded payload of a copied QubitVault-Setup.exe!
             //    Must fail SHA-384 verification (exit code != 0) AND leave the existing installed QubitVault.exe 100% untouched!
@@ -2971,8 +2971,8 @@ public sealed class Pqc7ZipCrossPlatformTests
                     pInst.WaitForExit(30000);
                     Assert.Equal(0, pInst.ExitCode);
                 }
-                Assert.Equal("2.6.2.0", FileVersionInfo.GetVersionInfo(Path.Combine(freshDir, "QubitVault.exe")).FileVersion);
-                Assert.Equal("2.6.2.0", FileVersionInfo.GetVersionInfo(Path.Combine(freshDir, "qz.exe")).FileVersion);
+                Assert.Equal("2.6.3.0", FileVersionInfo.GetVersionInfo(Path.Combine(freshDir, "QubitVault.exe")).FileVersion);
+                Assert.Equal("2.6.3.0", FileVersionInfo.GetVersionInfo(Path.Combine(freshDir, "qz.exe")).FileVersion);
                 Assert.Empty(Directory.GetFiles(freshDir, "*.bak"));
                 Assert.Empty(Directory.GetFiles(freshDir, "*.old"));
             }
@@ -3272,9 +3272,25 @@ public sealed class Pqc7ZipCrossPlatformTests
                                 Assert.True(midSummary.CurrentlyUnlocked);
                                 Assert.True(midSummary.HasRunningAppProcesses);
 
+                                // REGRESSION GUARD: Clicking the vaulted shortcut while the app is ALREADY unlocked & running
+                                // MUST focus/activate the live running session and NEVER lock, kill, or re-seal it!
+                                Assert.True(AppVaultEngine.TryFocusOrActivateAlreadyRunningAppVault(closedAndSealed.VaultId, stateDir));
+                                Assert.True(Directory.Exists(liveSess1.SessionRootDir));
+                                Assert.True(AppVaultEngine.IsAppVaultSessionProcessAlive(liveSess1, stateDir));
+
+                                // Even calling UnlockAndLaunchAppVault again while running MUST keep the running process alive!
+                                var reClickSess = AppVaultEngine.UnlockAndLaunchAppVault(
+                                    closedAndSealed.VaultId,
+                                    passphrase: "AutoClose-Test-Pass-2027!",
+                                    launchProcess: true,
+                                    stateDirOverride: stateDir);
+                                Assert.Equal(liveSess1.PrimaryProcessId, reClickSess.PrimaryProcessId);
+                                Assert.True(Directory.Exists(liveSess1.SessionRootDir));
+
                                 int forceStopped = AppVaultEngine.ForceStopAndSealAppVault(closedAndSealed.VaultId, stateDir);
                                 Assert.True(forceStopped >= 1);
                                 Assert.False(Directory.Exists(liveSess1.SessionRootDir));
+                                Assert.False(AppVaultEngine.TryFocusOrActivateAlreadyRunningAppVault(closedAndSealed.VaultId, stateDir));
                                 var sealedSummary = AppVaultEngine.ListAppVaults(stateDir).First(v => v.VaultId == closedAndSealed.VaultId);
                                 Assert.False(sealedSummary.CurrentlyUnlocked);
                             }
@@ -3310,6 +3326,193 @@ public sealed class Pqc7ZipCrossPlatformTests
                         {
                             try { if (!runningProc.HasExited) runningProc.Kill(); } catch { }
                         }
+                    }
+
+                    // 4d. END-TO-END LIVE GUI WINDOW + ZERO-FLOATING-BOX + RE-CLICK-SHORTCUT-OPENS-APP VERIFICATION!
+                    //     Compiles a real Windows GUI window app (with Electron-style single-instance tray-wake support),
+                    //     unlocks it via AppVaultLauncherWindow, verifies AppVaultLauncherWindow completely disappears
+                    //     (IsVisible == false, ShowInTaskbar == false — ZERO floating shield box!), minimizes & hides the
+                    //     running app to tray, clicks the vaulted app shortcut again, and proves it simply pops the running
+                    //     app back open without locking or re-prompting!
+                    string guiSimDir = Path.Combine(td, "GuiSignalSim");
+                    Directory.CreateDirectory(Path.Combine(guiSimDir, "resources"));
+                    File.WriteAllText(Path.Combine(guiSimDir, "resources", "app.asar"), "ELECTRON-SINGLE-INSTANCE-MARKER");
+                    string guiSimExe = Path.Combine(guiSimDir, "GuiSignalSim.exe");
+                    string guiSimCs = Path.Combine(td, "GuiSignalSim.cs");
+                    string mutexTag = "QZipGuiSim_" + Guid.NewGuid().ToString("N")[..10];
+                    File.WriteAllText(guiSimCs, $$"""
+                        using System;
+                        using System.Drawing;
+                        using System.IO;
+                        using System.Threading;
+                        using System.Windows.Forms;
+
+                        static class Program
+                        {
+                            [STAThread]
+                            static void Main()
+                            {
+                                bool createdNew;
+                                using (var mtx = new Mutex(true, @"Local\{{mutexTag}}_Mtx", out createdNew))
+                                using (var wakeEvt = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\{{mutexTag}}_Wake"))
+                                {
+                                    if (!createdNew)
+                                    {
+                                        wakeEvt.Set();
+                                        return;
+                                    }
+
+                                    Application.EnableVisualStyles();
+                                    string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+                                    var form = new Form
+                                    {
+                                        Text = "{{mutexTag}}_MainWin",
+                                        Size = new Size(340, 220),
+                                        StartPosition = FormStartPosition.Manual,
+                                        Location = new Point(-2200, -2200),
+                                        ShowInTaskbar = false,
+                                    };
+                                    form.Shown += (s, e) => File.WriteAllText(Path.Combine(baseDir, "hwnd.txt"), form.Handle.ToInt64().ToString());
+
+                                    var poll = new System.Windows.Forms.Timer { Interval = 60 };
+                                    poll.Tick += (s, e) =>
+                                    {
+                                        if (wakeEvt.WaitOne(0))
+                                        {
+                                            if (!form.Visible) form.Show();
+                                            if (form.WindowState == FormWindowState.Minimized) form.WindowState = FormWindowState.Normal;
+                                            form.Activate();
+                                            File.WriteAllText(Path.Combine(baseDir, "woke_count.txt"), "WOKE");
+                                        }
+                                        string cmdFile = Path.Combine(baseDir, "sim_cmd.txt");
+                                        if (File.Exists(cmdFile))
+                                        {
+                                            string cmd = "";
+                                            try { cmd = File.ReadAllText(cmdFile).Trim(); File.Delete(cmdFile); } catch { }
+                                            if (cmd == "MINIMIZE") form.WindowState = FormWindowState.Minimized;
+                                            else if (cmd == "HIDE_TRAY") form.Hide();
+                                            else if (cmd == "EXIT") form.Close();
+                                        }
+                                    };
+                                    poll.Start();
+                                    Application.Run(form);
+                                }
+                            }
+                        }
+                        """);
+
+                    using (var cpGui = Process.Start(new ProcessStartInfo(
+                        csc,
+                        $"/nologo /target:winexe /r:System.Windows.Forms.dll /r:System.Drawing.dll /out:\"{guiSimExe}\" \"{guiSimCs}\"")
+                        { UseShellExecute = false, CreateNoWindow = true })!)
+                    {
+                        cpGui.WaitForExit(10000);
+                    }
+
+                    Assert.True(File.Exists(guiSimExe), "GuiSignalSim.exe test binary should compile cleanly.");
+                    string guiScLnk = Path.Combine(td, "GuiSignalSim.lnk");
+                    var (guiVault, _, _) = AppVaultEngine.CreateAppVault(new AppVaultCreateOptions
+                    {
+                        AppName = "GuiSignalSim",
+                        ResolvedExecutablePath = guiSimExe,
+                        AppProgramDirToVault = guiSimDir,
+                        ShortcutToReplacePath = guiScLnk,
+                        CreateDesktopShortcut = false,
+                        AuthMode = AppVaultAuthMode.PasswordOnly,
+                        Passphrase = "GuiVerify-NoFloat-2027!",
+                    }, stateDirOverride: stateDir);
+
+                    Assert.True(File.Exists(guiScLnk));
+                    Assert.Equal(guiVault.VaultId, AppVaultEngine.TryExtractVaultIdFromShortcut(guiScLnk));
+
+                    var guiLauncherWin = new AppVaultLauncherWindow(guiVault.VaultId, closeWhenSealed: true, stateDirOverride: stateDir);
+                    guiLauncherWin.Show();
+                    Dispatcher.UIThread.RunJobs();
+                    Assert.True(guiLauncherWin.IsVisible);
+
+                    try
+                    {
+                        var allDesc = Avalonia.VisualTree.VisualExtensions.GetVisualDescendants(guiLauncherWin).ToList();
+                        var pwInput = allDesc.OfType<Avalonia.Controls.TextBox>().First(tb => tb.PasswordChar != '\0');
+                        var unlockBtn = allDesc.OfType<Avalonia.Controls.Button>()
+                            .First(b => (b.Content?.ToString() ?? "").StartsWith("Unlock & Launch", StringComparison.Ordinal));
+
+                        pwInput.Text = "GuiVerify-NoFloat-2027!";
+                        unlockBtn.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Avalonia.Controls.Button.ClickEvent));
+
+                        string liveProgDir = Path.Combine(guiVault.VaultDir, "live_session", "program_dir");
+                        string hwndFile = Path.Combine(liveProgDir, "hwnd.txt");
+                        var swLaunch = Stopwatch.StartNew();
+                        while (swLaunch.ElapsedMilliseconds < 12000 && (guiLauncherWin.IsVisible || !File.Exists(hwndFile)))
+                        {
+                            Dispatcher.UIThread.RunJobs();
+                            Thread.Sleep(40);
+                        }
+                        Dispatcher.UIThread.RunJobs();
+
+                        // VERIFY #1: Once the vaulted app is open, AppVaultLauncherWindow MUST completely disappear —
+                        // ZERO floating shield box and ZERO taskbar entry waiting for you to close the app!
+                        Assert.False(guiLauncherWin.IsVisible, "Floating QZip Shield window MUST NOT remain visible while the unlocked app is open!");
+                        Assert.False(guiLauncherWin.ShowInTaskbar, "Hidden QZip watcher MUST NOT show in taskbar while the unlocked app is open!");
+                        Assert.True(File.Exists(hwndFile), "Unlocked GUI app window handle must be created and running.");
+
+                        IntPtr simHwnd = new IntPtr(long.Parse(File.ReadAllText(hwndFile).Trim()));
+                        Assert.NotEqual(IntPtr.Zero, simHwnd);
+
+                        // VERIFY #2A: Minimize the running app, then click the vaulted shortcut again -> MUST restore the app window,
+                        // NEVER lock it, and NEVER open a new unlock window!
+                        File.WriteAllText(Path.Combine(liveProgDir, "sim_cmd.txt"), "MINIMIZE");
+                        var swMin = Stopwatch.StartNew();
+                        while (swMin.ElapsedMilliseconds < 3000 && !Win32TestIsIconic(simHwnd))
+                            Thread.Sleep(40);
+                        Assert.True(Win32TestIsIconic(simHwnd), "Simulated GUI app should be minimized before shortcut re-click.");
+
+                        // Also test opening a second AppVaultLauncherWindow (same as clicking the shortcut!) — must auto-focus & close!
+                        var secondClickWin = new AppVaultLauncherWindow(guiVault.VaultId, closeWhenSealed: true, stateDirOverride: stateDir);
+                        Dispatcher.UIThread.RunJobs();
+                        Assert.False(secondClickWin.IsVisible, "Clicking shortcut while already open MUST NOT show a second unlock window!");
+
+                        bool focusedFromMinimized = AppVaultEngine.TryFocusOrActivateAlreadyRunningAppVault(guiVault.VaultId, stateDir);
+                        Assert.True(focusedFromMinimized);
+                        var swRest = Stopwatch.StartNew();
+                        while (swRest.ElapsedMilliseconds < 3000 && Win32TestIsIconic(simHwnd))
+                            Thread.Sleep(40);
+                        Assert.False(Win32TestIsIconic(simHwnd), "Clicking vaulted shortcut while app is minimized MUST restore the running app window!");
+                        Assert.True(Directory.Exists(Path.Combine(guiVault.VaultDir, "live_session")), "Re-clicking shortcut MUST NOT lock or delete live_session!");
+                        Assert.False(guiLauncherWin.IsVisible, "Floating QZip window MUST still remain completely hidden!");
+
+                        // VERIFY #2B: Hide the running app to the Windows System Tray (IsWindowVisible == false, exact Signal tray state!),
+                        // then click the vaulted shortcut again -> MUST wake the app out of the system tray so its window opens!
+                        File.WriteAllText(Path.Combine(liveProgDir, "sim_cmd.txt"), "HIDE_TRAY");
+                        var swTray = Stopwatch.StartNew();
+                        while (swTray.ElapsedMilliseconds < 3000 && Win32TestIsWindowVisible(simHwnd))
+                            Thread.Sleep(40);
+                        Assert.False(Win32TestIsWindowVisible(simHwnd), "Simulated GUI app should be hidden in system tray.");
+
+                        bool wokeFromTray = AppVaultEngine.TryFocusOrActivateAlreadyRunningAppVault(guiVault.VaultId, stateDir);
+                        Assert.True(wokeFromTray);
+                        var swWake = Stopwatch.StartNew();
+                        while (swWake.ElapsedMilliseconds < 4000 && !Win32TestIsWindowVisible(simHwnd))
+                            Thread.Sleep(50);
+                        Assert.True(Win32TestIsWindowVisible(simHwnd), "Clicking vaulted shortcut while app is in system tray MUST pop the app window back open!");
+                        Assert.True(File.Exists(Path.Combine(liveProgDir, "woke_count.txt")));
+                        Assert.False(guiLauncherWin.IsVisible, "Still zero floating QZip window while app runs!");
+
+                        // VERIFY #3: Close the app itself -> hidden watcher detects exit, re-seals & 3-pass shreds live_session, and closes!
+                        File.WriteAllText(Path.Combine(liveProgDir, "sim_cmd.txt"), "EXIT");
+                        var swSeal = Stopwatch.StartNew();
+                        while (swSeal.ElapsedMilliseconds < 15000 && Directory.Exists(Path.Combine(guiVault.VaultDir, "live_session")))
+                        {
+                            Dispatcher.UIThread.RunJobs();
+                            Thread.Sleep(60);
+                        }
+                        Dispatcher.UIThread.RunJobs();
+                        Assert.False(Directory.Exists(Path.Combine(guiVault.VaultDir, "live_session")), "Closing the app must auto-seal and shred live_session!");
+                    }
+                    finally
+                    {
+                        try { AppVaultEngine.ForceStopAndSealAppVault(guiVault.VaultId, stateDir); } catch { }
+                        try { guiLauncherWin.Close(); } catch { }
                     }
                 }
             }
@@ -3370,10 +3573,19 @@ public sealed class Pqc7ZipCrossPlatformTests
                     string? outIco = AppIconBadger.CreateBadgedAppVaultIcon(probeExe, null, Path.Combine(td, "ico_out"), distGuiExe);
                     Assert.NotNull(outIco);
                     Assert.True(File.Exists(outIco));
+                    Assert.StartsWith("app_vault_v3_badge_", Path.GetFileName(outIco!));
                     byte[] icoBytes = File.ReadAllBytes(outIco!);
                     Assert.Equal(0, icoBytes[0]);
                     Assert.Equal(1, icoBytes[2]); // ICO type = 1
-                    Assert.Equal(5, icoBytes[4]); // 5 PNG resolution layers (256, 64, 48, 32, 16)
+                    Assert.Equal(5, icoBytes[4]); // 5 resolution layers (256 PNG + 64, 48, 32, 16 standard 32-bit BMP DIB)
+
+                    // Every layer (including 32x32 and 48x48 standard BMP DIBs) MUST load cleanly in both Win32 and Avalonia WindowIcon!
+                    Assert.NotNull(AppIconBadger.TryExtractWin32IconBgra(outIco!, 0, 32));
+                    Assert.NotNull(AppIconBadger.TryExtractWin32IconBgra(outIco!, 0, 48));
+                    Assert.NotNull(AppIconBadger.TryExtractWin32IconBgra(outIco!, 0, 256));
+                    using var avaloniaIcoFs = File.OpenRead(outIco!);
+                    var loadedWinIcon = new Avalonia.Controls.WindowIcon(avaloniaIcoFs);
+                    Assert.NotNull(loadedWinIcon);
                 }
             }
 
@@ -3628,6 +3840,31 @@ public sealed class Pqc7ZipCrossPlatformTests
             HostSessionLockMonitor.SimulateLockSignalForTests("WorkstationLock");
             Dispatcher.UIThread.RunJobs();
             mw.Close();
+
+            // Regression check for multi-TB external USB HDDs: rendering the USB vault page on a populated USB drive
+            // and immediately closing MainWindow MUST never block the UI thread or hang on close!
+            string bigSimUsb = Path.Combine(td, "big_hdd_usb");
+            Directory.CreateDirectory(bigSimUsb);
+            for (int d = 0; d < 8; d++)
+            {
+                string sub = Path.Combine(bigSimUsb, $"folder_{d:D2}");
+                Directory.CreateDirectory(sub);
+                for (int f = 0; f < 40; f++)
+                    File.WriteAllBytes(Path.Combine(sub, $"item_{f:D3}.bin"), [1, 2, 3, 4]);
+            }
+            Assert.True(UsbVaultEngine.HasAnyLooseUnencryptedEntries([bigSimUsb]));
+            var bounded = UsbVaultEngine.InspectExistingLooseDriveDataBounded([bigSimUsb], maxFiles: 100, maxDurationMs: 5000);
+            Assert.Equal(100, bounded.FileCount);
+            Assert.True(bounded.IsTruncatedEstimate);
+
+            var swUi = Stopwatch.StartNew();
+            var mwUsb = new MainWindow(uiCfg, cfgPath);
+            mwUsb.ConfigureUsbStageForAudit([(bigSimUsb, "BACKUP_18TB_HDD", "99AA-BBCC", 18L * 1024 * 1024 * 1024 * 1024)]);
+            mwUsb.Show();
+            Dispatcher.UIThread.RunJobs();
+            mwUsb.Close();
+            swUi.Stop();
+            Assert.True(swUi.ElapsedMilliseconds < 2500, $"USB vault page render + close took too long: {swUi.ElapsedMilliseconds} ms");
         }
         finally
         {
@@ -3663,4 +3900,10 @@ public sealed class Pqc7ZipCrossPlatformTests
                     | (mac[offset + 3] & 0xFF);
         return (binCode % 1_000_000).ToString("D6");
     }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "IsIconic")]
+    private static extern bool Win32TestIsIconic(IntPtr hWnd);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "IsWindowVisible")]
+    private static extern bool Win32TestIsWindowVisible(IntPtr hWnd);
 }

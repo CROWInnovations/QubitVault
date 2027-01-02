@@ -31,6 +31,7 @@ public sealed class FortressAvaloniaApp : Application
     {
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
+            desktop.ShutdownMode = Avalonia.Controls.ShutdownMode.OnMainWindowClose;
             IReadOnlyList<string> targets = ShellTargetPaths.Count > 0
                 ? ShellTargetPaths
                 : (!string.IsNullOrEmpty(ShellTargetPath) ? [ShellTargetPath] : []);
@@ -80,11 +81,14 @@ public sealed class FortressAvaloniaApp : Application
 
 public static class Program
 {
-    public const string VersionString = "2.6.2";
-    public const string BannerLine = "QZip v2.6.2 (Qubit Vault · qz) · Post-Quantum 7-Zip, App Vault & Multi-USB Vault (CROW Innovations · https://crowinnovations.com)";
+    public const string VersionString = "2.6.3";
+    public const string BannerLine = "QZip v2.6.3 (Qubit Vault · qz) · Post-Quantum 7-Zip, App Vault & Multi-USB Vault (CROW Innovations · https://crowinnovations.com)";
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool AttachConsole(int dwProcessId);
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SetCurrentProcessExplicitAppUserModelID(string AppID);
 
     private static readonly string[] GuiActionFlags =
     [
@@ -173,6 +177,22 @@ public static class Program
                 return 1;
             }
             ParseGuiArgs(args);
+
+            // If a vaulted application shortcut ("QubitVault.exe" gui --app-vault "<vaultId>") is clicked while that
+            // application is ALREADY unlocked and running, immediately focus/restore the running app window (or wake it
+            // from the Windows System Tray) and exit 0 in < 25 ms — NEVER lock the running app or ask to unlock again!
+            if (FortressAvaloniaApp.LaunchMode == "app-vault-launch" &&
+                !string.IsNullOrWhiteSpace(FortressAvaloniaApp.TargetAppVaultId))
+            {
+                if (AppVaultEngine.TryFocusOrActivateAlreadyRunningAppVault(FortressAvaloniaApp.TargetAppVaultId))
+                    return 0;
+
+                if (OperatingSystem.IsWindows())
+                {
+                    try { _ = SetCurrentProcessExplicitAppUserModelID($"CROW.QZip.AppVault.{FortressAvaloniaApp.TargetAppVaultId}"); }
+                    catch { }
+                }
+            }
 
             // When a user highlights multiple folders/files in Windows Explorer (or a Linux file manager invoking '%f' once per item),
             // multiple processes spawn within milliseconds. Coalesce all N single-target invocations into ONE batch window
@@ -686,7 +706,7 @@ public static class Program
         // -----------------------------------------------------------------
         if (cmd == "usb-scan")
         {
-            var rep = UsbVaultEngine.ScanUsbStorage();
+            var rep = UsbVaultEngine.ScanUsbStorage(includeUnmountedDiskHints: true);
             Console.WriteLine(JsonSerializer.Serialize(rep, new JsonSerializerOptions { WriteIndented = true }));
             return 0;
         }

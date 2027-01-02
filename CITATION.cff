@@ -5,10 +5,10 @@ type: software
 authors:
   - name: "CROW Innovations"
     website: "https://crowinnovations.com"
-repository-code: "https://github.com/CROWInnovations/QubitVault"
+repository-code: "https://github.com/CROWInnovations/Qzip"
 url: "https://crowinnovations.com"
 license: Apache-2.0
-version: 2.6.2
+version: 2.6.3
 date-released: "2027-01-02"
 keywords:
   - post-quantum-cryptography

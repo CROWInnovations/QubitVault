@@ -421,6 +421,14 @@ public static class AppVaultEngine
                 : "";
 
             string shortcutOut = ResolveOutputShortcutPath(opts, cleanName, vaultDir);
+            string origFullExe = Path.GetFullPath(opts.ResolvedExecutablePath);
+
+            // Discover any companion Windows shortcuts (Desktop, OneDrive\Desktop, Pinned Taskbar, Start Menu)
+            // pointing to the same target executable so Taskbar & Start Menu icons stay 100% synchronized!
+            var companionShortcuts = (OperatingSystem.IsWindows() && string.IsNullOrEmpty(stateDirOverride))
+                ? DiscoverCompanionWindowsShortcutsForExe(origFullExe, cleanName, shortcutOut)
+                : [];
+            var companionJson = new JsonArray(companionShortcuts.Select(p => (JsonNode)p).ToArray());
 
             var meta = new JsonObject
             {
@@ -434,7 +442,7 @@ public static class AppVaultEngine
                 ["comb_salt_b64"] = CryptoEngine.B64E(combSalt),
                 ["signer_public"] = sigPub,
                 ["reseal_kem_public"] = resealPub.DeepClone(),
-                ["original_exe_path"] = Path.GetFullPath(opts.ResolvedExecutablePath),
+                ["original_exe_path"] = origFullExe,
                 ["exe_rel_in_program_dir"] = exeRelInProg,
                 ["launch_arguments"] = opts.LaunchArguments ?? "",
                 ["vaulted_program_dir"] = treesToVault.FirstOrDefault(t => t.Role == "program_dir").SourceDir ?? "",
@@ -442,6 +450,7 @@ public static class AppVaultEngine
                 ["vaulted_appdata_local"] = treesToVault.FirstOrDefault(t => t.Role == "appdata_local").SourceDir ?? "",
                 ["icon_path"] = savedIconPath,
                 ["shortcut_path"] = shortcutOut,
+                ["companion_shortcuts"] = companionJson,
                 ["auto_seal_on_lock"] = opts.AutoSealOnScreenLockOrSleep,
                 ["idle_autolock_minutes"] = Math.Max(0, opts.IdleAutoLockMinutes),
                 ["last_totp_counter"] = null,
@@ -463,8 +472,8 @@ public static class AppVaultEngine
                 ShredDirectoryTree3Pass(srcDir, $"3-pass shredding '{cleanName}' cleartext");
             }
 
-            // Write shortcut launcher (.lnk on Windows / .desktop on Linux) pointing to QubitVault --app-vault <vaultId>
-            WriteAppVaultShortcut(shortcutOut, vaultId, cleanName, savedIconPath);
+            // Write shortcut launcher (.lnk on Windows / .desktop on Linux) + synchronize companion Taskbar/Start Menu shortcuts!
+            WriteAppVaultShortcut(shortcutOut, vaultId, cleanName, savedIconPath, companionShortcuts);
 
             OperationProgressContext.Report(98, $"'{cleanName}' sealed inside PQC App Vault.");
             var summary = ListAppVaults(stateDirOverride).First(v => v.VaultId == vaultId);
@@ -475,6 +484,117 @@ public static class AppVaultEngine
             CryptoEngine.Zeroize(vaultDek);
             try { if (Directory.Exists(stagingPackRoot)) ShredDirectoryTree3Pass(stagingPackRoot); } catch { }
         }
+    }
+
+    /// <summary>
+    /// If <paramref name="vaultId"/> is ALREADY unlocked with one or more running processes, immediately brings its
+    /// existing window to the foreground (or triggers Electron/Chromium single-instance activation to pop it out of the
+    /// Windows System Tray!) and returns <c>true</c> — NEVER locking, killing, or re-prompting for credentials!
+    /// </summary>
+    public static bool TryFocusOrActivateAlreadyRunningAppVault(string vaultId, string? stateDirOverride = null)
+    {
+        if (string.IsNullOrWhiteSpace(vaultId))
+            return false;
+
+        string vaultDir = Path.Combine(GetAppVaultsRootDir(stateDirOverride), vaultId);
+        string metaPath = Path.Combine(vaultDir, "app_vault_meta.json");
+        string sessionDir = Path.Combine(vaultDir, "live_session");
+        if (!File.Exists(metaPath) || !Directory.Exists(sessionDir))
+            return false;
+        if (File.Exists(Path.Combine(sessionDir, ".unpacking_in_progress")))
+            return false;
+
+        JsonObject? meta;
+        try { meta = JsonNode.Parse(File.ReadAllText(metaPath))?.AsObject(); }
+        catch { return false; }
+        if (meta is null)
+            return false;
+
+        var running = FindRunningVaultProcesses(vaultDir, meta);
+        if (running.Count == 0)
+            return false;
+
+        if (OperatingSystem.IsWindows())
+        {
+            bool focusedWindow = false;
+            var pidSet = new HashSet<int>(running.Select(r => r.Pid));
+
+            foreach (var (pid, _, _) in running)
+            {
+                try
+                {
+                    using var p = Process.GetProcessById(pid);
+                    if (!p.HasExited && p.MainWindowHandle != IntPtr.Zero && IsRealFocusableAppWindow(p.MainWindowHandle))
+                    {
+                        FocusWin32WindowHandle(p.MainWindowHandle, pid);
+                        focusedWindow = true;
+                    }
+                }
+                catch { }
+            }
+
+            if (!focusedWindow)
+            {
+                // Check visible top-level non-tool windows belonging to any of the running vault PIDs
+                try
+                {
+                    EnumWindows((hWnd, _) =>
+                    {
+                        if (hWnd != IntPtr.Zero && IsRealFocusableAppWindow(hWnd))
+                        {
+                            GetWindowThreadProcessId(hWnd, out uint wPid);
+                            if (pidSet.Contains((int)wPid))
+                            {
+                                FocusWin32WindowHandle(hWnd, (int)wPid);
+                                focusedWindow = true;
+                            }
+                        }
+                        return true;
+                    }, IntPtr.Zero);
+                }
+                catch { }
+            }
+
+            if (!focusedWindow)
+            {
+                // Minimized to System Tray (MainWindowHandle == 0): for Electron/Chromium apps (Signal, Telegram, Discord,
+                // Slack, Obsidian), invoking the unpacked session executable triggers Electron's SingleInstanceLock wake
+                // callback so the running tray instance pops its window right to the front!
+                string origProg = meta["vaulted_program_dir"]?.GetValue<string>() ?? "";
+                string exeToRun = !string.IsNullOrEmpty(origProg)
+                    ? Path.Combine(sessionDir, "program_dir", meta["exe_rel_in_program_dir"]?.GetValue<string>() ?? "")
+                    : (meta["original_exe_path"]?.GetValue<string>() ?? "");
+                string exeDir = Path.GetDirectoryName(exeToRun) ?? "";
+                bool isSingleInstanceElectron = !string.IsNullOrEmpty(exeDir) &&
+                    (File.Exists(Path.Combine(exeDir, "resources", "app.asar")) ||
+                     File.Exists(Path.Combine(exeDir, "icudtl.dat")) ||
+                     File.Exists(Path.Combine(exeDir, "chrome_100_percent.pak")));
+
+                if (isSingleInstanceElectron && File.Exists(exeToRun))
+                {
+                    try
+                    {
+                        string sessTemp = Path.Combine(sessionDir, "_isolated_temp");
+                        Directory.CreateDirectory(sessTemp);
+                        var psi = new ProcessStartInfo(exeToRun)
+                        {
+                            WorkingDirectory = exeDir,
+                            UseShellExecute = false,
+                        };
+                        string extraArgs = meta["launch_arguments"]?.GetValue<string>() ?? "";
+                        if (!string.IsNullOrWhiteSpace(extraArgs))
+                            psi.Arguments = extraArgs;
+                        psi.Environment["TEMP"] = sessTemp;
+                        psi.Environment["TMP"] = sessTemp;
+                        psi.Environment["TMPDIR"] = sessTemp;
+                        Process.Start(psi);
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -504,8 +624,45 @@ public static class AppVaultEngine
         {
             if (Directory.Exists(sessionDir))
             {
-                // Preserve any unsaved changes from an orphaned/previous open session before re-unpacking!
-                using var prevRange = OperationProgressContext.PushSubRange(14, 34, "Saving previous open session");
+                // CRITICAL: If the vaulted app is ALREADY unlocked and running, NEVER kill or re-seal it!
+                // Focus/activate the running app and return its active session handle cleanly.
+                if (!File.Exists(Path.Combine(sessionDir, ".unpacking_in_progress")))
+                {
+                    var alreadyRunning = FindRunningVaultProcesses(vaultDir, meta);
+                    if (alreadyRunning.Count > 0)
+                    {
+                        if (launchProcess)
+                            TryFocusOrActivateAlreadyRunningAppVault(vaultId, stateDirOverride);
+
+                        string origRoamExisting = meta["vaulted_appdata_roaming"]?.GetValue<string>() ?? "";
+                        string origLocalExisting = meta["vaulted_appdata_local"]?.GetValue<string>() ?? "";
+                        string origProgExisting = meta["vaulted_program_dir"]?.GetValue<string>() ?? "";
+                        var existingLinks = new List<(string OriginalPath, string SessionSubfolder)>();
+                        if (!string.IsNullOrEmpty(origRoamExisting))
+                            existingLinks.Add((origRoamExisting, Path.Combine(sessionDir, "appdata_roaming")));
+                        if (!string.IsNullOrEmpty(origLocalExisting))
+                            existingLinks.Add((origLocalExisting, Path.Combine(sessionDir, "appdata_local")));
+
+                        string existingExe = !string.IsNullOrEmpty(origProgExisting)
+                            ? Path.Combine(sessionDir, "program_dir", meta["exe_rel_in_program_dir"]?.GetValue<string>() ?? "")
+                            : (meta["original_exe_path"]?.GetValue<string>() ?? alreadyRunning[0].ExecutablePath);
+
+                        OperationProgressContext.Report(100, $"'{appNameForProg}' is already unlocked & active.");
+                        return new AppVaultActiveSession(
+                            vaultId,
+                            appNameForProg,
+                            sessionDir,
+                            existingExe,
+                            alreadyRunning[0].Pid,
+                            IntPtr.Zero,
+                            existingLinks,
+                            meta["auto_seal_on_lock"]?.GetValue<bool>() ?? true,
+                            meta["idle_autolock_minutes"]?.GetValue<int>() ?? 0);
+                    }
+                }
+
+                // Only seal & clean up when 0 running processes remain (orphaned dead session from a crash/power loss)!
+                using var prevRange = OperationProgressContext.PushSubRange(14, 34, "Saving previous orphaned session");
                 ForceStopAndSealAppVault(vaultId, stateDirOverride);
             }
 
@@ -561,9 +718,9 @@ public static class AppVaultEngine
                 ? Path.Combine(sessionDir, "program_dir", meta["exe_rel_in_program_dir"]?.GetValue<string>() ?? "")
                 : (meta["original_exe_path"]?.GetValue<string>() ?? "");
 
-            // Auto-upgrade any pre-existing App Vault shortcut that uses an unbadged fallback or older v1 USB corner badge
+            // Auto-upgrade any pre-existing App Vault shortcut that uses an unbadged fallback or older v1/v2 badge
             string curIcon = meta["icon_path"]?.GetValue<string>() ?? "";
-            if (File.Exists(exeToRun) && (!File.Exists(curIcon) || !Path.GetFileName(curIcon).StartsWith("app_vault_v2_badge_", StringComparison.OrdinalIgnoreCase)))
+            if (File.Exists(exeToRun) && (!File.Exists(curIcon) || !Path.GetFileName(curIcon).StartsWith("app_vault_v3_badge_", StringComparison.OrdinalIgnoreCase)))
             {
                 string? upgradedBadge = AppIconBadger.CreateBadgedAppVaultIcon(exeToRun, null, vaultDir);
                 if (!string.IsNullOrEmpty(upgradedBadge) && File.Exists(upgradedBadge))
@@ -573,8 +730,12 @@ public static class AppVaultEngine
                         Path.Combine(vaultDir, "app_vault_meta.json"),
                         Encoding.UTF8.GetBytes(meta.ToJsonString(new JsonSerializerOptions { WriteIndented = true })));
                     string scPath = meta["shortcut_path"]?.GetValue<string>() ?? "";
+                    var comps = (meta["companion_shortcuts"] as JsonArray)?
+                        .Select(n => n?.GetValue<string>() ?? "")
+                        .Where(s => !string.IsNullOrWhiteSpace(s))
+                        .ToList();
                     if (!string.IsNullOrEmpty(scPath) && File.Exists(scPath))
-                        WriteAppVaultShortcut(scPath, vaultId, meta["app_name"]?.GetValue<string>() ?? vaultId, upgradedBadge);
+                        WriteAppVaultShortcut(scPath, vaultId, meta["app_name"]?.GetValue<string>() ?? vaultId, upgradedBadge, comps);
                 }
             }
 
@@ -876,14 +1037,35 @@ public static class AppVaultEngine
             string sc = meta["shortcut_path"]?.GetValue<string>() ?? "";
             string origExe = meta["original_exe_path"]?.GetValue<string>() ?? "";
             string origArgs = meta["launch_arguments"]?.GetValue<string>() ?? "";
-            if (!string.IsNullOrEmpty(sc) && File.Exists(sc))
+            var allShortcutsToRestore = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+            if (!string.IsNullOrWhiteSpace(sc))
+                allShortcutsToRestore.Add(sc);
+            if (meta["companion_shortcuts"] is JsonArray compArr)
             {
-                if (OperatingSystem.IsWindows() && File.Exists(origExe) && sc.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) && !IsSameOrSubPath(sc, vaultDir))
+                foreach (var node in compArr)
                 {
-                    WriteWindowsLnkShortcut(sc, origExe, origArgs, Path.GetDirectoryName(origExe) ?? "", origExe, $"Launch {appName}");
-                    try { SHChangeNotify(0x08000000, 0x0000, IntPtr.Zero, IntPtr.Zero); } catch { }
+                    string? cp = node?.GetValue<string>();
+                    if (!string.IsNullOrWhiteSpace(cp))
+                        allShortcutsToRestore.Add(cp);
                 }
-                else if (!OperatingSystem.IsWindows() && File.Exists(origExe) && sc.EndsWith(".desktop", StringComparison.OrdinalIgnoreCase) && !IsSameOrSubPath(sc, vaultDir))
+            }
+            if (OperatingSystem.IsWindows() && string.IsNullOrEmpty(stateDirOverride))
+            {
+                foreach (string extraLnk in DiscoverWindowsShortcutsPointingToVault(vaultId))
+                    allShortcutsToRestore.Add(extraLnk);
+            }
+
+            foreach (string scTarget in allShortcutsToRestore)
+            {
+                if (string.IsNullOrEmpty(scTarget) || !File.Exists(scTarget))
+                    continue;
+
+                if (OperatingSystem.IsWindows() && File.Exists(origExe) && scTarget.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) && !IsSameOrSubPath(scTarget, vaultDir))
+                {
+                    WriteWindowsLnkShortcut(scTarget, origExe, origArgs, Path.GetDirectoryName(origExe) ?? "", origExe, $"Launch {appName}");
+                    NotifyWindowsShellItemUpdated(scTarget);
+                }
+                else if (!OperatingSystem.IsWindows() && File.Exists(origExe) && scTarget.EndsWith(".desktop", StringComparison.OrdinalIgnoreCase) && !IsSameOrSubPath(scTarget, vaultDir))
                 {
                     string execCmd = string.IsNullOrWhiteSpace(origArgs) ? $"\"{origExe}\"" : $"\"{origExe}\" {origArgs}";
                     string desktopTxt =
@@ -893,18 +1075,22 @@ public static class AppVaultEngine
                         $"Exec={execCmd}\n" +
                         $"Icon={origExe}\n" +
                         "Terminal=false\n";
-                    CodecsAndVolumes.AtomicWrite(sc, Encoding.UTF8.GetBytes(desktopTxt));
+                    CodecsAndVolumes.AtomicWrite(scTarget, Encoding.UTF8.GetBytes(desktopTxt));
                     try
                     {
-                        File.SetUnixFileMode(sc,
+                        File.SetUnixFileMode(scTarget,
                             UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
                     }
                     catch { }
                 }
                 else
                 {
-                    try { File.Delete(sc); } catch { }
+                    try { File.Delete(scTarget); } catch { }
                 }
+            }
+            if (OperatingSystem.IsWindows())
+            {
+                try { SHChangeNotify(0x08000000, 0x3000, IntPtr.Zero, IntPtr.Zero); } catch { }
             }
 
             using (var shredVaultRange = OperationProgressContext.PushSubRange(87, 99))
@@ -924,20 +1110,39 @@ public static class AppVaultEngine
         }
     }
 
-    public static bool IsAppVaultSessionProcessAlive(AppVaultActiveSession session)
+    public static bool IsAppVaultSessionProcessAlive(AppVaultActiveSession session, string? stateDirOverride = null)
     {
         if (session.Win32JobHandle != IntPtr.Zero && OperatingSystem.IsWindows())
         {
-            if (TryGetWin32JobActiveProcessCount(session.Win32JobHandle, out uint activeCount))
-                return activeCount > 0;
+            if (TryGetWin32JobActiveProcessCount(session.Win32JobHandle, out uint activeCount) && activeCount > 0)
+                return true;
         }
-        if (session.PrimaryProcessId <= 0) return false;
+        if (session.PrimaryProcessId > 0)
+        {
+            try
+            {
+                using var p = Process.GetProcessById(session.PrimaryProcessId);
+                if (!p.HasExited)
+                    return true;
+            }
+            catch { }
+        }
+
+        // Fallback: check if any process inside live_session (e.g. respawned Electron/updater child) is still active
         try
         {
-            using var p = Process.GetProcessById(session.PrimaryProcessId);
-            return !p.HasExited;
+            string vaultDir = Path.Combine(GetAppVaultsRootDir(stateDirOverride), session.VaultId);
+            string metaPath = Path.Combine(vaultDir, "app_vault_meta.json");
+            if (File.Exists(metaPath) && Directory.Exists(session.SessionRootDir))
+            {
+                var meta = JsonNode.Parse(File.ReadAllText(metaPath))?.AsObject();
+                if (meta is not null && FindRunningVaultProcesses(vaultDir, meta).Count > 0)
+                    return true;
+            }
         }
-        catch { return false; }
+        catch { }
+
+        return false;
     }
 
     // =========================================================================
@@ -1741,20 +1946,157 @@ public static class AppVaultEngine
         return File.Exists(guiExe) ? guiExe : iconSpec;
     }
 
-    private static void WriteAppVaultShortcut(string shortcutOutPath, string vaultId, string cleanName, string iconPath)
+    private static void NotifyWindowsShellItemUpdated(string itemPath)
+    {
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(itemPath))
+            return;
+        IntPtr pPath = IntPtr.Zero;
+        try
+        {
+            try { File.SetLastWriteTimeUtc(itemPath, DateTime.UtcNow); } catch { }
+            pPath = Marshal.StringToHGlobalUni(Path.GetFullPath(itemPath));
+            // SHCNE_UPDATEITEM (0x00002000) | SHCNF_PATHW | SHCNF_FLUSHNOWAIT (0x3005)
+            SHChangeNotify(0x00002000, 0x3005, pPath, IntPtr.Zero);
+        }
+        catch { }
+        finally
+        {
+            if (pPath != IntPtr.Zero)
+                Marshal.FreeHGlobal(pPath);
+        }
+    }
+
+    private static IEnumerable<string> EnumerateUserWindowsShortcutSearchFolders()
+    {
+        string userProf = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        string[] roots =
+        [
+            Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+            !string.IsNullOrEmpty(userProf) ? Path.Combine(userProf, "Desktop") : "",
+            !string.IsNullOrEmpty(userProf) ? Path.Combine(userProf, "OneDrive", "Desktop") : "",
+            !string.IsNullOrEmpty(appData) ? Path.Combine(appData, "Microsoft", "Internet Explorer", "Quick Launch", "User Pinned", "TaskBar") : "",
+            Environment.GetFolderPath(Environment.SpecialFolder.Programs),
+        ];
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string r in roots)
+        {
+            if (string.IsNullOrWhiteSpace(r) || !Directory.Exists(r)) continue;
+            string full = Path.GetFullPath(r);
+            if (seen.Add(full))
+                yield return full;
+        }
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static List<string> DiscoverCompanionWindowsShortcutsForExe(string origFullExe, string cleanName, string primaryShortcutPath)
+    {
+        var matches = new List<string>();
+        string normPrimary = !string.IsNullOrWhiteSpace(primaryShortcutPath) ? Path.GetFullPath(primaryShortcutPath) : "";
+        string programsRoot = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
+
+        foreach (string dir in EnumerateUserWindowsShortcutSearchFolders())
+        {
+            try
+            {
+                var opt = string.Equals(dir, programsRoot, StringComparison.OrdinalIgnoreCase)
+                    ? new EnumerationOptions { RecurseSubdirectories = true, MaxRecursionDepth = 2, IgnoreInaccessible = true }
+                    : new EnumerationOptions { RecurseSubdirectories = false, IgnoreInaccessible = true };
+
+                foreach (string lnk in Directory.EnumerateFiles(dir, "*.lnk", opt))
+                {
+                    string fullLnk = Path.GetFullPath(lnk);
+                    if (string.Equals(fullLnk, normPrimary, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    var (targetExe, args) = ResolveWindowsLnkShortcut(fullLnk);
+                    bool pointsToSameExe = !string.IsNullOrWhiteSpace(targetExe) &&
+                        string.Equals(Path.GetFullPath(targetExe), origFullExe, StringComparison.OrdinalIgnoreCase);
+
+                    // Also heal any stale Taskbar/Desktop shortcut left pointing to a retired vault ID for the same app name
+                    bool pointsToRetiredSameAppVault = false;
+                    string? oldVid = MatchAppVaultArg(args);
+                    if (!pointsToSameExe && !string.IsNullOrEmpty(oldVid) &&
+                        string.Equals(Path.GetFileNameWithoutExtension(fullLnk), cleanName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        string oldVaultDir = Path.Combine(GetAppVaultsRootDir(), oldVid);
+                        if (!Directory.Exists(oldVaultDir))
+                            pointsToRetiredSameAppVault = true;
+                    }
+
+                    if (pointsToSameExe || pointsToRetiredSameAppVault)
+                        matches.Add(fullLnk);
+                }
+            }
+            catch { }
+        }
+        return matches;
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static List<string> DiscoverWindowsShortcutsPointingToVault(string vaultId)
+    {
+        var matches = new List<string>();
+        string programsRoot = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
+        foreach (string dir in EnumerateUserWindowsShortcutSearchFolders())
+        {
+            try
+            {
+                var opt = string.Equals(dir, programsRoot, StringComparison.OrdinalIgnoreCase)
+                    ? new EnumerationOptions { RecurseSubdirectories = true, MaxRecursionDepth = 2, IgnoreInaccessible = true }
+                    : new EnumerationOptions { RecurseSubdirectories = false, IgnoreInaccessible = true };
+
+                foreach (string lnk in Directory.EnumerateFiles(dir, "*.lnk", opt))
+                {
+                    string? vid = TryExtractVaultIdFromShortcut(lnk);
+                    if (!string.IsNullOrEmpty(vid) && string.Equals(vid, vaultId, StringComparison.OrdinalIgnoreCase))
+                        matches.Add(Path.GetFullPath(lnk));
+                }
+            }
+            catch { }
+        }
+        return matches;
+    }
+
+    private static void WriteAppVaultShortcut(
+        string shortcutOutPath,
+        string vaultId,
+        string cleanName,
+        string iconPath,
+        IReadOnlyList<string>? companionShortcuts = null)
     {
         var (guiExe, _, _) = ShellIntegration.ResolveAppBinaries();
         Directory.CreateDirectory(Path.GetDirectoryName(shortcutOutPath)!);
 
         if (OperatingSystem.IsWindows() && shortcutOutPath.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase))
         {
-            WriteWindowsLnkShortcut(
-                shortcutOutPath,
-                guiExe,
-                $"gui --app-vault \"{vaultId}\"",
-                Path.GetDirectoryName(guiExe) ?? "",
-                File.Exists(iconPath) ? iconPath : guiExe);
-            try { SHChangeNotify(0x08000000, 0x0000, IntPtr.Zero, IntPtr.Zero); } catch { }
+            string resolvedIcon = File.Exists(iconPath) ? iconPath : guiExe;
+            string workDir = Path.GetDirectoryName(guiExe) ?? "";
+            string launchArgs = $"gui --app-vault \"{vaultId}\"";
+
+            WriteWindowsLnkShortcut(shortcutOutPath, guiExe, launchArgs, workDir, resolvedIcon);
+            NotifyWindowsShellItemUpdated(shortcutOutPath);
+
+            if (companionShortcuts is not null)
+            {
+                foreach (string compLnk in companionShortcuts)
+                {
+                    try
+                    {
+                        if (!string.IsNullOrWhiteSpace(compLnk) &&
+                            compLnk.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) &&
+                            Directory.Exists(Path.GetDirectoryName(compLnk)))
+                        {
+                            WriteWindowsLnkShortcut(compLnk, guiExe, launchArgs, workDir, resolvedIcon);
+                            NotifyWindowsShellItemUpdated(compLnk);
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            try { SHChangeNotify(0x08000000, 0x3000, IntPtr.Zero, IntPtr.Zero); } catch { }
         }
         else
         {
@@ -1939,7 +2281,105 @@ public static class AppVaultEngine
         return (bytes, count);
     }
 
-    // Win32 Job Object bindings for multi-process Electron/Updater tracking
+    // Win32 window focus & Job Object bindings for multi-process Electron/Updater tracking
+    private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    private static extern bool BringWindowToTop(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+    [DllImport("user32.dll")]
+    private static extern bool AllowSetForegroundWindow(int dwProcessId);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    [DllImport("user32.dll")]
+    private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowRect(IntPtr hWnd, out WIN32_RECT lpRect);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WIN32_RECT
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    private static bool IsRealFocusableAppWindow(IntPtr hWnd)
+    {
+        if (hWnd == IntPtr.Zero || !IsWindowVisible(hWnd))
+            return false;
+        const int GWL_EXSTYLE = -20;
+        const int WS_EX_TOOLWINDOW = 0x00000080;
+        if ((GetWindowLong(hWnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0)
+            return false;
+        if (IsIconic(hWnd))
+            return true;
+        if (!GetWindowRect(hWnd, out var rc))
+            return false;
+        return (rc.Right - rc.Left) >= 80 && (rc.Bottom - rc.Top) >= 50;
+    }
+
+    private static void FocusWin32WindowHandle(IntPtr hWnd, int pid)
+    {
+        uint curTid = 0, fgTid = 0, targetTid = 0;
+        bool attachedFg = false, attachedTarget = false;
+        try
+        {
+            const int SW_SHOW = 5;
+            const int SW_RESTORE = 9;
+            _ = AllowSetForegroundWindow(pid);
+
+            curTid = GetCurrentThreadId();
+            IntPtr fgHwnd = GetForegroundWindow();
+            if (fgHwnd != IntPtr.Zero)
+                fgTid = GetWindowThreadProcessId(fgHwnd, out _);
+            targetTid = GetWindowThreadProcessId(hWnd, out _);
+
+            if (fgTid != 0 && fgTid != curTid)
+                attachedFg = AttachThreadInput(curTid, fgTid, true);
+            if (targetTid != 0 && targetTid != curTid && targetTid != fgTid)
+                attachedTarget = AttachThreadInput(curTid, targetTid, true);
+
+            _ = ShowWindow(hWnd, IsIconic(hWnd) ? SW_RESTORE : SW_SHOW);
+            _ = BringWindowToTop(hWnd);
+            _ = SetForegroundWindow(hWnd);
+        }
+        catch { }
+        finally
+        {
+            try { if (attachedTarget) AttachThreadInput(curTid, targetTid, false); } catch { }
+            try { if (attachedFg) AttachThreadInput(curTid, fgTid, false); } catch { }
+        }
+    }
+
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string? lpName);
 

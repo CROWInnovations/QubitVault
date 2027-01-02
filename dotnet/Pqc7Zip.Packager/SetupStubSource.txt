@@ -20,13 +20,13 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("QZip · QUBIT VAULT")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 CROW Innovations. Original 7-Zip attribution: Igor Pavlov (Apache-2.0).")]
 [assembly: AssemblyTrademark("QZip / QUBIT VAULT")]
-[assembly: AssemblyVersion("2.6.2.0")]
-[assembly: AssemblyFileVersion("2.6.2.0")]
-[assembly: AssemblyInformationalVersion("2.6.2")]
+[assembly: AssemblyVersion("2.6.3.0")]
+[assembly: AssemblyFileVersion("2.6.3.0")]
+[assembly: AssemblyInformationalVersion("2.6.3")]
 
 internal static class QubitVaultSetupProgram
 {
-    internal const string AppVersion = "2.6.2";
+    internal const string AppVersion = "2.6.3";
     private const string MagicFooterV3 = "QVSETUP3";
     private const int FooterSizeV3 = 64; // [8B zipLen] + [48B SHA-384] + [8B "QVSETUP3"]
     internal const string UninstallRegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\QubitVault";
@@ -655,13 +655,38 @@ internal static class QubitVaultSetupProgram
         }
     }
 
-    private static int StopRunningInstancesInDirectory(string fullDir)
+    private static HashSet<int> GetActiveAppVaultShieldPids()
+    {
+        var pids = new HashSet<int>();
+        try
+        {
+            string vaultsRoot = Path.Combine(DefaultUserDataAndKeyringDir(), "AppVaults");
+            if (Directory.Exists(vaultsRoot))
+            {
+                foreach (string vDir in Directory.GetDirectories(vaultsRoot))
+                {
+                    string pidFile = Path.Combine(vDir, "live_session", ".shield_pid");
+                    if (File.Exists(pidFile))
+                    {
+                        int parsed;
+                        if (int.TryParse(File.ReadAllText(pidFile).Trim(), out parsed) && parsed > 4)
+                            pids.Add(parsed);
+                    }
+                }
+            }
+        }
+        catch { }
+        return pids;
+    }
+
+    private static int StopRunningInstancesInDirectory(string fullDir, bool preserveActiveAppVaultShields = false)
     {
         if (string.IsNullOrWhiteSpace(fullDir) || !Directory.Exists(fullDir))
             return 0;
 
         int stopped = 0;
         int myPid = Process.GetCurrentProcess().Id;
+        HashSet<int> protectedShieldPids = preserveActiveAppVaultShields ? GetActiveAppVaultShieldPids() : new HashSet<int>();
         string normDir = NormalizeInstallDir(fullDir);
         string prefix = normDir + Path.DirectorySeparatorChar;
         foreach (string pName in new[] { "QubitVault", "qz" })
@@ -670,7 +695,7 @@ internal static class QubitVaultSetupProgram
             {
                 try
                 {
-                    if (p.Id == myPid) continue;
+                    if (p.Id == myPid || protectedShieldPids.Contains(p.Id)) continue;
                     string mod = TryGetProcessExecutablePath(p);
                     if (!string.IsNullOrEmpty(mod) &&
                         (mod.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ||
@@ -778,6 +803,9 @@ internal static class QubitVaultSetupProgram
                     try { Registry.LocalMachine.DeleteSubKeyTree(UninstallRegKey, false); } catch { }
                     string[] sysLinks = new string[]
                     {
+                        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms), "QZip.lnk"),
+                        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms), "Uninstall QZip.lnk"),
+                        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory), "QZip.lnk"),
                         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms), "QUBIT VAULT (QZip).lnk"),
                         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms), "Uninstall QUBIT VAULT.lnk"),
                         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory), "QUBIT VAULT (QZip).lnk"),
@@ -794,6 +822,9 @@ internal static class QubitVaultSetupProgram
                 try { Registry.CurrentUser.DeleteSubKeyTree(UninstallRegKey, false); } catch { }
                 string[] usrLinks = new string[]
                 {
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "QZip.lnk"),
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Uninstall QZip.lnk"),
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "QZip.lnk"),
                     Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "QUBIT VAULT (QZip).lnk"),
                     Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Uninstall QUBIT VAULT.lnk"),
                     Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "QUBIT VAULT (QZip).lnk"),
@@ -960,10 +991,10 @@ internal static class QubitVaultSetupProgram
 
             Directory.CreateDirectory(fullDir);
             PurgeRetiredArtifactsInDirectory(fullDir);
-            ReportStep(onProgress, 26, "Stopping any running QUBIT VAULT background instances...");
-            int stopped = StopRunningInstancesInDirectory(fullDir);
+            ReportStep(onProgress, 26, "Stopping idle QZip background instances (preserving active unlocked App Vaults)...");
+            int stopped = StopRunningInstancesInDirectory(fullDir, preserveActiveAppVaultShields: true);
             if (stopped > 0)
-                actions.Add("Stopped " + stopped + " running QUBIT VAULT process(es) for clean upgrade");
+                actions.Add("Stopped " + stopped + " idle QZip process(es) for clean upgrade");
 
             // Retire ALL stale installations in other folders / opposite scope so Windows Explorer HKCR, Start Menu,
             // Desktop shortcuts, Startup Run watchers, and PATH NEVER launch an older copy again!
@@ -1165,7 +1196,7 @@ internal static class QubitVaultSetupProgram
                 string scopeArg = systemScope ? " --system" : " --user";
                 using (var uk = hive.CreateSubKey(UninstallRegKey))
                 {
-                    uk.SetValue("DisplayName", "QUBIT VAULT (QZip Post-Quantum 7-Zip & Multi-USB Vault)");
+                    uk.SetValue("DisplayName", "QZip (Qubit Vault Post-Quantum 7-Zip, App Vault & Multi-USB Vault)");
                     uk.SetValue("DisplayVersion", AppVersion);
                     uk.SetValue("Publisher", "CROW Innovations (https://crowinnovations.com)");
                     uk.SetValue("InstallLocation", fullDir);
@@ -1174,8 +1205,8 @@ internal static class QubitVaultSetupProgram
                     uk.SetValue("DisplayIcon", mainExe + ",0");
                     uk.SetValue("EstimatedSize", 207500, RegistryValueKind.DWord);
                     uk.SetValue("URLInfoAbout", "https://crowinnovations.com");
-                    uk.SetValue("HelpLink", "https://github.com/CROWInnovations/QubitVault");
-                    uk.SetValue("URLUpdateInfo", "https://github.com/CROWInnovations/QubitVault/releases");
+                    uk.SetValue("HelpLink", "https://github.com/CROWInnovations/Qzip");
+                    uk.SetValue("URLUpdateInfo", "https://github.com/CROWInnovations/Qzip/releases");
                     uk.SetValue("Comments", "Post-Quantum Cryptography 7-Zip (.qz) & Multi-USB Quantum RAID-0 Vault");
                     uk.SetValue("UninstallString", QuoteArg(regUninstTarget) + " --uninstall" + scopeArg + " --install-dir " + QuoteArg(fullDir));
                     uk.SetValue("QuietUninstallString", QuoteArg(regUninstTarget) + " --uninstall --silent" + scopeArg + " --install-dir " + QuoteArg(fullDir));
@@ -1190,20 +1221,32 @@ internal static class QubitVaultSetupProgram
                 ReportStep(onProgress, 96, "Creating Start Menu and Desktop shortcuts...");
                 string progs = Environment.GetFolderPath(systemScope ? Environment.SpecialFolder.CommonPrograms : Environment.SpecialFolder.Programs);
                 string desk = Environment.GetFolderPath(systemScope ? Environment.SpecialFolder.CommonDesktopDirectory : Environment.SpecialFolder.DesktopDirectory);
-                bool s1 = CreateShortcut(
+
+                // Clean up legacy old-named shortcuts so "QUBIT VAULT (QZip).lnk" never reappears on upgrades!
+                foreach (string legacyLnk in new string[]
+                {
                     Path.Combine(progs, "QUBIT VAULT (QZip).lnk"),
-                    mainExe, fullDir, mainExe, "QUBIT VAULT · QZip Post-Quantum 7-Zip & Multi-USB Vault");
+                    Path.Combine(progs, "Uninstall QUBIT VAULT.lnk"),
+                    Path.Combine(desk, "QUBIT VAULT (QZip).lnk"),
+                })
+                {
+                    try { if (File.Exists(legacyLnk)) File.Delete(legacyLnk); } catch { }
+                }
+
+                bool s1 = CreateShortcut(
+                    Path.Combine(progs, "QZip.lnk"),
+                    mainExe, fullDir, mainExe, "QZip · Your Personal Qubit Vault (Post-Quantum 7-Zip & App/USB Vault)");
                 if (File.Exists(uninstallerPath))
                 {
                     CreateShortcut(
-                        Path.Combine(progs, "Uninstall QUBIT VAULT.lnk"),
-                        uninstallerPath, fullDir, uninstallerPath, "Uninstall QUBIT VAULT (QZip)");
+                        Path.Combine(progs, "Uninstall QZip.lnk"),
+                        uninstallerPath, fullDir, uninstallerPath, "Uninstall QZip (Qubit Vault)");
                 }
                 bool s2 = CreateShortcut(
-                    Path.Combine(desk, "QUBIT VAULT (QZip).lnk"),
-                    mainExe, fullDir, mainExe, "QUBIT VAULT · QZip Post-Quantum 7-Zip & Multi-USB Vault");
+                    Path.Combine(desk, "QZip.lnk"),
+                    mainExe, fullDir, mainExe, "QZip · Your Personal Qubit Vault (Post-Quantum 7-Zip & App/USB Vault)");
                 if (s1 || s2)
-                    actions.Add("Created Start Menu & Desktop shortcuts (including Uninstall QUBIT VAULT)");
+                    actions.Add("Created Start Menu & Desktop shortcuts (QZip & Uninstall QZip)");
             }
 
             if (startWatcher && File.Exists(mainExe))
@@ -1336,9 +1379,15 @@ internal static class QubitVaultSetupProgram
                 int scRemoved = 0;
                 string[] shortcutPaths = new string[]
                 {
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "QZip.lnk"),
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Uninstall QZip.lnk"),
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "QZip.lnk"),
                     Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "QUBIT VAULT (QZip).lnk"),
                     Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Uninstall QUBIT VAULT.lnk"),
                     Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "QUBIT VAULT (QZip).lnk"),
+                    systemScope && IsAdministrator() ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms), "QZip.lnk") : "",
+                    systemScope && IsAdministrator() ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms), "Uninstall QZip.lnk") : "",
+                    systemScope && IsAdministrator() ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory), "QZip.lnk") : "",
                     systemScope && IsAdministrator() ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms), "QUBIT VAULT (QZip).lnk") : "",
                     systemScope && IsAdministrator() ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms), "Uninstall QUBIT VAULT.lnk") : "",
                     systemScope && IsAdministrator() ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory), "QUBIT VAULT (QZip).lnk") : "",
