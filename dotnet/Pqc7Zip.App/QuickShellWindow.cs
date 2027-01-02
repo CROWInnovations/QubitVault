@@ -153,17 +153,38 @@ public sealed class QuickShellWindow : Window
                 else
                 {
                     panel.Children.Add(Field("Directory / Drive", Txt(_targetPath, 12, FontWeight.SemiBold, _preset.TxtPrimary, mono: true, wrap: true)));
-                    var waitTxt = Txt("Streaming BLAKE3-256 & SHA-384 across directory/drive on background thread…", 12, FontWeight.SemiBold, _preset.TxtSecondary);
-                    panel.Children.Add(waitTxt);
+                    var (progTrack, progFill) = MakeInlineProgressBar();
+                    progTrack.IsVisible = true;
+                    SetInlineProgress(progFill, 3, _preset.BtnBg);
+                    var st = MakeStatus();
+                    SetStatus(st, "2% — Scanning & streaming BLAKE3-256 + SHA-384 digests…", false, singleLineFixed: true);
+                    var cts = new CancellationTokenSource();
+                    var cancelBtn = MakeBtn("Cancel Operation", primary: false);
+                    cancelBtn.Click += (_, _) => { cancelBtn.IsEnabled = false; cancelBtn.Content = "Cancelling…"; try { cts.Cancel(); } catch { } };
+                    Closing += (_, _) => { try { cts.Cancel(); } catch { } };
+                    panel.Children.Add(progTrack);
+                    panel.Children.Add(st);
+                    panel.Children.Add(BtnRow(cancelBtn));
+
                     _ = Task.Run(() =>
                     {
+                        using var scope = OperationProgressContext.PushScope((pct, msg) =>
+                            Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+                            {
+                                SetInlineProgress(progFill, pct, _preset.BtnBg);
+                                if (!string.IsNullOrWhiteSpace(msg)) SetStatus(st, $"{pct}% — {msg}", false, singleLineFixed: true);
+                            }), cts.Token);
+
                         var allFiles = Directory.EnumerateFiles(_targetPath, "*", CodecsAndVolumes.SafeRecursiveEnumOpts)
                             .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
                             .ToList();
                         long totalBytes = 0;
                         var manifestSb = new StringBuilder();
-                        foreach (string f in allFiles)
+                        for (int i = 0; i < allFiles.Count; i++)
                         {
+                            OperationProgressContext.ThrowIfCancellationRequested();
+                            string f = allFiles[i];
+                            using var itemRange = OperationProgressContext.PushScaledSubRange(i, allFiles.Count, Path.GetFileName(f));
                             var rep = CodecsAndVolumes.ComputeFileChecksums(f);
                             totalBytes += rep.SizeBytes;
                             string rel = Path.GetRelativePath(_targetPath, f).Replace('\\', '/');
@@ -173,16 +194,29 @@ public sealed class QuickShellWindow : Window
                         var dual = CryptoEngine.ComputeDualDigest(manifestBytes);
                         string dirSha256 = Convert.ToHexStringLower(SHA256.HashData(manifestBytes));
                         return (allFiles.Count, totalBytes, dual.Blake3, dual.Sha384, dirSha256);
-                    }).ContinueWith(t =>
+                    }, cts.Token).ContinueWith(t =>
                     {
                         Avalonia.Threading.Dispatcher.UIThread.Post(() =>
                         {
                             panel.Children.Clear();
+                            if (t.IsCanceled || t.Exception?.GetBaseException() is OperationCanceledException)
+                            {
+                                var cst = MakeStatus();
+                                SetStatus(cst, "⏹ Checksum scan cancelled cleanly.", false);
+                                var closeBtn = MakeBtn("Close", primary: true);
+                                closeBtn.Click += (_, _) => Close();
+                                panel.Children.Add(cst);
+                                panel.Children.Add(BtnRow(closeBtn));
+                                return;
+                            }
                             if (t.IsFaulted)
                             {
-                                var st = MakeStatus();
-                                SetStatus(st, t.Exception?.GetBaseException().Message ?? "Hash error", true);
-                                panel.Children.Add(st);
+                                var est = MakeStatus();
+                                SetStatus(est, t.Exception?.GetBaseException().Message ?? "Hash error", true);
+                                var closeBtn = MakeBtn("Close", primary: true);
+                                closeBtn.Click += (_, _) => Close();
+                                panel.Children.Add(est);
+                                panel.Children.Add(BtnRow(closeBtn));
                                 return;
                             }
                             var (fileCount, totalBytes, dirBlake3, dirSha384, dirSha256) = t.Result;
@@ -202,17 +236,51 @@ public sealed class QuickShellWindow : Window
                 else
                 {
                     panel.Children.Add(Field("File", Txt(Path.GetFileName(_targetPath), 13, FontWeight.Bold, _preset.TxtPrimary)));
-                    panel.Children.Add(Txt($"Streaming 64-bit digests for {fLen:N0} bytes on background thread…", 12, FontWeight.SemiBold, _preset.TxtSecondary));
-                    _ = Task.Run(() => CodecsAndVolumes.ComputeFileChecksums(_targetPath)).ContinueWith(t =>
+                    var (progTrack, progFill) = MakeInlineProgressBar();
+                    progTrack.IsVisible = true;
+                    SetInlineProgress(progFill, 3, _preset.BtnBg);
+                    var st = MakeStatus();
+                    SetStatus(st, $"2% — Streaming 64-bit digests for {fLen / 1048576.0:F1} MB…", false, singleLineFixed: true);
+                    var cts = new CancellationTokenSource();
+                    var cancelBtn = MakeBtn("Cancel Operation", primary: false);
+                    cancelBtn.Click += (_, _) => { cancelBtn.IsEnabled = false; cancelBtn.Content = "Cancelling…"; try { cts.Cancel(); } catch { } };
+                    Closing += (_, _) => { try { cts.Cancel(); } catch { } };
+                    panel.Children.Add(progTrack);
+                    panel.Children.Add(st);
+                    panel.Children.Add(BtnRow(cancelBtn));
+
+                    _ = Task.Run(() =>
+                    {
+                        using var scope = OperationProgressContext.PushScope((pct, msg) =>
+                            Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+                            {
+                                SetInlineProgress(progFill, pct, _preset.BtnBg);
+                                if (!string.IsNullOrWhiteSpace(msg)) SetStatus(st, $"{pct}% — {msg}", false, singleLineFixed: true);
+                            }), cts.Token);
+                        return CodecsAndVolumes.ComputeFileChecksums(_targetPath);
+                    }, cts.Token).ContinueWith(t =>
                     {
                         Avalonia.Threading.Dispatcher.UIThread.Post(() =>
                         {
                             panel.Children.Clear();
+                            if (t.IsCanceled || t.Exception?.GetBaseException() is OperationCanceledException)
+                            {
+                                var cst = MakeStatus();
+                                SetStatus(cst, "⏹ Checksum cancelled cleanly.", false);
+                                var closeBtn = MakeBtn("Close", primary: true);
+                                closeBtn.Click += (_, _) => Close();
+                                panel.Children.Add(cst);
+                                panel.Children.Add(BtnRow(closeBtn));
+                                return;
+                            }
                             if (t.IsFaulted)
                             {
-                                var st = MakeStatus();
-                                SetStatus(st, t.Exception?.GetBaseException().Message ?? "Hash error", true);
-                                panel.Children.Add(st);
+                                var est = MakeStatus();
+                                SetStatus(est, t.Exception?.GetBaseException().Message ?? "Hash error", true);
+                                var closeBtn = MakeBtn("Close", primary: true);
+                                closeBtn.Click += (_, _) => Close();
+                                panel.Children.Add(est);
+                                panel.Children.Add(BtnRow(closeBtn));
                                 return;
                             }
                             AppendFileHashRows(panel, t.Result);

@@ -2,6 +2,13 @@
 
 All notable changes to **QZip (`QUBIT VAULT` · `qz`)** are documented in this file.
 
+## [2.6.1] - 2027-01-02
+### Improved & Hardened
+- **Universal Live `0%–100%` Streaming Progress Bars Across Every Long Operation (`AppVaultLauncherWindow.cs`, `AppVaultEngine.cs`, `QuickShellWindow.cs`, `VaultLoginWindow.cs`, `StepDialogs.cs`, `MainWindow.cs`, `CryptoEngine.cs`)**:
+  - **App Vault Shortcut Popup & Active Shield Progress Bars (`AppVaultLauncherWindow.cs`)**: Added an instant live `0%–100%` progress bar, percentage + elapsed timer, fixed single-line `CompactStageMiddle` file/byte readout, and cooperative **`Cancel Operation`** button directly onto the shortcut popup for **`Unlock & Launch`**, **`Unvault & Restore`**, **`Force Stop & Seal`**, and **Auto-Sealing on App Exit / `Win + L`**—so unsealing, restoring, or 3-pass shredding large apps like Signal never appears frozen.
+  - **Byte-Accurate Streaming Copy & 3-Pass Shred Telemetry (`AppVaultEngine.cs`, `OperationProgressContext.PushSubRange`)**: Upgraded `CopyDirectoryRecursive` and `ShredDirectoryTree3Pass` to stream real-time `(MB / MB)` and `(Pass 1..3 / 3)` byte percentages mapped smoothly across monotonic `[0% .. 100%]` sub-ranges during vault creation, unlock, re-seal, force-stop, and unvaulting.
+  - **Large File/Drive Right-Click Hash Popup, 3D USB Gate Extraction & Large Folder Drag-and-Drop Scans**: Added live `0%–100%` progress bars + **`Cancel Operation`** to `> 64 MB` file and multi-GB directory right-click **`Compute PQC Hash`** popups (`QuickShellWindow.cs`), wired streaming `0%–100%` progress to 3D USB Gate keyslot derivation & decryption (`VaultLoginWindow.cs`), and added auto-closing `> 380 ms` slow-scan progress dialogs with **`Cancel Operation`** for multi-hundred-GB directory selections, drag-and-drop scans, and app shortcut inspections (`StepDialogs.RunAutoClosingProgressIfSlowAsync` / `MainWindow.cs`).
+
 ## [2.6.0] - 2027-01-02
 ### Added, Rebranded & Hardened
 - **`QZip | QUBIT VAULT` Primary Brand Lockup (`Assets/*`, `docs/images/*`, `MainWindow.cs`, `AboutWindow.cs`, `ShellIntegration.cs`, `SetupStubSource.txt`)**:

@@ -52,7 +52,7 @@ public sealed class AppVaultLauncherWindow : Window
         HostSessionLockMonitor.SessionLockedOrSuspending += _lockHandler;
 
         Icon = BrandAssets.GetWindowIcon();
-        Width = 495;
+        Width = 530;
         SizeToContent = SizeToContent.Height;
         CanResize = false;
         ShowInTaskbar = true;
@@ -152,12 +152,14 @@ public sealed class AppVaultLauncherWindow : Window
             Margin = new Thickness(0, 2),
         });
 
+        var formBody = new StackPanel { Spacing = 10 };
+
         TextBox? pwBox = null;
         if (needPw)
         {
-            root.Children.Add(Txt("App Vault Passphrase", 12.5, FontWeight.Medium, _preset.TxtPrimary));
+            formBody.Children.Add(Txt("App Vault Passphrase", 12.5, FontWeight.Medium, _preset.TxtPrimary));
             pwBox = MakeInput("Enter passphrase…", password: true);
-            root.Children.Add(pwBox);
+            formBody.Children.Add(pwBox);
         }
 
         TextBox? totpBox = null;
@@ -166,22 +168,90 @@ public sealed class AppVaultLauncherWindow : Window
             string totpLabel = mode == AppVaultAuthMode.TotpOnlyTpm
                 ? "6-Digit Phone Authenticator Code (Hardware-TPM Bound)"
                 : "6-Digit Phone Authenticator Code (2FA)";
-            root.Children.Add(Txt(totpLabel, 12.5, FontWeight.Medium, _preset.TxtPrimary));
+            formBody.Children.Add(Txt(totpLabel, 12.5, FontWeight.Medium, _preset.TxtPrimary));
             totpBox = MakeInput("000000", mono: true);
             totpBox.MaxLength = 8;
-            root.Children.Add(totpBox);
+            formBody.Children.Add(totpBox);
         }
 
         if (needHello)
         {
-            root.Children.Add(Txt(
+            formBody.Children.Add(Txt(
                 "Windows Hello / Windows Security will prompt to verify your PIN or biometric and unseal this PC's TPM PQC key.",
                 12.5, FontWeight.Normal, _preset.TxtSecondary, wrap: true));
         }
 
         var errTxt = Txt("", 12.5, FontWeight.SemiBold, "#DC2626", wrap: true);
         errTxt.IsVisible = false;
-        root.Children.Add(errTxt);
+        formBody.Children.Add(errTxt);
+
+        // Live 0–100% Streaming Progress Section (shown immediately on Unlock, Unvault, or Force Stop & Seal!)
+        const double barWidth = 480.0;
+        var progHeadTxt = Txt("Working…", 14, FontWeight.Bold, _preset.TxtPrimary);
+        var progPctTxt = new TextBlock
+        {
+            Text = "2%  ·  0.0s",
+            FontSize = 12.5,
+            FontWeight = FontWeight.Bold,
+            Foreground = ThemeManager.Brush(_preset.IsLight ? "#5326BA" : "#C4B5FD"),
+            FontFamily = new FontFamily("Consolas, JetBrains Mono, monospace"),
+            HorizontalAlignment = HorizontalAlignment.Right,
+        };
+        var progTopGrid = new SpacedGrid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 8 };
+        progTopGrid.Children.Add(progHeadTxt);
+        Grid.SetColumn(progPctTxt, 1);
+        progTopGrid.Children.Add(progPctTxt);
+
+        var progFill = new Border
+        {
+            Height = 13,
+            Width = 14,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            CornerRadius = new CornerRadius(5),
+            Background = ThemeManager.Brush(_preset.BtnBg, _settings.ButtonBrightness),
+        };
+        var progTrack = new Border
+        {
+            Height = 15,
+            Width = barWidth + 2,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            CornerRadius = new CornerRadius(6),
+            Background = ThemeManager.Brush(_preset.InputBg),
+            BorderBrush = ThemeManager.Brush(_preset.BorderStrong),
+            BorderThickness = new Thickness(1),
+            ClipToBounds = true,
+            Child = progFill,
+        };
+        var progStageTxt = new TextBlock
+        {
+            Text = "Preparing PQC container…",
+            Height = 20,
+            MaxLines = 1,
+            FontSize = 12.5,
+            FontWeight = FontWeight.Medium,
+            Foreground = ThemeManager.Brush(_preset.TxtSecondary),
+            TextWrapping = TextWrapping.NoWrap,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        };
+        var progCancelBtn = MakeBtn("Cancel Operation", danger: true);
+        progCancelBtn.Height = 36;
+        CancellationTokenSource? activeOpCts = null;
+        progCancelBtn.Click += (_, _) =>
+        {
+            if (activeOpCts is not null && !activeOpCts.IsCancellationRequested)
+            {
+                progCancelBtn.IsEnabled = false;
+                progCancelBtn.Content = "Cancelling Safely…";
+                try { activeOpCts.Cancel(); } catch { }
+            }
+        };
+
+        var progSection = new StackPanel
+        {
+            Spacing = 8,
+            IsVisible = false,
+            Children = { progTopGrid, progTrack, progStageTxt, progCancelBtn },
+        };
 
         string btnLabel = _startInUnvaultMode
             ? (needHello ? $"Verify Windows Hello & Unvault {_summary.AppName}" : $"Unvault & Restore {_summary.AppName}")
@@ -213,6 +283,75 @@ public sealed class AppVaultLauncherWindow : Window
                 unvaultSecondaryBtn.IsEnabled = enabled;
             if (forceStopBtn is not null)
                 forceStopBtn.IsEnabled = enabled;
+        }
+
+        async Task<(bool Ok, T? Result, Exception? Err)> RunWithInlineProgressAsync<T>(
+            string headerLabel,
+            bool allowCancel,
+            Func<Task<T>> work)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            int curPct = 2;
+            long lastPostMs = 0;
+            using var cts = new CancellationTokenSource();
+            activeOpCts = allowCancel ? cts : null;
+
+            formBody.IsVisible = false;
+            progSection.IsVisible = true;
+            progHeadTxt.Text = headerLabel;
+            progFill.Width = Math.Max(12.0, barWidth * 0.03);
+            progFill.Background = ThemeManager.Brush(_preset.BtnBg, _settings.ButtonBrightness);
+            progPctTxt.Text = "2%  ·  0.0s";
+            progStageTxt.Text = "Starting…";
+            progCancelBtn.IsVisible = allowCancel;
+            progCancelBtn.IsEnabled = allowCancel;
+            progCancelBtn.Content = "Cancel Operation";
+
+            var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
+            timer.Tick += (_, _) =>
+            {
+                progPctTxt.Text = cts.IsCancellationRequested
+                    ? $"CANCELLING  ·  {sw.Elapsed.TotalSeconds:F1}s"
+                    : $"{curPct}%  ·  {sw.Elapsed.TotalSeconds:F1}s";
+            };
+            timer.Start();
+
+            try
+            {
+                using var scope = OperationProgressContext.PushScope((pct, msg) =>
+                {
+                    long now = sw.ElapsedMilliseconds;
+                    if (pct < 99 && now - Interlocked.Read(ref lastPostMs) < 30)
+                        return;
+                    Interlocked.Exchange(ref lastPostMs, now);
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        curPct = Math.Clamp(Math.Max(curPct, pct), 2, 99);
+                        progFill.Width = Math.Max(12.0, (barWidth * curPct) / 100.0);
+                        progPctTxt.Text = $"{curPct}%  ·  {sw.Elapsed.TotalSeconds:F1}s";
+                        if (!string.IsNullOrWhiteSpace(msg))
+                            progStageTxt.Text = StepDialogs.CompactStageMiddle(msg, 66);
+                    });
+                }, allowCancel ? cts.Token : CancellationToken.None);
+
+                T val = await work();
+                progFill.Width = barWidth;
+                progFill.Background = ThemeManager.Brush("#10B981");
+                progPctTxt.Text = $"100%  ·  {sw.Elapsed.TotalSeconds:F1}s";
+                progStageTxt.Text = "✓ 100% Complete.";
+                return (true, val, null);
+            }
+            catch (Exception ex)
+            {
+                formBody.IsVisible = true;
+                progSection.IsVisible = false;
+                return (false, default, ex);
+            }
+            finally
+            {
+                timer.Stop();
+                activeOpCts = null;
+            }
         }
 
         bool ValidateTypedInputs(out string pw, out string code)
@@ -258,25 +397,27 @@ public sealed class AppVaultLauncherWindow : Window
                 return;
 
             SetControlsEnabled(false);
-            string origPrimaryText = launchBtn.Content as string ?? btnLabel;
-            if (_startInUnvaultMode)
-                launchBtn.Content = "Restoring Normal Application…";
-            else if (unvaultSecondaryBtn is not null)
-                unvaultSecondaryBtn.Content = "Restoring Normal Application…";
+            IntPtr hwnd = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+            string vid = _summary.VaultId;
+            string appLabel = _summary.AppName;
 
-            try
+            var (ok, _, err) = await RunWithInlineProgressAsync(
+                $"Unvaulting & Restoring {appLabel}…",
+                allowCancel: true,
+                () => Task.Run(() =>
+                {
+                    AppVaultEngine.RestoreUnvaultedApplication(
+                        vid,
+                        passphrase: pw,
+                        totpCode: code,
+                        windowsHelloAlreadyVerified: false,
+                        parentHwnd: hwnd,
+                        stateDirOverride: _stateDirOverride);
+                    return true;
+                }));
+
+            if (ok)
             {
-                IntPtr hwnd = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
-                string vid = _summary.VaultId;
-                string appLabel = _summary.AppName;
-                await Task.Run(() => AppVaultEngine.RestoreUnvaultedApplication(
-                    vid,
-                    passphrase: pw,
-                    totpCode: code,
-                    windowsHelloAlreadyVerified: false,
-                    parentHwnd: hwnd,
-                    stateDirOverride: _stateDirOverride));
-
                 if (pwBox is not null) pwBox.Text = "";
                 if (totpBox is not null) totpBox.Text = "";
                 VaultStateChanged?.Invoke();
@@ -289,13 +430,12 @@ public sealed class AppVaultLauncherWindow : Window
                     "Done");
                 Close();
             }
-            catch (Exception ex)
+            else
             {
-                errTxt.Text = ex.Message;
+                errTxt.Text = err is OperationCanceledException
+                    ? "Unvault operation cancelled cleanly — vault remains intact and encrypted."
+                    : (err?.Message ?? "Unvault failed.");
                 errTxt.IsVisible = true;
-                launchBtn.Content = origPrimaryText;
-                if (unvaultSecondaryBtn is not null)
-                    unvaultSecondaryBtn.Content = $"Unvault & Restore Normal {_summary.AppName} (Remove Vault)…";
                 SetControlsEnabled(true);
             }
         }
@@ -311,21 +451,24 @@ public sealed class AppVaultLauncherWindow : Window
             if (!ValidateTypedInputs(out string pw, out string code)) return;
 
             SetControlsEnabled(false);
-            launchBtn.Content = "Unsealing PQC Container…";
+            IntPtr hwnd = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+            string vid = _summary.VaultId;
+            string appLabel = _summary.AppName;
 
-            try
-            {
-                IntPtr hwnd = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
-                string vid = _summary.VaultId;
-                var session = await Task.Run(() => AppVaultEngine.UnlockAndLaunchAppVault(
+            var (ok, session, err) = await RunWithInlineProgressAsync(
+                $"Unsealing & Launching {appLabel}…",
+                allowCancel: true,
+                () => Task.Run(() => AppVaultEngine.UnlockAndLaunchAppVault(
                     vid,
                     passphrase: pw,
                     totpCode: code,
                     windowsHelloAlreadyVerified: false,
                     parentHwnd: hwnd,
                     launchProcess: true,
-                    stateDirOverride: _stateDirOverride));
+                    stateDirOverride: _stateDirOverride)));
 
+            if (ok && session is not null)
+            {
                 if (pwBox is not null) pwBox.Text = "";
                 if (totpBox is not null) totpBox.Text = "";
                 _activeSession = session;
@@ -336,11 +479,12 @@ public sealed class AppVaultLauncherWindow : Window
                 // Minimize out of the user's way so their unlocked app takes center stage
                 WindowState = WindowState.Minimized;
             }
-            catch (Exception ex)
+            else
             {
-                errTxt.Text = ex.Message;
+                errTxt.Text = err is OperationCanceledException
+                    ? "Unlock cancelled cleanly — vault remains sealed."
+                    : (err?.Message ?? "Unlock failed.");
                 errTxt.IsVisible = true;
-                launchBtn.Content = btnLabel;
                 SetControlsEnabled(true);
             }
         }
@@ -355,12 +499,18 @@ public sealed class AppVaultLauncherWindow : Window
             {
                 if (_summary is null) return;
                 SetControlsEnabled(false);
-                forceStopBtn.Content = $"Stopping & Sealing {_summary.AppName}…";
-                try
+                string vid = _summary.VaultId;
+                string appLabel = _summary.AppName;
+
+                var (ok, _, err) = await RunWithInlineProgressAsync(
+                    $"Stopping & Sealing {appLabel}…",
+                    allowCancel: false,
+                    () => Task.Run(() => AppVaultEngine.ForceStopAndSealAppVault(vid, _stateDirOverride)));
+
+                formBody.IsVisible = true;
+                progSection.IsVisible = false;
+                if (ok)
                 {
-                    string vid = _summary.VaultId;
-                    string appLabel = _summary.AppName;
-                    await Task.Run(() => AppVaultEngine.ForceStopAndSealAppVault(vid, _stateDirOverride));
                     _summary = AppVaultEngine.ListAppVaults(_stateDirOverride)
                         .FirstOrDefault(v => string.Equals(v.VaultId, vid, StringComparison.OrdinalIgnoreCase));
                     VaultStateChanged?.Invoke();
@@ -373,25 +523,30 @@ public sealed class AppVaultLauncherWindow : Window
                         $"'{appLabel}' background processes were stopped and its session was safely re-sealed. It is now in a ready state to launch or unvault.",
                         "OK");
                 }
-                catch (Exception ex)
+                else if (err is not null)
                 {
-                    errTxt.Text = ex.Message;
+                    errTxt.Text = err.Message;
                     errTxt.IsVisible = true;
                 }
-                finally
-                {
-                    if (_summary is not null)
-                        forceStopBtn.Content = $"Force Stop & Seal {_summary.AppName} (Ready State)";
-                    SetControlsEnabled(true);
-                }
+                SetControlsEnabled(true);
             };
         }
 
         KeyDown += async (_, e) =>
         {
             if (_activeSession is not null) return;
-            if (e.Key == Key.Escape && cancelBtn.IsEnabled) Close();
-            else if (e.Key == Key.Enter && launchBtn.IsEnabled)
+            if (e.Key == Key.Escape)
+            {
+                if (activeOpCts is not null && !activeOpCts.IsCancellationRequested)
+                {
+                    try { activeOpCts.Cancel(); } catch { }
+                }
+                else if (cancelBtn.IsEnabled)
+                {
+                    Close();
+                }
+            }
+            else if (e.Key == Key.Enter && launchBtn.IsEnabled && formBody.IsVisible)
             {
                 e.Handled = true;
                 await ExecuteUnlockAsync();
@@ -402,12 +557,15 @@ public sealed class AppVaultLauncherWindow : Window
         btnRow.Children.Add(cancelBtn);
         Grid.SetColumn(launchBtn, 1);
         btnRow.Children.Add(launchBtn);
-        root.Children.Add(btnRow);
+        formBody.Children.Add(btnRow);
 
         if (forceStopBtn is not null)
-            root.Children.Add(forceStopBtn);
+            formBody.Children.Add(forceStopBtn);
         if (unvaultSecondaryBtn is not null)
-            root.Children.Add(unvaultSecondaryBtn);
+            formBody.Children.Add(unvaultSecondaryBtn);
+
+        root.Children.Add(formBody);
+        root.Children.Add(progSection);
 
         Content = root;
         Opened += (_, _) =>
@@ -419,6 +577,10 @@ public sealed class AppVaultLauncherWindow : Window
     }
 
     private TextBlock? _liveMonitorStatusTxt;
+    private TextBlock? _liveSealPctTxt;
+    private Border? _liveSealBarTrack;
+    private Border? _liveSealBarFill;
+    private Button? _liveSealNowBtn;
 
     private void BuildActiveMonitorUi(AppVaultActiveSession session)
     {
@@ -432,16 +594,60 @@ public sealed class AppVaultLauncherWindow : Window
         string policyLine = $"Auto-seal on app exit: ON  ·  Win+L / Sleep lock: {(session.AutoSealOnScreenLockOrSleep ? "ON" : "Off")}  ·  Idle timer: {(session.IdleAutoLockMinutes > 0 ? $"{session.IdleAutoLockMinutes} min" : "Off")}";
         root.Children.Add(Txt(policyLine, 12, FontWeight.SemiBold, _preset.TxtPrimary));
 
-        _liveMonitorStatusTxt = Txt($"Monitoring PID #{session.PrimaryProcessId} (Win32 Job Object active)…", 12, FontWeight.Normal, _preset.TxtMuted);
+        _liveSealPctTxt = new TextBlock
+        {
+            Text = "",
+            IsVisible = false,
+            FontSize = 12.5,
+            FontWeight = FontWeight.Bold,
+            Foreground = ThemeManager.Brush(_preset.IsLight ? "#5326BA" : "#C4B5FD"),
+            FontFamily = new FontFamily("Consolas, JetBrains Mono, monospace"),
+        };
+        root.Children.Add(_liveSealPctTxt);
+
+        _liveSealBarFill = new Border
+        {
+            Height = 13,
+            Width = 14,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            CornerRadius = new CornerRadius(5),
+            Background = ThemeManager.Brush(_preset.BtnBg, _settings.ButtonBrightness),
+        };
+        _liveSealBarTrack = new Border
+        {
+            Height = 15,
+            Width = 482,
+            IsVisible = false,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            CornerRadius = new CornerRadius(6),
+            Background = ThemeManager.Brush(_preset.InputBg),
+            BorderBrush = ThemeManager.Brush(_preset.BorderStrong),
+            BorderThickness = new Thickness(1),
+            ClipToBounds = true,
+            Child = _liveSealBarFill,
+        };
+        root.Children.Add(_liveSealBarTrack);
+
+        _liveMonitorStatusTxt = new TextBlock
+        {
+            Text = $"Monitoring PID #{session.PrimaryProcessId} (Win32 Job Object active)…",
+            Height = 20,
+            MaxLines = 1,
+            FontSize = 12,
+            FontWeight = FontWeight.Normal,
+            Foreground = ThemeManager.Brush(_preset.TxtMuted),
+            TextWrapping = TextWrapping.NoWrap,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        };
         root.Children.Add(_liveMonitorStatusTxt);
 
-        var sealNowBtn = MakeBtn($"Close {session.AppName} & Seal Vault Now", danger: true);
-        sealNowBtn.Click += async (_, _) =>
+        _liveSealNowBtn = MakeBtn($"Close {session.AppName} & Seal Vault Now", danger: true);
+        _liveSealNowBtn.Click += async (_, _) =>
         {
-            sealNowBtn.IsEnabled = false;
+            _liveSealNowBtn.IsEnabled = false;
             await SealRunningAppAsync(forceCloseApp: true, reason: $"Closing {session.AppName} & 3-pass shredding session…");
         };
-        root.Children.Add(sealNowBtn);
+        root.Children.Add(_liveSealNowBtn);
         Content = root;
     }
 
@@ -487,19 +693,58 @@ public sealed class AppVaultLauncherWindow : Window
         _watchTimer.Stop();
         if (WindowState == WindowState.Minimized)
             WindowState = WindowState.Normal;
+        if (_liveSealNowBtn is not null)
+            _liveSealNowBtn.IsVisible = false;
+        if (_liveSealBarTrack is not null)
+            _liveSealBarTrack.IsVisible = true;
+        if (_liveSealPctTxt is not null)
+        {
+            _liveSealPctTxt.IsVisible = true;
+            _liveSealPctTxt.Text = "3%  ·  0.0s";
+        }
         if (_liveMonitorStatusTxt is not null)
         {
-            _liveMonitorStatusTxt.Text = reason;
+            _liveMonitorStatusTxt.Text = StepDialogs.CompactStageMiddle(reason, 66);
             _liveMonitorStatusTxt.Foreground = ThemeManager.Brush(_preset.IsLight ? "#5326BA" : "#C4B5FD");
         }
 
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        int curPct = 3;
+        long lastPostMs = 0;
+        var sealTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
+        sealTimer.Tick += (_, _) =>
+        {
+            if (_liveSealPctTxt is not null)
+                _liveSealPctTxt.Text = $"{curPct}%  ·  {sw.Elapsed.TotalSeconds:F1}s";
+        };
+        sealTimer.Start();
+
         try
         {
+            using var scope = OperationProgressContext.PushSink((pct, msg) =>
+            {
+                long now = sw.ElapsedMilliseconds;
+                if (pct < 99 && now - Interlocked.Read(ref lastPostMs) < 30)
+                    return;
+                Interlocked.Exchange(ref lastPostMs, now);
+                Dispatcher.UIThread.Post(() =>
+                {
+                    curPct = Math.Clamp(Math.Max(curPct, pct), 3, 99);
+                    if (_liveSealBarFill is not null)
+                        _liveSealBarFill.Width = Math.Max(14.0, (480.0 * curPct) / 100.0);
+                    if (_liveSealPctTxt is not null)
+                        _liveSealPctTxt.Text = $"{curPct}%  ·  {sw.Elapsed.TotalSeconds:F1}s";
+                    if (_liveMonitorStatusTxt is not null && !string.IsNullOrWhiteSpace(msg))
+                        _liveMonitorStatusTxt.Text = StepDialogs.CompactStageMiddle(msg, 66);
+                });
+            });
+
             await Task.Run(() => AppVaultEngine.SealActiveAppVaultSession(sess, forceCloseRunningApp: forceCloseApp, stateDirOverride: _stateDirOverride));
         }
         catch { /* ensure UI closes cleanly */ }
         finally
         {
+            sealTimer.Stop();
             _activeSession = null;
             VaultStateChanged?.Invoke();
             if (_closeWhenSealed)

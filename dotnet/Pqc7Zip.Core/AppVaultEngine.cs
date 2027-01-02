@@ -390,21 +390,31 @@ public static class AppVaultEngine
         Directory.CreateDirectory(stagingPackRoot);
         try
         {
-            OperationProgressContext.Report(25, $"Staging & encrypting '{cleanName}' files into PQC App Vault…");
-            foreach (var (role, srcDir) in treesToVault)
+            OperationProgressContext.Report(12, $"Staging '{cleanName}' files into PQC App Vault…");
+            for (int ti = 0; ti < treesToVault.Count; ti++)
             {
+                var (role, srcDir) = treesToVault[ti];
+                int lo = 12 + (ti * 14) / Math.Max(1, treesToVault.Count);
+                int hi = 12 + ((ti + 1) * 14) / Math.Max(1, treesToVault.Count);
+                using var copyRange = OperationProgressContext.PushSubRange(lo, hi);
                 string dstRoleDir = Path.Combine(stagingPackRoot, role);
-                CopyDirectoryRecursive(srcDir, dstRoleDir);
+                CopyDirectoryRecursive(srcDir, dstRoleDir, $"Staging '{cleanName}'", checkCancel: true);
             }
             // Ensure at least 1 sentinel marker exists so even empty newly-created AppData folders seal cleanly
             File.WriteAllText(Path.Combine(stagingPackRoot, treesToVault[0].Role, ".qvault_sentinel"), "QUBIT-VAULT-APP-V1", Encoding.UTF8);
 
             string payloadQvault = Path.Combine(vaultDir, payloadFileName);
-            SealStagingTreeToEncryptedPayload(stagingPackRoot, payloadQvault, vaultDek);
+            using (var sealRange = OperationProgressContext.PushSubRange(26, 70, $"Encrypting '{cleanName}'"))
+            {
+                SealStagingTreeToEncryptedPayload(stagingPackRoot, payloadQvault, vaultDek);
+            }
 
             // Verify round-trip container integrity BEFORE shredding a single original file!
-            OperationProgressContext.Report(72, "Verifying SHA-384 + BLAKE3 PQC container integrity before shredding cleartext…");
-            VerifyEncryptedPayloadIntegrity(payloadQvault, vaultDek);
+            OperationProgressContext.Report(71, "Verifying SHA-384 + BLAKE3 PQC container integrity before shredding cleartext…");
+            using (var verRange = OperationProgressContext.PushSubRange(71, 79, "Verifying container digests"))
+            {
+                VerifyEncryptedPayloadIntegrity(payloadQvault, vaultDek);
+            }
 
             string exeRelInProg = !string.IsNullOrWhiteSpace(opts.AppProgramDirToVault)
                 ? Path.GetRelativePath(Path.GetFullPath(opts.AppProgramDirToVault), Path.GetFullPath(opts.ResolvedExecutablePath))
@@ -443,9 +453,15 @@ public static class AppVaultEngine
                 Encoding.UTF8.GetBytes(meta.ToJsonString(new JsonSerializerOptions { WriteIndented = true })));
 
             // Now that payload.qvault is SHA-384 + BLAKE3 verified on disk, 3-pass shred the cleartext originals!
-            OperationProgressContext.Report(85, "3-pass shredding unencrypted application & AppData files…");
-            foreach (var (_, srcDir) in treesToVault)
-                ShredDirectoryTree3Pass(srcDir);
+            OperationProgressContext.Report(80, "3-pass shredding unencrypted application & AppData files…");
+            for (int ti = 0; ti < treesToVault.Count; ti++)
+            {
+                var (_, srcDir) = treesToVault[ti];
+                int lo = 80 + (ti * 18) / Math.Max(1, treesToVault.Count);
+                int hi = 80 + ((ti + 1) * 18) / Math.Max(1, treesToVault.Count);
+                using var shredRange = OperationProgressContext.PushSubRange(lo, hi);
+                ShredDirectoryTree3Pass(srcDir, $"3-pass shredding '{cleanName}' cleartext");
+            }
 
             // Write shortcut launcher (.lnk on Windows / .desktop on Linux) pointing to QubitVault --app-vault <vaultId>
             WriteAppVaultShortcut(shortcutOut, vaultId, cleanName, savedIconPath);
@@ -477,9 +493,11 @@ public static class AppVaultEngine
         string? stateDirOverride = null,
         long? nowEpochOverride = null)
     {
+        OperationProgressContext.Report(4, "Verifying App Vault PQC keyslot & credentials…");
         byte[] dek = AuthenticateAppVaultDek(vaultId, passphrase, totpCode, windowsHelloAlreadyVerified, parentHwnd, stateDirOverride, nowEpochOverride, out var meta, out string vaultDir);
         GCHandle? pin = WindowsHelloTpmSeal.TryPinBufferInRam(dek);
 
+        string appNameForProg = meta["app_name"]?.GetValue<string>() ?? vaultId;
         string sessionDir = Path.Combine(vaultDir, "live_session");
         var createdLinks = new List<(string OriginalPath, string SessionSubfolder)>();
         try
@@ -487,9 +505,11 @@ public static class AppVaultEngine
             if (Directory.Exists(sessionDir))
             {
                 // Preserve any unsaved changes from an orphaned/previous open session before re-unpacking!
+                using var prevRange = OperationProgressContext.PushSubRange(14, 34, "Saving previous open session");
                 ForceStopAndSealAppVault(vaultId, stateDirOverride);
             }
 
+            OperationProgressContext.ThrowIfCancellationRequested();
             Directory.CreateDirectory(sessionDir);
             LockDirectoryToCurrentUserOnly(sessionDir);
             MarkDirectoryNotContentIndexed(sessionDir);
@@ -497,9 +517,15 @@ public static class AppVaultEngine
             string unpackMarker = Path.Combine(sessionDir, ".unpacking_in_progress");
             File.WriteAllText(unpackMarker, DateTime.UtcNow.ToString("O"), Encoding.UTF8);
             string payloadQvault = ResolvePayloadQvaultPath(vaultDir, meta);
-            UnsealEncryptedPayloadToSessionDir(payloadQvault, sessionDir, dek);
+            OperationProgressContext.Report(18, $"Decrypting & unpacking '{appNameForProg}' into isolated session…");
+            using (var unsealRange = OperationProgressContext.PushSubRange(18, 90, $"Unsealing '{appNameForProg}'"))
+            {
+                UnsealEncryptedPayloadToSessionDir(payloadQvault, sessionDir, dek);
+            }
+            OperationProgressContext.ThrowIfCancellationRequested();
             try { if (File.Exists(unpackMarker)) File.Delete(unpackMarker); } catch { }
             try { File.WriteAllText(Path.Combine(sessionDir, ".shield_pid"), Environment.ProcessId.ToString(), Encoding.UTF8); } catch { }
+            OperationProgressContext.Report(93, $"Binding isolated TEMP & AppData junctions for '{appNameForProg}'…");
 
             // Create private per-process isolated TEMP, APPDATA, and LOCALAPPDATA roots inside the session vault
             string sessTemp = Path.Combine(sessionDir, "_isolated_temp");
@@ -601,6 +627,10 @@ public static class AppVaultEngine
         catch
         {
             foreach (var (orig, _) in createdLinks) RemoveJunctionOrSymlinkOnly(orig);
+            if (File.Exists(Path.Combine(sessionDir, ".unpacking_in_progress")))
+            {
+                try { Directory.Delete(sessionDir, recursive: true); } catch { }
+            }
             throw;
         }
         finally
@@ -643,7 +673,10 @@ public static class AppVaultEngine
             // Wipe isolated TEMP inside session BEFORE re-sealing so temp attachments aren't bloated forever
             string sessTemp = Path.Combine(session.SessionRootDir, "_isolated_temp");
             if (Directory.Exists(sessTemp))
-                ShredDirectoryTree3Pass(sessTemp);
+            {
+                using var tmpShredRange = OperationProgressContext.PushSubRange(8, 20);
+                ShredDirectoryTree3Pass(sessTemp, "Shredding isolated TEMP");
+            }
             foreach (string envD in new[] { "_env_roaming", "_env_local" })
             {
                 string p = Path.Combine(session.SessionRootDir, envD);
@@ -671,17 +704,24 @@ public static class AppVaultEngine
                 if (subDirsToSave.Count > 0)
                 {
                     File.WriteAllText(Path.Combine(subDirsToSave[0], ".qvault_sentinel"), "QUBIT-VAULT-APP-V1", Encoding.UTF8);
-                    CodecsAndVolumes.CreatePqc7zArchive(subDirsToSave, qvaultNew, "ZSTD", level: 4, opts);
+                    using (var sealRange = OperationProgressContext.PushSubRange(20, 72, $"Re-encrypting '{session.AppName}'"))
+                    {
+                        CodecsAndVolumes.CreatePqc7zArchive(subDirsToSave, qvaultNew, "ZSTD", level: 4, opts);
+                    }
                     File.Move(qvaultNew, qvaultPath, overwrite: true);
                 }
             }
 
             // 3-pass shred every file in live_session!
-            ShredDirectoryTree3Pass(session.SessionRootDir);
+            using (var shredRange = OperationProgressContext.PushSubRange(72, 99))
+            {
+                ShredDirectoryTree3Pass(session.SessionRootDir, $"3-pass shredding '{session.AppName}' session");
+            }
         }
 
         meta["last_sealed_at_utc"] = DateTime.UtcNow.ToString("O");
         CodecsAndVolumes.AtomicWrite(metaPath, Encoding.UTF8.GetBytes(meta.ToJsonString(new JsonSerializerOptions { WriteIndented = true })));
+        OperationProgressContext.Report(100, $"'{session.AppName}' sealed & shredded.");
     }
 
     /// <summary>
@@ -782,6 +822,7 @@ public static class AppVaultEngine
         long? nowEpochOverride = null,
         bool forceStopIfOpen = true)
     {
+        OperationProgressContext.Report(3, "Verifying App Vault PQC credentials…");
         byte[] dek = AuthenticateAppVaultDek(vaultId, passphrase, totpCode, windowsHelloAlreadyVerified, parentHwnd, stateDirOverride, nowEpochOverride, out var meta, out string vaultDir);
         string appName = meta["app_name"]?.GetValue<string>() ?? vaultId;
         string liveSess = Path.Combine(vaultDir, "live_session");
@@ -795,27 +836,38 @@ public static class AppVaultEngine
                     throw new InvalidOperationException(
                         $"'{appName}' is currently unlocked and running. Close '{appName}' first so its latest session changes seal cleanly before unvaulting.");
                 }
-                OperationProgressContext.Report(15, $"Stopping '{appName}' background processes & saving open session…");
+                OperationProgressContext.Report(10, $"Stopping '{appName}' background processes & saving open session…");
+                using var stopRange = OperationProgressContext.PushSubRange(10, 36, $"Stopping & saving '{appName}'");
                 ForceStopAndSealAppVault(vaultId, stateDirOverride);
             }
 
+            OperationProgressContext.ThrowIfCancellationRequested();
             if (Directory.Exists(tmpRestore)) Directory.Delete(tmpRestore, recursive: true);
             Directory.CreateDirectory(tmpRestore);
-            UnsealEncryptedPayloadToSessionDir(ResolvePayloadQvaultPath(vaultDir, meta), tmpRestore, dek);
+            using (var unpackRange = OperationProgressContext.PushSubRange(36, 68, $"Decrypting '{appName}'"))
+            {
+                UnsealEncryptedPayloadToSessionDir(ResolvePayloadQvaultPath(vaultDir, meta), tmpRestore, dek);
+            }
+            OperationProgressContext.ThrowIfCancellationRequested();
 
-            foreach (var (sub, metaKey) in new[]
+            var restorePairs = new[]
             {
                 ("program_dir", "vaulted_program_dir"),
                 ("appdata_roaming", "vaulted_appdata_roaming"),
                 ("appdata_local", "vaulted_appdata_local"),
-            })
+            };
+            for (int ri = 0; ri < restorePairs.Length; ri++)
             {
+                var (sub, metaKey) = restorePairs[ri];
                 string src = Path.Combine(tmpRestore, sub);
                 string dst = meta[metaKey]?.GetValue<string>() ?? "";
                 if (Directory.Exists(src) && !string.IsNullOrWhiteSpace(dst))
                 {
+                    int lo = 68 + (ri * 18) / restorePairs.Length;
+                    int hi = 68 + ((ri + 1) * 18) / restorePairs.Length;
+                    using var cpRange = OperationProgressContext.PushSubRange(lo, hi);
                     RemoveJunctionOrSymlinkOnly(dst);
-                    CopyDirectoryRecursive(src, dst);
+                    CopyDirectoryRecursive(src, dst, $"Restoring '{appName}' files", checkCancel: false);
                     string sent = Path.Combine(dst, ".qvault_sentinel");
                     try { if (File.Exists(sent)) File.Delete(sent); } catch { }
                 }
@@ -855,7 +907,16 @@ public static class AppVaultEngine
                 }
             }
 
-            ShredDirectoryTree3Pass(vaultDir);
+            using (var shredVaultRange = OperationProgressContext.PushSubRange(87, 99))
+            {
+                ShredDirectoryTree3Pass(vaultDir, $"Removing '{appName}' vault container");
+            }
+            OperationProgressContext.Report(100, $"Restored '{appName}' back to normal storage.");
+        }
+        catch
+        {
+            try { if (Directory.Exists(tmpRestore)) Directory.Delete(tmpRestore, recursive: true); } catch { }
+            throw;
         }
         finally
         {
@@ -1432,28 +1493,78 @@ public static class AppVaultEngine
         }
     }
 
-    private static void CopyDirectoryRecursive(string srcDir, string dstDir)
+    private static void CopyDirectoryRecursive(string srcDir, string dstDir, string stageVerb = "Copying files", bool checkCancel = false)
     {
         Directory.CreateDirectory(dstDir);
         foreach (string dirPath in Directory.EnumerateDirectories(srcDir, "*", CodecsAndVolumes.SafeRecursiveEnumOpts))
         {
+            if (checkCancel) OperationProgressContext.ThrowIfCancellationRequested();
             string rel = Path.GetRelativePath(srcDir, dirPath);
             Directory.CreateDirectory(Path.Combine(dstDir, rel));
         }
-        foreach (string filePath in Directory.EnumerateFiles(srcDir, "*", CodecsAndVolumes.SafeRecursiveEnumOpts))
+
+        var files = Directory.EnumerateFiles(srcDir, "*", CodecsAndVolumes.SafeRecursiveEnumOpts).ToList();
+        long totalBytes = 0;
+        foreach (string f in files)
         {
+            try { totalBytes += new FileInfo(f).Length; } catch { }
+        }
+
+        byte[] buf = new byte[256 * 1024];
+        long copiedBytes = 0;
+        var sw = Stopwatch.StartNew();
+        long lastReportMs = -200;
+
+        for (int i = 0; i < files.Count; i++)
+        {
+            if (checkCancel) OperationProgressContext.ThrowIfCancellationRequested();
+            string filePath = files[i];
             string rel = Path.GetRelativePath(srcDir, filePath);
             string target = Path.Combine(dstDir, rel);
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-            File.Copy(filePath, target, overwrite: true);
+
+            using (var srcFs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, buf.Length))
+            using (var dstFs = new FileStream(target, FileMode.Create, FileAccess.Write, FileShare.None, buf.Length))
+            {
+                int read;
+                while ((read = srcFs.Read(buf, 0, buf.Length)) > 0)
+                {
+                    if (checkCancel) OperationProgressContext.ThrowIfCancellationRequested();
+                    dstFs.Write(buf, 0, read);
+                    copiedBytes += read;
+                    if (sw.ElapsedMilliseconds - lastReportMs >= 100)
+                    {
+                        lastReportMs = sw.ElapsedMilliseconds;
+                        int pct = totalBytes > 0
+                            ? (int)Math.Clamp((copiedBytes * 100L) / totalBytes, 1, 99)
+                            : (int)Math.Clamp(((i + 1) * 100L) / Math.Max(1, files.Count), 1, 99);
+                        OperationProgressContext.Report(pct,
+                            $"{stageVerb}: {Path.GetFileName(filePath)} ({copiedBytes / 1048576.0:F1} / {Math.Max(0.1, totalBytes / 1048576.0):F1} MB)…");
+                    }
+                }
+            }
+            try { File.SetLastWriteTimeUtc(target, File.GetLastWriteTimeUtc(filePath)); } catch { }
         }
+        OperationProgressContext.Report(100, $"{stageVerb} ({files.Count:N0} file(s)).");
     }
 
-    private static void ShredDirectoryTree3Pass(string dirPath)
+    private static void ShredDirectoryTree3Pass(string dirPath, string stageVerb = "3-pass shredding")
     {
         if (!Directory.Exists(dirPath)) return;
-        foreach (string f in Directory.EnumerateFiles(dirPath, "*", CodecsAndVolumes.SafeRecursiveEnumOpts).ToList())
+        var files = Directory.EnumerateFiles(dirPath, "*", CodecsAndVolumes.SafeRecursiveEnumOpts).ToList();
+        long totalPassBytes = 0;
+        foreach (string f in files)
         {
+            try { totalPassBytes += Math.Max(4096L, new FileInfo(f).Length) * 3L; } catch { }
+        }
+
+        long doneBytes = 0;
+        var sw = Stopwatch.StartNew();
+        long lastReportMs = -200;
+
+        for (int i = 0; i < files.Count; i++)
+        {
+            string f = files[i];
             try
             {
                 File.SetAttributes(f, FileAttributes.Normal);
@@ -1472,6 +1583,17 @@ public static class AppVaultEngine
                             if (pass != 1) RandomNumberGenerator.Fill(buf.AsSpan(0, take));
                             fs.Write(buf, 0, take);
                             rem -= take;
+                            doneBytes += take;
+
+                            if (sw.ElapsedMilliseconds - lastReportMs >= 100)
+                            {
+                                lastReportMs = sw.ElapsedMilliseconds;
+                                int pct = totalPassBytes > 0
+                                    ? (int)Math.Clamp((doneBytes * 100L) / totalPassBytes, 1, 99)
+                                    : (int)Math.Clamp(((i + 1) * 100L) / Math.Max(1, files.Count), 1, 99);
+                                OperationProgressContext.Report(pct,
+                                    $"{stageVerb} (Pass {pass + 1}/3 · {doneBytes / 1048576.0:F1} / {Math.Max(0.1, totalPassBytes / 1048576.0):F1} MB)…");
+                            }
                         }
                         fs.Flush(flushToDisk: true);
                     }
@@ -1481,6 +1603,7 @@ public static class AppVaultEngine
             catch { try { File.Delete(f); } catch { } }
         }
         try { Directory.Delete(dirPath, recursive: true); } catch { }
+        OperationProgressContext.Report(100, $"{stageVerb} complete.");
     }
 
     private static void LockDirectoryToCurrentUserOnly(string dirPath)

@@ -70,6 +70,39 @@ public static class OperationProgressContext
         }, token);
     }
 
+    /// <summary>
+    /// Maps a child operation's 0..100% reports smoothly into an arbitrary monotonic [minPct .. maxPct] sub-range
+    /// while preserving the active cooperative CancellationToken.
+    /// </summary>
+    public static IDisposable PushSubRange(int minPct, int maxPct, string? prefix = null)
+    {
+        var outerSink = CurrentSink.Value;
+        var token = CurrentToken.Value;
+        int lo = Math.Clamp(minPct, 1, 99);
+        int hi = Math.Clamp(Math.Max(lo, maxPct), 1, 99);
+        if (outerSink is null)
+            return PushScope(null, token);
+
+        int highWater = lo;
+        return PushScope((subPct, subMsg) =>
+        {
+            int clamped = Math.Clamp(subPct, 0, 100);
+            int candidate = lo + ((hi - lo) * clamped) / 100;
+            int mono;
+            while (true)
+            {
+                int prev = Volatile.Read(ref highWater);
+                mono = Math.Max(prev, candidate);
+                if (mono == prev || Interlocked.CompareExchange(ref highWater, mono, prev) == prev)
+                    break;
+            }
+            string msg = string.IsNullOrWhiteSpace(prefix)
+                ? subMsg
+                : (string.IsNullOrWhiteSpace(subMsg) ? prefix : $"{prefix} — {subMsg}");
+            try { outerSink(mono, msg); } catch { }
+        }, token);
+    }
+
     public static IDisposable PushScope(Action<int, string>? sink, CancellationToken cancellationToken)
     {
         var prevSink = CurrentSink.Value;

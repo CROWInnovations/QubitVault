@@ -736,12 +736,26 @@ public sealed class MainWindow : Window
         if (list.Count == 0) return;
         SetFooterStatus("Scanning selected target(s)…");
         if (replaceExisting) _selectedTargets.Clear();
-        await Task.Run(() =>
-        {
-            foreach (string p in list)
-                AddTargetPath(p);
-        });
-        SetFooterStatus($"Selected {_selectedTargets.Count} target(s).");
+
+        var (_, _, cancelled) = await StepDialogs.RunAutoClosingProgressIfSlowAsync(
+            this,
+            _preset,
+            _settings,
+            $"Scanning {list.Count} Selected Target(s)…",
+            () => Task.Run(() =>
+            {
+                for (int i = 0; i < list.Count; i++)
+                {
+                    OperationProgressContext.ThrowIfCancellationRequested();
+                    string p = list[i];
+                    OperationProgressContext.Report(5 + (i * 90) / Math.Max(1, list.Count), $"Scanning [{i + 1}/{list.Count}]: {Path.GetFileName(p.TrimEnd('\\', '/'))}");
+                    AddTargetPath(p);
+                }
+                return true;
+            }),
+            SetFooterStatus);
+
+        SetFooterStatus(cancelled ? "Target scan cancelled." : $"Selected {_selectedTargets.Count} target(s).");
         RebuildUi();
     }
 
@@ -768,6 +782,15 @@ public sealed class MainWindow : Window
             {
                 foreach (var fi in di.EnumerateFiles("*", CodecsAndVolumes.SafeRecursiveEnumOpts))
                 {
+                    if ((fileCount & 511) == 0)
+                    {
+                        OperationProgressContext.ThrowIfCancellationRequested();
+                        if (fileCount > 0)
+                        {
+                            int estPct = Math.Min(96, 10 + (fileCount / 500));
+                            OperationProgressContext.Report(estPct, $"Scanning '{cleanDirName}' ({fileCount:N0} files · {FormatHumanBytes(totalBytes)})…");
+                        }
+                    }
                     if (CodecsAndVolumes.IsInternalStagingFileName(fi.Name))
                         continue;
                     fileCount++;
@@ -3281,7 +3304,41 @@ public sealed class MainWindow : Window
                 this, _preset, _settings, "Select Installed App Shortcut (.lnk) or Executable (.exe)", allowDirectories: false, allowFiles: true);
             if (picked.Count > 0)
             {
-                TryInspectAppVaultCandidate(picked[0]);
+                string pickedPath = picked[0];
+                string? existingVid = AppVaultEngine.TryExtractVaultIdFromShortcut(pickedPath);
+                if (!string.IsNullOrWhiteSpace(existingVid))
+                {
+                    TryInspectAppVaultCandidate(pickedPath);
+                }
+                else
+                {
+                    var (ok, candRes, cancelled) = await StepDialogs.RunAutoClosingProgressIfSlowAsync(
+                        this,
+                        _preset,
+                        _settings,
+                        $"Inspecting {Path.GetFileNameWithoutExtension(pickedPath)}…",
+                        () => Task.Run(() =>
+                        {
+                            OperationProgressContext.Report(25, $"Resolving shortcut & scanning application folders for {Path.GetFileName(pickedPath)}…");
+                            return AppVaultEngine.InspectCandidateApplication(pickedPath);
+                        }),
+                        SetFooterStatus);
+                    if (ok && candRes is not null)
+                    {
+                        _appVaultCandidate = candRes;
+                        _draftAppVaultName = candRes.AppName;
+                        _draftAppVaultSealProgram = true;
+                        _draftAppVaultRoamingPath = candRes.DetectedAppDataRoamingDir ?? "";
+                        _draftAppVaultSealRoaming = !string.IsNullOrEmpty(_draftAppVaultRoamingPath);
+                        _draftAppVaultLocalPath = candRes.DetectedAppDataLocalDir ?? "";
+                        _draftAppVaultSealLocal = !string.IsNullOrEmpty(_draftAppVaultLocalPath);
+                        SetFooterStatus($"Inspected '{candRes.AppName}' ({candRes.EstimatedFileCount:N0} files · {FormatHumanBytes(candRes.EstimatedTotalBytes)}).");
+                    }
+                    else if (cancelled)
+                    {
+                        SetFooterStatus("Application inspection cancelled.");
+                    }
+                }
                 RebuildUi();
             }
         };
@@ -4532,12 +4589,11 @@ public sealed class MainWindow : Window
     // =========================================================================
     // DRAG-AND-DROP, PASSPHRASE PROBING & KEYRING HELPERS
     // =========================================================================
-    private void OnWindowDragDrop(object? sender, DragEventArgs e)
+    private async void OnWindowDragDrop(object? sender, DragEventArgs e)
     {
         var items = e.Data.GetFiles()?.Select(f => f.Path.LocalPath).Where(p => !string.IsNullOrEmpty(p)).ToList();
         if (items is null || items.Count == 0) return;
-        foreach (string p in items) AddTargetPath(p);
-        RebuildUi();
+        await AddTargetPathsAsync(items);
     }
 
     private static string ClassifyFileType(string fileName)

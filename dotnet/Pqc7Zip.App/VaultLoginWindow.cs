@@ -33,6 +33,9 @@ public sealed class VaultLoginWindow : Window
     private readonly StackPanel _ssoGroup;
     private readonly TextBox _ssoSubjectBox;
     private readonly TextBlock _errorTxt;
+    private readonly Border _loginProgTrack;
+    private readonly Border _loginProgFill;
+    private readonly TextBlock _loginProgTxt;
     private readonly Button _unlockBtn;
     private readonly Button _recoveryUnlockBtn;
 
@@ -153,6 +156,29 @@ public sealed class VaultLoginWindow : Window
             brandTitleRow.Children.Add(new Image { Source = crowBmp, Width = 36, Height = 36 });
         brandTitleRow.Children.Add(new StackPanel { Spacing = 2, Children = { titleTxt, subTxt } });
 
+        _loginProgFill = new Border
+        {
+            Height = 9,
+            Width = 14,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            CornerRadius = new CornerRadius(4),
+            Background = ThemeManager.Brush(_preset.BtnBg, _settings.ButtonBrightness),
+        };
+        _loginProgTrack = new Border
+        {
+            Height = 11,
+            IsVisible = false,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            CornerRadius = new CornerRadius(5),
+            Background = ThemeManager.Brush(_preset.InputBg),
+            BorderBrush = ThemeManager.Brush(_preset.BorderStrong),
+            BorderThickness = new Thickness(1),
+            ClipToBounds = true,
+            Child = _loginProgFill,
+        };
+        _loginProgTxt = MakeText("", 11.5, FontWeight.Medium, _preset.TxtSecondary);
+        _loginProgTxt.IsVisible = false;
+
         _loginCard = new Border
         {
             Width = 455,
@@ -174,6 +200,8 @@ public sealed class VaultLoginWindow : Window
                     MakeField("1. Vault Passphrase", _passBox),
                     _totpGroup,
                     _ssoGroup,
+                    _loginProgTrack,
+                    _loginProgTxt,
                     _errorTxt,
                     _unlockBtn,
                     _recoveryUnlockBtn,
@@ -431,9 +459,24 @@ public sealed class VaultLoginWindow : Window
             string totpSnap = _totpBox.Text ?? "";
             string ssoSnap = _ssoSubjectBox.Text ?? "";
 
+            _errorTxt.IsVisible = false;
+            _loginProgTrack.IsVisible = true;
+            _loginProgFill.Width = 24;
+            _loginProgTxt.Text = "Deriving Argon2id & ML-KEM-1024 keyslots across USB array…";
+            _loginProgTxt.IsVisible = true;
+
+            using var sink = OperationProgressContext.PushSink((pct, msg) =>
+                Dispatcher.UIThread.Post(() =>
+                {
+                    _loginProgFill.Width = Math.Max(18.0, (416.0 * Math.Clamp(pct, 0, 100)) / 100.0);
+                    if (!string.IsNullOrWhiteSpace(msg)) _loginProgTxt.Text = $"{pct}% — {msg}";
+                }));
+
             var (dek, info, listed) = await Task.Run(() =>
             {
+                OperationProgressContext.Report(15, "Verifying PQC keyslots across attached USB drives…");
                 var (d, inf) = UsbVaultEngine.AuthenticateUsbVault(rootSnap, pwSnap, totpSnap, ssoSnap);
+                OperationProgressContext.Report(85, "Reading & verifying encrypted RAID-0 index…");
                 var fl = UsbVaultEngine.VaultListFiles(rootSnap, d);
                 return (d, inf, fl);
             });
@@ -462,6 +505,8 @@ public sealed class VaultLoginWindow : Window
         }
         finally
         {
+            _loginProgTrack.IsVisible = false;
+            _loginProgTxt.IsVisible = false;
             Interlocked.Decrement(ref _activeVaultIoCount);
             if (_unlockedDek is null)
             {
@@ -509,6 +554,8 @@ public sealed class VaultLoginWindow : Window
         }
         finally
         {
+            _loginProgTrack.IsVisible = false;
+            _loginProgTxt.IsVisible = false;
             Interlocked.Decrement(ref _activeVaultIoCount);
             _recoveryUnlockBtn.IsEnabled = true;
         }
@@ -562,6 +609,8 @@ public sealed class VaultLoginWindow : Window
         }
         finally
         {
+            _loginProgTrack.IsVisible = false;
+            _loginProgTxt.IsVisible = false;
             Interlocked.Decrement(ref _activeVaultIoCount);
         }
     }
@@ -582,6 +631,14 @@ public sealed class VaultLoginWindow : Window
             _expStatusTxt.Foreground = ThemeManager.Brush(_preset.TxtSecondary);
             _expStatusTxt.Text = "Reassembling & verifying encrypted stripes…";
             _expStatusTxt.IsVisible = true;
+
+            using var sink = OperationProgressContext.PushSink((pct, msg) =>
+                Dispatcher.UIThread.Post(() =>
+                {
+                    _expProgFill.Width = Math.Max(18.0, (722.0 * Math.Clamp(pct, 0, 100)) / 100.0);
+                    if (!string.IsNullOrWhiteSpace(msg)) _expStatusTxt.Text = $"{pct}% — {msg}";
+                }));
+
             var list = await Task.Run(() => UsbVaultEngine.VaultExtractFiles(rootSnap, dekSnap, outD));
             _expProgFill.Width = 722;
             _expProgFill.Background = ThemeManager.Brush("#10B981");
@@ -599,6 +656,8 @@ public sealed class VaultLoginWindow : Window
         }
         finally
         {
+            _loginProgTrack.IsVisible = false;
+            _loginProgTxt.IsVisible = false;
             Interlocked.Decrement(ref _activeVaultIoCount);
         }
     }

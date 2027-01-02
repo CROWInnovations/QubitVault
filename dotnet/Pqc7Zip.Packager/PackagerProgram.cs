@@ -5,7 +5,7 @@ using System.Security.Cryptography;
 using System.Text;
 
 /// <summary>
-/// Pure C# Packager for QUBIT VAULT v2.6.0 (zero .ps1, .bat, .sh, or .py scripts).
+/// Pure C# Packager for QZip (QUBIT VAULT) v2.6.1 (zero .ps1, .bat, .sh, or .py scripts).
 /// Produces ONLY clean standalone & installer binaries inside dist\:
 ///   - dist\QubitVault.exe        (Windows Single-File Standalone GUI + CLI + Self-Embedding USB Vault)
 ///   - dist\QubitVault-Setup.exe  (Windows Single-File Graphical & Silent Installer + Uninstaller)
@@ -16,7 +16,7 @@ internal static class PackagerProgram
     private const string Win32ManifestXml =
 @"<?xml version=""1.0"" encoding=""utf-8""?>
 <assembly manifestVersion=""1.0"" xmlns=""urn:schemas-microsoft-com:asm.v1"">
-  <assemblyIdentity version=""2.6.0.0"" processorArchitecture=""amd64"" name=""CROWInnovations.QubitVault.Setup"" type=""win32""/>
+  <assemblyIdentity version=""2.6.1.0"" processorArchitecture=""amd64"" name=""CROWInnovations.QubitVault.Setup"" type=""win32""/>
   <description>QUBIT VAULT (QZip) Post-Quantum 7-Zip &amp; Multi-USB Vault Setup</description>
   <trustInfo xmlns=""urn:schemas-microsoft-com:asm.v3"">
     <security>

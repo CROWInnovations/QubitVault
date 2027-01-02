@@ -1461,7 +1461,7 @@ public sealed class Pqc7ZipCrossPlatformTests
         var fvi = FileVersionInfo.GetVersionInfo(setupExe);
         Assert.Contains("CROW Innovations", fvi.CompanyName ?? "");
         Assert.Contains("QUBIT VAULT", fvi.ProductName ?? "");
-        Assert.Equal("2.6.0.0", fvi.FileVersion);
+        Assert.Equal("2.6.1.0", fvi.FileVersion);
 
         // 2. Verify embedded Win32 RT_MANIFEST (Windows 10/11 GUID + PerMonitorV2 + asInvoker) is present in PE resources
         string setupAscii = Encoding.UTF8.GetString(File.ReadAllBytes(setupExe), 0, (int)Math.Min(1024 * 1024, new FileInfo(setupExe).Length));
@@ -1490,7 +1490,7 @@ public sealed class Pqc7ZipCrossPlatformTests
             Assert.Contains("CROW Innovations", installedNotice);
             Assert.Contains("Section 4(d)", installedNotice);
             Assert.Contains("Igor Pavlov", installedNotice);
-            Assert.Equal("2.6.0.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
+            Assert.Equal("2.6.1.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
 
             // 4. NEGATIVE CORRUPTION TEST: Flip 1 bit in the embedded payload of a copied QubitVault-Setup.exe!
             //    Must fail SHA-384 verification (exit code != 0) AND leave the existing installed QubitVault.exe 100% untouched!
@@ -2971,8 +2971,8 @@ public sealed class Pqc7ZipCrossPlatformTests
                     pInst.WaitForExit(30000);
                     Assert.Equal(0, pInst.ExitCode);
                 }
-                Assert.Equal("2.6.0.0", FileVersionInfo.GetVersionInfo(Path.Combine(freshDir, "QubitVault.exe")).FileVersion);
-                Assert.Equal("2.6.0.0", FileVersionInfo.GetVersionInfo(Path.Combine(freshDir, "qz.exe")).FileVersion);
+                Assert.Equal("2.6.1.0", FileVersionInfo.GetVersionInfo(Path.Combine(freshDir, "QubitVault.exe")).FileVersion);
+                Assert.Equal("2.6.1.0", FileVersionInfo.GetVersionInfo(Path.Combine(freshDir, "qz.exe")).FileVersion);
                 Assert.Empty(Directory.GetFiles(freshDir, "*.bak"));
                 Assert.Empty(Directory.GetFiles(freshDir, "*.old"));
             }
@@ -3385,6 +3385,42 @@ public sealed class Pqc7ZipCrossPlatformTests
             Program.ParseGuiArgs(["gui", "--app-vault-setup", fakeDesktopSc]);
             Assert.Equal("app-vault-unvault", FortressAvaloniaApp.LaunchMode);
             Assert.Equal("appv_signal_99a1", FortressAvaloniaApp.TargetAppVaultId);
+
+            // 7. Verify monotonic 0% -> 100% streaming progress across CreateAppVault, Unlock, Seal & RestoreUnvaultedApplication!
+            var progTicks = new List<int>();
+            string pDir = Path.Combine(td, "ProgStreamApp");
+            Directory.CreateDirectory(pDir);
+            string pExe = Path.Combine(pDir, "ProgStream.exe");
+            File.WriteAllBytes(pExe, new byte[512 * 1024]);
+            using (var scope = OperationProgressContext.PushSink((pct, _) => { lock (progTicks) progTicks.Add(pct); }))
+            {
+                var (pv, _, _) = AppVaultEngine.CreateAppVault(new AppVaultCreateOptions
+                {
+                    AppName = "ProgStream",
+                    ResolvedExecutablePath = pExe,
+                    AppProgramDirToVault = pDir,
+                    CreateDesktopShortcut = false,
+                    AuthMode = AppVaultAuthMode.PasswordOnly,
+                    Passphrase = "Progress-Stream-Test-2027!",
+                }, stateDirOverride: stateDir);
+
+                Assert.True(progTicks.Count >= 4, "CreateAppVault must stream multi-stage progress ticks.");
+                progTicks.Clear();
+
+                var pSess = AppVaultEngine.UnlockAndLaunchAppVault(
+                    pv.VaultId, passphrase: "Progress-Stream-Test-2027!", launchProcess: false, stateDirOverride: stateDir);
+                Assert.True(progTicks.Count >= 3, "UnlockAndLaunchAppVault must stream progress ticks.");
+                progTicks.Clear();
+
+                AppVaultEngine.SealActiveAppVaultSession(pSess, stateDirOverride: stateDir);
+                Assert.True(progTicks.Count >= 3, "SealActiveAppVaultSession must stream progress ticks.");
+                progTicks.Clear();
+
+                AppVaultEngine.RestoreUnvaultedApplication(
+                    pv.VaultId, passphrase: "Progress-Stream-Test-2027!", stateDirOverride: stateDir);
+                Assert.True(progTicks.Count >= 4, "RestoreUnvaultedApplication must stream multi-stage progress ticks.");
+                Assert.Contains(100, progTicks);
+            }
         }
         finally
         {

@@ -698,6 +698,194 @@ public static class StepDialogs
         return (succeeded, finalVal, finalErr);
     }
 
+    /// <summary>
+    /// Runs a background scan/inspection job immediately, automatically popping up a live 0–100% progress bar +
+    /// Cancel Operation dialog ONLY if the scan takes longer than <paramref name="delayBeforePopupMs"/> (default 380 ms),
+    /// and auto-closing the progress dialog as soon as the scan completes so fast folder picks stay instant while
+    /// multi-hundred-GB directory scans never appear frozen!
+    /// </summary>
+    public static async Task<(bool Succeeded, T? Value, bool Cancelled)> RunAutoClosingProgressIfSlowAsync<T>(
+        Window owner,
+        FortressThemePreset preset,
+        FortressUiSettings cfg,
+        string runningTitle,
+        Func<Task<T>> operation,
+        Action<string>? footerSink = null,
+        int delayBeforePopupMs = 380)
+    {
+        if (!owner.IsVisible)
+        {
+            T direct = await operation();
+            return (true, direct, false);
+        }
+
+        using var cts = new CancellationTokenSource();
+        var sw = Stopwatch.StartNew();
+        int latestPct = 4;
+        string latestMsg = "Scanning files & directories…";
+        Action<int, string>? uiHook = null;
+
+        Task<T> workTask = Task.Run(async () =>
+        {
+            using var scope = OperationProgressContext.PushScope((pct, msg) =>
+            {
+                Interlocked.Exchange(ref latestPct, Math.Clamp(pct, 2, 99));
+                if (!string.IsNullOrWhiteSpace(msg))
+                    Volatile.Write(ref latestMsg, msg);
+                uiHook?.Invoke(pct, msg);
+            }, cts.Token);
+            return await operation();
+        }, cts.Token);
+
+        Task first = await Task.WhenAny(workTask, Task.Delay(Math.Max(80, delayBeforePopupMs)));
+        if (ReferenceEquals(first, workTask))
+        {
+            try
+            {
+                return (true, await workTask, false);
+            }
+            catch (OperationCanceledException)
+            {
+                return (false, default, true);
+            }
+        }
+
+        var dlg = CreateShell(owner, preset, cfg, runningTitle, width: 620);
+        const double barWidth = 570.0;
+        var headTxt = Txt(runningTitle, 18, FontWeight.Bold, preset.TxtPrimary);
+        var pctTimeTxt = new TextBlock
+        {
+            Text = $"{Volatile.Read(ref latestPct)}%  ·  {sw.Elapsed.TotalSeconds:F1}s",
+            FontSize = 13,
+            FontWeight = FontWeight.Bold,
+            Foreground = ThemeManager.Brush(preset.IsLight ? "#5326BA" : "#C4B5FD"),
+            FontFamily = new FontFamily("Consolas, JetBrains Mono, monospace"),
+            HorizontalAlignment = HorizontalAlignment.Right,
+        };
+        var topGrid = new SpacedGrid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 10 };
+        topGrid.Children.Add(headTxt);
+        Grid.SetColumn(pctTimeTxt, 1);
+        topGrid.Children.Add(pctTimeTxt);
+
+        var fillRect = new Border
+        {
+            Height = 14,
+            Width = Math.Max(14.0, (barWidth * Volatile.Read(ref latestPct)) / 100.0),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            CornerRadius = new CornerRadius(5),
+            Background = ThemeManager.Brush(preset.BtnBg, cfg.ButtonBrightness),
+        };
+        var barTrack = new Border
+        {
+            Height = 16,
+            Width = barWidth + 2,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            CornerRadius = new CornerRadius(6),
+            Background = ThemeManager.Brush(preset.InputBg),
+            BorderBrush = ThemeManager.Brush(preset.BorderStrong),
+            BorderThickness = new Thickness(1),
+            ClipToBounds = true,
+            Child = fillRect,
+        };
+        var stageTxt = new TextBlock
+        {
+            Text = CompactStageMiddle(Volatile.Read(ref latestMsg), 76),
+            Height = 20,
+            MaxLines = 1,
+            FontSize = 12.5,
+            FontWeight = FontWeight.Medium,
+            Foreground = ThemeManager.Brush(preset.TxtSecondary),
+            TextWrapping = TextWrapping.NoWrap,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        };
+        var cancelBtn = new Button
+        {
+            Content = "Cancel Operation",
+            Height = 38,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            CornerRadius = new CornerRadius(7),
+            FontSize = 13.5,
+            FontWeight = FontWeight.SemiBold,
+            Background = ThemeManager.Brush(preset.InputBg),
+            Foreground = ThemeManager.Brush("#DC2626"),
+            BorderBrush = ThemeManager.Brush("#FCA5A5"),
+            BorderThickness = new Thickness(1),
+        };
+        cancelBtn.Classes.Add("pqc-danger");
+        cancelBtn.Click += (_, _) =>
+        {
+            cancelBtn.IsEnabled = false;
+            cancelBtn.Content = "Cancelling…";
+            try { cts.Cancel(); } catch { }
+        };
+        dlg.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Escape)
+                try { cts.Cancel(); } catch { }
+        };
+
+        var root = new StackPanel
+        {
+            Spacing = 12,
+            Margin = new Thickness(24, 20),
+            Children = { topGrid, barTrack, stageTxt, cancelBtn },
+        };
+        dlg.Content = root;
+
+        long lastUiMs = 0;
+        uiHook = (pct, msg) =>
+        {
+            long now = sw.ElapsedMilliseconds;
+            if (pct < 99 && now - Interlocked.Read(ref lastUiMs) < 30) return;
+            Interlocked.Exchange(ref lastUiMs, now);
+            Dispatcher.UIThread.Post(() =>
+            {
+                int p = Math.Clamp(pct, 2, 99);
+                fillRect.Width = Math.Max(14.0, (barWidth * p) / 100.0);
+                pctTimeTxt.Text = $"{p}%  ·  {sw.Elapsed.TotalSeconds:F1}s";
+                if (!string.IsNullOrWhiteSpace(msg))
+                {
+                    stageTxt.Text = CompactStageMiddle(msg, 76);
+                    footerSink?.Invoke(msg);
+                }
+            });
+        };
+
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
+        timer.Tick += (_, _) =>
+        {
+            pctTimeTxt.Text = cts.IsCancellationRequested
+                ? $"CANCELLING  ·  {sw.Elapsed.TotalSeconds:F1}s"
+                : $"{Volatile.Read(ref latestPct)}%  ·  {sw.Elapsed.TotalSeconds:F1}s";
+        };
+
+        dlg.Opened += (_, _) =>
+        {
+            timer.Start();
+            if (workTask.IsCompleted)
+                try { dlg.Close(); } catch { }
+        };
+        dlg.Closed += (_, _) => timer.Stop();
+
+        _ = workTask.ContinueWith(_ => Dispatcher.UIThread.Post(() =>
+        {
+            try { dlg.Close(); } catch { }
+        }));
+
+        await dlg.ShowDialog(owner);
+
+        try
+        {
+            return (true, await workTask, false);
+        }
+        catch (OperationCanceledException)
+        {
+            return (false, default, true);
+        }
+    }
+
     public static async Task<string?> PromptTextAsync(
         Window owner,
         FortressThemePreset preset,
