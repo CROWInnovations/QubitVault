@@ -1583,7 +1583,8 @@ public static class CryptoEngine
         JsonObject? hardwareKemPriv = null,
         byte[]? extraFactorSecret = null,
         JsonObject? trustedSignerPub = null,
-        bool requireSignature = false)
+        bool requireSignature = false,
+        Func<JsonObject, (Stream Sink, bool SinglePassDirectExtract)>? createPayloadSinkFromManifest = null)
     {
         if (containerStream is null || !containerStream.CanRead || !containerStream.CanSeek)
             throw new ArgumentException("Container input stream must be readable and seekable.");
@@ -1768,10 +1769,21 @@ public static class CryptoEngine
             var manifestObj = JsonNode.Parse(Encoding.UTF8.GetString(manifestPlain))?.AsObject()
                 ?? throw new InvalidDataException("Invalid inner manifest JSON.");
 
-            // Fast path for listOnly / Browse: skip decrypting gigabytes of payload chunks!
-            if (outCompressedPayload is not null)
+            Stream? payloadSink = outCompressedPayload;
+            bool singlePassDirect = false;
+            if (payloadSink is null && createPayloadSinkFromManifest is not null)
             {
-                OperationProgressContext.Report(18, $"Authenticated header · parallel-decrypting {chunkCount:N0} PQC AEAD chunk(s) across {Environment.ProcessorCount} threads…");
+                (payloadSink, singlePassDirect) = createPayloadSinkFromManifest(manifestObj);
+            }
+
+            // Fast path for listOnly / Browse: skip decrypting gigabytes of payload chunks!
+            if (payloadSink is not null)
+            {
+                OperationProgressContext.Report(
+                    singlePassDirect ? 10 : 18,
+                    singlePassDirect
+                        ? $"Authenticated header · parallel-unsealing & unpacking {chunkCount:N0} PQC chunk(s) across {Environment.ProcessorCount} threads…"
+                        : $"Authenticated header · parallel-decrypting {chunkCount:N0} PQC AEAD chunk(s) across {Environment.ProcessorCount} threads…");
                 containerStream.Seek(chunksStartPos, SeekOrigin.Begin);
                 const int WaveChunks = 64;
                 byte[][] ctWave = new byte[WaveChunks][];
@@ -1816,19 +1828,22 @@ public static class CryptoEngine
 
                     for (int w = 0; w < waveCount; w++)
                     {
-                        outCompressedPayload.Write(ptWave[w]);
+                        payloadSink.Write(ptWave[w]);
                         ctWave[w] = null!;
                         ptWave[w] = null!;
                     }
 
                     idx += (uint)waveCount;
-                    int pct = 20 + (int)(((long)idx * 42L) / Math.Max(1u, chunkCount));
+                    int pct = singlePassDirect
+                        ? 12 + (int)(((long)idx * 85L) / Math.Max(1u, chunkCount))
+                        : 20 + (int)(((long)idx * 42L) / Math.Max(1u, chunkCount));
                     long approxBytes = (long)idx * headerChunkSize;
                     long approxTotal = (long)chunkCount * headerChunkSize;
                     string spd = CounterForensicCleaner.FormatThroughputAndEta(approxBytes, approxTotal, decSw.Elapsed.TotalSeconds);
-                    OperationProgressContext.Report(pct, $"Verifying & decrypting chunk #{idx:N0} / {chunkCount:N0}{(string.IsNullOrEmpty(spd) ? "" : " · " + spd)}");
+                    string stagePrefix = singlePassDirect ? "Unsealing & extracting chunk" : "Verifying & decrypting chunk";
+                    OperationProgressContext.Report(pct, $"{stagePrefix} #{idx:N0} / {chunkCount:N0}{(string.IsNullOrEmpty(spd) ? "" : " · " + spd)}");
                 }
-                outCompressedPayload.Flush();
+                payloadSink.Flush();
             }
 
             var audit = new JsonObject

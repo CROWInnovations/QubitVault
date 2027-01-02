@@ -369,18 +369,19 @@ public static class AppVaultEngine
 
         JsonObject? hwCapsule = null;
         JsonObject resealPub;
+        JsonObject resealPriv;
         if (needHwTpm)
         {
             var hwRec = CrossPlatformAuth.GetOrEnrollThisDevicePqcIdentity(stateDirOverride);
             var hwKemPub = hwRec["certificate"]!["kem_public"]!.AsObject();
             var (cap, kHw) = CryptoEngine.HybridKemEncapsulate(hwKemPub);
             hwCapsule = cap;
-            resealPub = SealAppVaultKeyslot(vaultDir, vaultId, opts.AuthMode, vaultDek, opts.Passphrase, opts.Argon2MemoryKiB, pwSalt, combSalt, hwCapsule, kHw, totpSecret, sigPriv);
+            (resealPub, resealPriv) = SealAppVaultKeyslot(vaultDir, vaultId, opts.AuthMode, vaultDek, opts.Passphrase, opts.Argon2MemoryKiB, pwSalt, combSalt, hwCapsule, kHw, totpSecret, sigPriv);
             CryptoEngine.Zeroize(kHw);
         }
         else
         {
-            resealPub = SealAppVaultKeyslot(vaultDir, vaultId, opts.AuthMode, vaultDek, opts.Passphrase, opts.Argon2MemoryKiB, pwSalt, combSalt, null, null, totpSecret, sigPriv);
+            (resealPub, resealPriv) = SealAppVaultKeyslot(vaultDir, vaultId, opts.AuthMode, vaultDek, opts.Passphrase, opts.Argon2MemoryKiB, pwSalt, combSalt, null, null, totpSecret, sigPriv);
         }
 
         // Preserve app icon in vaultDir so the shortcut keeps the app's authentic icon even after the original binary is shredded!
@@ -406,14 +407,14 @@ public static class AppVaultEngine
             string payloadQvault = Path.Combine(vaultDir, payloadFileName);
             using (var sealRange = OperationProgressContext.PushSubRange(26, 70, $"Encrypting '{cleanName}'"))
             {
-                SealStagingTreeToEncryptedPayload(stagingPackRoot, payloadQvault, vaultDek);
+                SealStagingTreeToEncryptedPayload(stagingPackRoot, payloadQvault, resealPub);
             }
 
             // Verify round-trip container integrity BEFORE shredding a single original file!
             OperationProgressContext.Report(71, "Verifying SHA-384 + BLAKE3 PQC container integrity before shredding cleartext…");
             using (var verRange = OperationProgressContext.PushSubRange(71, 79, "Verifying container digests"))
             {
-                VerifyEncryptedPayloadIntegrity(payloadQvault, vaultDek);
+                VerifyEncryptedPayloadIntegrity(payloadQvault, resealPriv);
             }
 
             string exeRelInProg = !string.IsNullOrWhiteSpace(opts.AppProgramDirToVault)
@@ -482,6 +483,7 @@ public static class AppVaultEngine
         finally
         {
             CryptoEngine.Zeroize(vaultDek);
+            resealPriv.Clear();
             try { if (Directory.Exists(stagingPackRoot)) ShredDirectoryTree3Pass(stagingPackRoot); } catch { }
         }
     }
@@ -1149,7 +1151,7 @@ public static class AppVaultEngine
     // INTERNAL CRYPTOGRAPHIC KEYSLOT & P384-MLKEM1024 ZERO-PASSWORD RE-SEAL
     // =========================================================================
 
-    private static JsonObject SealAppVaultKeyslot(
+    private static (JsonObject ResealPub, JsonObject ResealPriv) SealAppVaultKeyslot(
         string vaultDir,
         string vaultId,
         AppVaultAuthMode mode,
@@ -1188,7 +1190,7 @@ public static class AppVaultEngine
         {
             ["vault_id"] = vaultId,
             ["dek_b64"] = CryptoEngine.B64E(vaultDek),
-            ["reseal_kem_private"] = resealPriv,
+            ["reseal_kem_private"] = resealPriv.DeepClone(),
             ["totp_secret_b32"] = totpSecretB32 ?? "",
         };
         byte[] nonce = CryptoEngine.GenerateConditionedSeed(12, $"APP-VAULT-SLOT-NONCE|{vaultId}");
@@ -1209,7 +1211,7 @@ public static class AppVaultEngine
         var sig = CryptoEngine.SignComposite(CryptoEngine.CanonicalJsonBytes(slot), sigPriv);
         var env = new JsonObject { ["slot"] = slot, ["signature"] = sig };
         CodecsAndVolumes.AtomicWrite(Path.Combine(vaultDir, "keyslot.bin"), CryptoEngine.CanonicalJsonBytes(env));
-        return resealPub;
+        return (resealPub, resealPriv);
     }
 
     private static byte[] AuthenticateAppVaultDek(
@@ -1461,9 +1463,8 @@ public static class AppVaultEngine
         return stopped;
     }
 
-    private static void SealStagingTreeToEncryptedPayload(string stagingDir, string payloadOutPath, byte[] dek32)
+    private static void SealStagingTreeToEncryptedPayload(string stagingDir, string payloadOutPath, JsonObject resealKemPub)
     {
-        string passHex = Convert.ToHexStringLower(dek32);
         var subDirs = Directory.EnumerateDirectories(stagingDir).ToList();
         CodecsAndVolumes.CreatePqc7zArchive(
             subDirs,
@@ -1473,16 +1474,13 @@ public static class AppVaultEngine
             new ArchiveSecurityOptions
             {
                 AeadProfile = "CASCADE-AES256GCM-CHACHA20",
-                Passphrase = passHex,
-                Argon2MemoryKiB = 65536,
-                Argon2TimeCost = 3,
+                RecipientKemPub = resealKemPub.DeepClone().AsObject(),
             });
     }
 
-    private static void VerifyEncryptedPayloadIntegrity(string payloadPath, byte[] dek32)
+    private static void VerifyEncryptedPayloadIntegrity(string payloadPath, JsonObject resealKemPriv)
     {
-        string passHex = Convert.ToHexStringLower(dek32);
-        _ = CodecsAndVolumes.ExtractPqc7zArchive(payloadPath, "", passphrase: passHex, listOnly: true);
+        _ = CodecsAndVolumes.ExtractPqc7zArchive(payloadPath, "", recipientKemPriv: resealKemPriv, listOnly: true);
     }
 
     private static void UnsealEncryptedPayloadToSessionDir(string payloadPath, string sessionOutDir, byte[] authBundle)
@@ -1494,9 +1492,9 @@ public static class AppVaultEngine
         var slots = CodecsAndVolumes.InspectQZipHeaderSlots(payloadPath);
         bool usesKem = slots.ContainsKey("recipient_pqc_kem");
         if (usesKem)
-            CodecsAndVolumes.ExtractPqc7zArchive(payloadPath, sessionOutDir, passphrase: null, recipientKemPriv: resealPriv);
+            CodecsAndVolumes.ExtractPqc7zArchive(payloadPath, sessionOutDir, passphrase: null, recipientKemPriv: resealPriv, trustedEmptyOutputDir: true);
         else
-            CodecsAndVolumes.ExtractPqc7zArchive(payloadPath, sessionOutDir, passphrase: passHex);
+            CodecsAndVolumes.ExtractPqc7zArchive(payloadPath, sessionOutDir, passphrase: passHex, trustedEmptyOutputDir: true);
     }
 
     // =========================================================================

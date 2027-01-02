@@ -81,8 +81,8 @@ public sealed class FortressAvaloniaApp : Application
 
 public static class Program
 {
-    public const string VersionString = "2.6.3";
-    public const string BannerLine = "QZip v2.6.3 (Qubit Vault · qz) · Post-Quantum 7-Zip, App Vault & Multi-USB Vault (CROW Innovations · https://crowinnovations.com)";
+    public const string VersionString = "2.6.4";
+    public const string BannerLine = "QZip v2.6.4 (Qubit Vault · qz) · Post-Quantum 7-Zip, App Vault & Multi-USB Vault (CROW Innovations · https://crowinnovations.com)";
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool AttachConsole(int dwProcessId);

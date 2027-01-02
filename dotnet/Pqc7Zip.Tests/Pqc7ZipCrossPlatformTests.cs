@@ -1461,7 +1461,7 @@ public sealed class Pqc7ZipCrossPlatformTests
         var fvi = FileVersionInfo.GetVersionInfo(setupExe);
         Assert.Contains("CROW Innovations", fvi.CompanyName ?? "");
         Assert.Contains("QUBIT VAULT", fvi.ProductName ?? "");
-        Assert.Equal("2.6.3.0", fvi.FileVersion);
+        Assert.Equal("2.6.4.0", fvi.FileVersion);
 
         // 2. Verify embedded Win32 RT_MANIFEST (Windows 10/11 GUID + PerMonitorV2 + asInvoker) is present in PE resources
         string setupAscii = Encoding.UTF8.GetString(File.ReadAllBytes(setupExe), 0, (int)Math.Min(1024 * 1024, new FileInfo(setupExe).Length));
@@ -1490,7 +1490,7 @@ public sealed class Pqc7ZipCrossPlatformTests
             Assert.Contains("CROW Innovations", installedNotice);
             Assert.Contains("Section 4(d)", installedNotice);
             Assert.Contains("Igor Pavlov", installedNotice);
-            Assert.Equal("2.6.3.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
+            Assert.Equal("2.6.4.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
 
             // 4. NEGATIVE CORRUPTION TEST: Flip 1 bit in the embedded payload of a copied QubitVault-Setup.exe!
             //    Must fail SHA-384 verification (exit code != 0) AND leave the existing installed QubitVault.exe 100% untouched!
@@ -2971,8 +2971,8 @@ public sealed class Pqc7ZipCrossPlatformTests
                     pInst.WaitForExit(30000);
                     Assert.Equal(0, pInst.ExitCode);
                 }
-                Assert.Equal("2.6.3.0", FileVersionInfo.GetVersionInfo(Path.Combine(freshDir, "QubitVault.exe")).FileVersion);
-                Assert.Equal("2.6.3.0", FileVersionInfo.GetVersionInfo(Path.Combine(freshDir, "qz.exe")).FileVersion);
+                Assert.Equal("2.6.4.0", FileVersionInfo.GetVersionInfo(Path.Combine(freshDir, "QubitVault.exe")).FileVersion);
+                Assert.Equal("2.6.4.0", FileVersionInfo.GetVersionInfo(Path.Combine(freshDir, "qz.exe")).FileVersion);
                 Assert.Empty(Directory.GetFiles(freshDir, "*.bak"));
                 Assert.Empty(Directory.GetFiles(freshDir, "*.old"));
             }
@@ -3605,12 +3605,21 @@ public sealed class Pqc7ZipCrossPlatformTests
             Assert.Equal("app-vault-unvault", FortressAvaloniaApp.LaunchMode);
             Assert.Equal("appv_signal_99a1", FortressAvaloniaApp.TargetAppVaultId);
 
-            // 7. Verify monotonic 0% -> 100% streaming progress across CreateAppVault, Unlock, Seal & RestoreUnvaultedApplication!
+            // 7. Verify zero-temp-disk multi-core ZSTD App Vault unsealing, initial P384-MLKEM1024 seal, tamper rejection,
+            //    and smooth 0% -> 100% progress (including second-half 70%..95% ticks with zero 65% freeze!) across 600+ small & multi-frame files!
             var progTicks = new List<int>();
             string pDir = Path.Combine(td, "ProgStreamApp");
-            Directory.CreateDirectory(pDir);
+            Directory.CreateDirectory(Path.Combine(pDir, "attachments"));
             string pExe = Path.Combine(pDir, "ProgStream.exe");
-            File.WriteAllBytes(pExe, new byte[512 * 1024]);
+            // 9 MiB binary (> 4 x 2 MiB ZSTD frames + 36 x 256 KiB AEAD chunks) + 600 small attachment files!
+            byte[] bigPayload = RandomNumberGenerator.GetBytes(9 * 1024 * 1024);
+            // Make part of bigPayload compressible so multi-frame ZSTD exercises both compressed & raw/RLE blocks
+            Array.Fill<byte>(bigPayload, 0x5A, 2 * 1024 * 1024, 2 * 1024 * 1024);
+            File.WriteAllBytes(pExe, bigPayload);
+            string expectedExeSha = Convert.ToHexStringLower(SHA384.HashData(bigPayload));
+            for (int sf = 0; sf < 600; sf++)
+                File.WriteAllText(Path.Combine(pDir, "attachments", $"msg_{sf:D4}.json"), $"{{\"id\":{sf},\"body\":\"PQC-ZeroLag-SignalSim\"}}");
+
             using (var scope = OperationProgressContext.PushSink((pct, _) => { lock (progTicks) progTicks.Add(pct); }))
             {
                 var (pv, _, _) = AppVaultEngine.CreateAppVault(new AppVaultCreateOptions
@@ -3624,16 +3633,33 @@ public sealed class Pqc7ZipCrossPlatformTests
                 }, stateDirOverride: stateDir);
 
                 Assert.True(progTicks.Count >= 4, "CreateAppVault must stream multi-stage progress ticks.");
+                string qvaultPath = Path.Combine(pv.VaultDir, "ProgStream.qvault");
+                Assert.True(CodecsAndVolumes.InspectQZipHeaderSlots(qvaultPath).ContainsKey("recipient_pqc_kem"),
+                    "Newly created App Vault must use P384-MLKEM1024 from creation so first unlock avoids redundant double Argon2id!");
                 progTicks.Clear();
 
                 var pSess = AppVaultEngine.UnlockAndLaunchAppVault(
                     pv.VaultId, passphrase: "Progress-Stream-Test-2027!", launchProcess: false, stateDirOverride: stateDir);
-                Assert.True(progTicks.Count >= 3, "UnlockAndLaunchAppVault must stream progress ticks.");
+                Assert.True(progTicks.Count >= 4, "UnlockAndLaunchAppVault must stream smooth progress ticks.");
+                Assert.Contains(progTicks, p => p >= 68 && p <= 94);
+                Assert.Empty(Directory.GetFiles(pSess.SessionRootDir, ".*.tmp", SearchOption.AllDirectories));
+                Assert.Equal(expectedExeSha, Convert.ToHexStringLower(SHA384.HashData(File.ReadAllBytes(Path.Combine(pSess.SessionRootDir, "program_dir", "ProgStream.exe")))));
+                Assert.Equal(600, Directory.GetFiles(Path.Combine(pSess.SessionRootDir, "program_dir", "attachments")).Length);
                 progTicks.Clear();
 
                 AppVaultEngine.SealActiveAppVaultSession(pSess, stateDirOverride: stateDir);
                 Assert.True(progTicks.Count >= 3, "SealActiveAppVaultSession must stream progress ticks.");
                 progTicks.Clear();
+
+                // Negative security check: flipping 1 payload byte inside .qvault MUST fail closed and leave ZERO cleartext live_session!
+                byte[] origQvBytes = File.ReadAllBytes(qvaultPath);
+                byte[] tamperedQv = (byte[])origQvBytes.Clone();
+                tamperedQv[tamperedQv.Length - 128] ^= 0xFF;
+                File.WriteAllBytes(qvaultPath, tamperedQv);
+                Assert.ThrowsAny<Exception>(() =>
+                    AppVaultEngine.UnlockAndLaunchAppVault(pv.VaultId, passphrase: "Progress-Stream-Test-2027!", launchProcess: false, stateDirOverride: stateDir));
+                Assert.False(Directory.Exists(Path.Combine(pv.VaultDir, "live_session")), "Tampered .qvault must wipe live_session and fail closed!");
+                File.WriteAllBytes(qvaultPath, origQvBytes);
 
                 AppVaultEngine.RestoreUnvaultedApplication(
                     pv.VaultId, passphrase: "Progress-Stream-Test-2027!", stateDirOverride: stateDir);

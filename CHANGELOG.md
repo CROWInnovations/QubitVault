@@ -2,6 +2,13 @@
 
 All notable changes to **QZip (`QUBIT VAULT` · `qz`)** are documented in this file.
 
+## [2.6.4] - 2027-01-02
+### Improved & Accelerated (Zero Security Reduction / Lower Disk Footprint)
+- **Zero-Temp-Disk Single-Pass App Vault & `.qz` Extraction + Multi-Core Parallel Zstandard Decompression (`CodecsAndVolumes.cs`, `CryptoEngine.cs`, `AppVaultEngine.cs`)**:
+  - Eliminated the intermediate `600+ MB` `.qz_ext_comp_*.tmp` disk write/read pass by streaming each AEAD-verified `16 MiB` decrypted wave directly in RAM into **`ParallelZstdDecompressWriteStream`**, which parses RFC 8878 concatenated `2 MiB` Zstandard frames and decompresses them in parallel across up to 16 CPU cores (transparently falling back to streaming mode on external single-frame `> 8 MiB` ZSTD streams) while shrinking disk exposure.
+  - Eliminated `O(N²)` per-file `.tmp` directory scans (`PurgeOrphanStagingFilesInDirectory` now runs once per unique directory), right-sized file write buffers (`4 KB–256 KB` instead of `1 MB` per small file), skipped ThreadPool `Parallel.Invoke` barrier overhead on `< 256 KiB` writes, wrote directly inside freshly created ACL-locked App Vault `live_session` containers (which already enforce full directory rollback on any `SHA-384`/`BLAKE3` mismatch or cancel), and streamed continuous `12% -> 99%` progress updates so unlocking large multi-thousand-file apps like Signal glides smoothly with zero pause at `65%`.
+  - Sealed initial App Vault payloads with the vault's `P-384 + ML-KEM-1024` hybrid KEM key from creation (matching re-seal mode while `keyslot.bin` retains full `64 MiB` `Argon2id` + `ML-DSA-87` + `TPM/2FA` protection and backward-compatible read support for older vaults).
+
 ## [2.6.3] - 2027-01-02
 ### Fixed & Improved
 - **Zero-Clutter Invisible App Vault Background Watcher (`AppVaultLauncherWindow.cs`, `Program.cs`)**:
