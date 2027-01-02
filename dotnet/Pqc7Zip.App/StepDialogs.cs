@@ -1,9 +1,12 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Media.Imaging;
+using Avalonia.Platform;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using Pqc7Zip.Core;
@@ -1177,6 +1180,491 @@ public static class StepDialogs
         dlg.Opened += (_, _) => passBox.Focus();
         await dlg.ShowDialog(owner);
         return creds;
+    }
+
+    public static WriteableBitmap RenderQrCodeBitmap(string payload, int pixelsPerModule = 6, int quietZoneModules = 4)
+    {
+        bool[,] grid = QrCodeMatrix.EncodeUtf8(payload);
+        int modules = grid.GetLength(0);
+        int totalMods = modules + quietZoneModules * 2;
+        int pxSize = totalMods * Math.Clamp(pixelsPerModule, 3, 12);
+        int scale = pxSize / totalMods;
+
+        var bmp = new WriteableBitmap(new PixelSize(pxSize, pxSize), new Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Opaque);
+        using (var fb = bmp.Lock())
+        {
+            int stride = fb.RowBytes;
+            byte[] rowBuf = new byte[stride];
+            for (int py = 0; py < pxSize; py++)
+            {
+                int my = (py / scale) - quietZoneModules;
+                for (int px = 0; px < pxSize; px++)
+                {
+                    int mx = (px / scale) - quietZoneModules;
+                    bool dark = mx >= 0 && my >= 0 && mx < modules && my < modules && grid[my, mx];
+                    byte c = dark ? (byte)0x00 : (byte)0xFF;
+                    int off = px * 4;
+                    rowBuf[off] = c;
+                    rowBuf[off + 1] = c;
+                    rowBuf[off + 2] = c;
+                    rowBuf[off + 3] = 0xFF;
+                }
+                Marshal.Copy(rowBuf, 0, IntPtr.Add(fb.Address, py * stride), stride);
+            }
+        }
+        return bmp;
+    }
+
+    public static async Task ShowTotpQrEnrollmentModalAsync(
+        Window owner,
+        FortressThemePreset preset,
+        FortressUiSettings cfg,
+        string vaultName,
+        string totpSecretBase32,
+        string otpAuthUri)
+    {
+        if (!owner.IsVisible) return;
+        var dlg = CreateShell(owner, preset, cfg, $"Scan 2FA QR Code — {vaultName}", width: 500);
+
+        var root = new StackPanel { Spacing = 11, Margin = new Thickness(24, 20) };
+        root.Children.Add(Txt("Scan 2FA QR Code in Authenticator", 19.5, FontWeight.Bold, preset.TxtPrimary));
+        root.Children.Add(Txt(
+            $"Open Microsoft Authenticator or Google Authenticator on your phone and scan this QR code for '{vaultName}'. It rotates a fresh 6-digit code every 30 seconds completely offline.",
+            12.5, FontWeight.Normal, preset.TxtSecondary, wrap: true));
+
+        var qrBmp = RenderQrCodeBitmap(otpAuthUri, pixelsPerModule: 6, quietZoneModules: 4);
+        var qrHost = new Border
+        {
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Background = Brushes.White,
+            BorderBrush = ThemeManager.Brush(preset.BorderStrong),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(8),
+            Child = new Image
+            {
+                Source = qrBmp,
+                Width = 236,
+                Height = 236,
+                Stretch = Stretch.Uniform,
+            },
+        };
+        root.Children.Add(qrHost);
+
+        root.Children.Add(FieldLbl("Manual Base32 setup key (if typing instead of scanning)", preset));
+        var secBox = MakeBox(totpSecretBase32, "", preset);
+        secBox.IsReadOnly = true;
+        secBox.FontFamily = new FontFamily("Consolas, JetBrains Mono, monospace");
+
+        var copySecBtn = MakeSecondaryBtn("Copy Key", preset);
+        copySecBtn.Width = 110;
+        copySecBtn.Height = 36;
+        copySecBtn.Click += async (_, _) =>
+        {
+            if (dlg.Clipboard is not null)
+                await dlg.Clipboard.SetTextAsync(totpSecretBase32);
+            copySecBtn.Content = "Copied ✓";
+        };
+        var secGrid = new SpacedGrid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 8 };
+        secGrid.Children.Add(secBox);
+        Grid.SetColumn(copySecBtn, 1);
+        secGrid.Children.Add(copySecBtn);
+        root.Children.Add(secGrid);
+
+        root.Children.Add(FieldLbl("Optional: Test a 6-digit code from your phone before closing", preset));
+        var verifyBox = MakeBox("", "000000", preset);
+        verifyBox.FontFamily = new FontFamily("Consolas, JetBrains Mono, monospace");
+        var verifyStatus = Txt("", 12.5, FontWeight.SemiBold, "#15803D", wrap: true);
+        verifyStatus.IsVisible = false;
+
+        var testBtn = MakeSecondaryBtn("Test Code", preset);
+        testBtn.Width = 110;
+        testBtn.Height = 36;
+        testBtn.Click += (_, _) =>
+        {
+            var (okCode, _) = CrossPlatformAuth.VerifyTotpCode(totpSecretBase32, (verifyBox.Text ?? "").Trim(), null);
+            verifyStatus.Text = okCode
+                ? "✓ Phone Authenticator code verified!"
+                : "✕ Code did not match — check phone clock or re-scan QR code.";
+            verifyStatus.Foreground = ThemeManager.Brush(okCode ? "#15803D" : "#DC2626");
+            verifyStatus.IsVisible = true;
+        };
+        var verGrid = new SpacedGrid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 8 };
+        verGrid.Children.Add(verifyBox);
+        Grid.SetColumn(testBtn, 1);
+        verGrid.Children.Add(testBtn);
+        root.Children.Add(verGrid);
+        root.Children.Add(verifyStatus);
+
+        var doneBtn = MakePrimaryBtn("Done — 2FA Saved on Phone", preset, cfg);
+        doneBtn.Margin = new Thickness(0, 4, 0, 0);
+        doneBtn.Click += (_, _) => dlg.Close();
+        root.Children.Add(doneBtn);
+
+        dlg.Content = root;
+        await dlg.ShowDialog(owner);
+    }
+
+    public static async Task ShowEmergencyRecoveryKeyModalAsync(
+        Window owner,
+        FortressThemePreset preset,
+        FortressUiSettings cfg,
+        string vaultLabel,
+        string formattedRecoveryKey)
+    {
+        if (!owner.IsVisible) return;
+        var dlg = CreateShell(owner, preset, cfg, $"Emergency Recovery Key — {vaultLabel}", width: 540);
+
+        var root = new StackPanel { Spacing = 11, Margin = new Thickness(24, 20) };
+        root.Children.Add(Txt("Save Your 256-Bit Emergency Recovery Key", 19.5, FontWeight.Bold, preset.TxtPrimary));
+        root.Children.Add(Txt(
+            $"This one-time PQC Emergency Recovery Key can rescue '{vaultLabel}' if you ever forget your password or if a System-Locked PC's motherboard dies (all physical RAID-0 USB drives are still required). Store it offline in a safe place — Qubit Vault never saves a copy.",
+            12.5, FontWeight.Normal, preset.TxtSecondary, wrap: true));
+
+        var keyBox = new TextBox
+        {
+            Text = formattedRecoveryKey,
+            IsReadOnly = true,
+            TextWrapping = TextWrapping.Wrap,
+            MinHeight = 62,
+            FontSize = 13.5,
+            FontWeight = FontWeight.Bold,
+            FontFamily = new FontFamily("Consolas, JetBrains Mono, monospace"),
+            Background = ThemeManager.Brush(preset.InputBg),
+            Foreground = ThemeManager.Brush(preset.IsLight ? "#4E319A" : "#E9D5FF"),
+            BorderBrush = ThemeManager.Brush(preset.BorderStrong),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(12, 10),
+        };
+        root.Children.Add(keyBox);
+
+        var copyBtn = MakeSecondaryBtn("Copy Recovery Key", preset);
+        var saveBtn = MakeSecondaryBtn("Save .txt Backup…", preset);
+        copyBtn.Click += async (_, _) =>
+        {
+            if (dlg.Clipboard is not null)
+                await dlg.Clipboard.SetTextAsync(formattedRecoveryKey);
+            copyBtn.Content = "Copied ✓";
+        };
+        saveBtn.Click += async (_, _) =>
+        {
+            try
+            {
+                var f = await dlg.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+                {
+                    DefaultExtension = "txt",
+                    SuggestedFileName = $"{vaultLabel}-Emergency-Recovery-Key.txt",
+                    Title = "Save Emergency Recovery Key Offline",
+                });
+                if (ResolveStorageLocalPath(f) is { Length: > 0 } outP)
+                {
+                    string txt = $"QUBIT VAULT 256-Bit PQC Emergency Recovery Key\r\nVault: {vaultLabel}\r\nGenerated UTC: {DateTime.UtcNow:O}\r\n\r\n{formattedRecoveryKey}\r\n";
+                    CodecsAndVolumes.AtomicWrite(outP, System.Text.Encoding.UTF8.GetBytes(txt));
+                    saveBtn.Content = "Saved ✓";
+                }
+            }
+            catch { }
+        };
+
+        var actGrid = new SpacedGrid { ColumnDefinitions = new ColumnDefinitions("*,*"), ColumnSpacing = 10 };
+        actGrid.Children.Add(copyBtn);
+        Grid.SetColumn(saveBtn, 1);
+        actGrid.Children.Add(saveBtn);
+        root.Children.Add(actGrid);
+
+        var doneBtn = MakePrimaryBtn("I Have Saved My Emergency Recovery Key", preset, cfg);
+        doneBtn.Click += (_, _) => dlg.Close();
+        root.Children.Add(doneBtn);
+
+        dlg.Content = root;
+        await dlg.ShowDialog(owner);
+    }
+
+    public static async Task<string?> PromptRecoveryKeyUnlockAsync(
+        Window owner,
+        FortressThemePreset preset,
+        FortressUiSettings cfg,
+        string vaultLabel)
+    {
+        var dlg = CreateShell(owner, preset, cfg, $"Emergency Recovery Unlock — {vaultLabel}", width: 490);
+        var root = new StackPanel { Spacing = 11, Margin = new Thickness(24, 20) };
+        root.Children.Add(Txt("Unlock with Emergency Recovery Key", 19.5, FontWeight.Bold, preset.TxtPrimary));
+        root.Children.Add(Txt(
+            $"Enter your 256-bit Emergency Recovery Key (QVREC-XXXX-...) for '{vaultLabel}'. All physical RAID-0 USB drives must be attached.",
+            12.5, FontWeight.Normal, preset.TxtSecondary, wrap: true));
+
+        var keyBox = MakeBox("", "QVREC-XXXX-XXXX-XXXX-...", preset);
+        keyBox.FontFamily = new FontFamily("Consolas, JetBrains Mono, monospace");
+        root.Children.Add(keyBox);
+
+        var errTxt = Txt("", 12.5, FontWeight.SemiBold, "#DC2626", wrap: true);
+        errTxt.IsVisible = false;
+        root.Children.Add(errTxt);
+
+        string? result = null;
+        var cancelBtn = MakeSecondaryBtn("Cancel", preset);
+        var okBtn = MakePrimaryBtn("Unseal with Recovery Key", preset, cfg);
+
+        void Submit()
+        {
+            string raw = (keyBox.Text ?? "").Trim();
+            if (raw.Length < 20)
+            {
+                errTxt.Text = "Enter your full QVREC-... Emergency Recovery Key.";
+                errTxt.IsVisible = true;
+                return;
+            }
+            result = raw;
+            dlg.Close();
+        }
+
+        cancelBtn.Click += (_, _) => dlg.Close();
+        okBtn.Click += (_, _) => Submit();
+        dlg.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Escape) dlg.Close();
+            else if (e.Key == Key.Enter) Submit();
+        };
+
+        var btnRow = new SpacedGrid { ColumnDefinitions = new ColumnDefinitions("*,*"), ColumnSpacing = 10, Margin = new Thickness(0, 4, 0, 0) };
+        btnRow.Children.Add(cancelBtn);
+        Grid.SetColumn(okBtn, 1);
+        btnRow.Children.Add(okBtn);
+        root.Children.Add(btnRow);
+
+        dlg.Content = root;
+        dlg.Opened += (_, _) => keyBox.Focus();
+        await dlg.ShowDialog(owner);
+        return result;
+    }
+
+    public sealed record UsbRotationInput(
+        string CurrentPassphrase,
+        string CurrentTotpCode,
+        string NewPassphrase,
+        bool? EnableTotpOverride,
+        bool RotateTotpSecret,
+        string SsoSubject);
+
+    public static async Task<UsbRotationInput?> PromptUsbPasswordRotationAsync(
+        Window owner,
+        FortressThemePreset preset,
+        FortressUiSettings cfg,
+        UsbVaultSecurityPosture posture)
+    {
+        var dlg = CreateShell(owner, preset, cfg, $"Change Password / 2FA — {posture.VaultLabel}", width: 490);
+        var root = new StackPanel { Spacing = 10, Margin = new Thickness(24, 20) };
+        root.Children.Add(Txt("Rotate USB Vault Password & 2FA", 19.5, FontWeight.Bold, preset.TxtPrimary));
+        root.Children.Add(Txt(
+            "Re-wraps your PQC keyslots across all attached RAID-0 USB drives in < 1 second without re-encrypting your stored files.",
+            12.5, FontWeight.Normal, preset.TxtSecondary, wrap: true));
+
+        root.Children.Add(FieldLbl("Current vault passphrase", preset));
+        var curPass = MakeBox("", "Enter current passphrase", preset, password: true);
+        root.Children.Add(curPass);
+
+        TextBox? curTotp = null;
+        if (posture.Totp2FaRequired)
+        {
+            root.Children.Add(FieldLbl("Current 6-digit Authenticator code", preset));
+            curTotp = MakeBox("", "000000", preset);
+            curTotp.FontFamily = new FontFamily("Consolas, JetBrains Mono, monospace");
+            root.Children.Add(curTotp);
+        }
+
+        TextBox? ssoBox = null;
+        if (posture.SsoOidcRequired)
+        {
+            root.Children.Add(FieldLbl("Authorized SSO identity", preset));
+            ssoBox = MakeBox("", "operator@domain.local", preset);
+            root.Children.Add(ssoBox);
+        }
+
+        root.Children.Add(FieldLbl("New vault passphrase (min 8 characters — or re-enter current to rotate 2FA only)", preset));
+        var newPass1 = MakeBox("", "Enter new passphrase", preset, password: true);
+        root.Children.Add(newPass1);
+
+        root.Children.Add(FieldLbl("Confirm new vault passphrase", preset));
+        var newPass2 = MakeBox("", "Confirm new passphrase", preset, password: true);
+        root.Children.Add(newPass2);
+
+        var totpOpts = new List<ComboOption>
+        {
+            new("keep", posture.Totp2FaRequired ? "Keep existing Phone 2FA active" : "Keep Phone 2FA Off"),
+            new("enroll", posture.Totp2FaRequired ? "Rotate to new Phone 2FA QR Code" : "Enable Phone 2FA (Generate QR Code)"),
+        };
+        if (posture.Totp2FaRequired)
+            totpOpts.Add(new("disable", "Disable Phone 2FA"));
+
+        root.Children.Add(FieldLbl("Phone Authenticator 2FA setting", preset));
+        var totpCombo = new ComboBox
+        {
+            ItemsSource = totpOpts,
+            SelectedIndex = 0,
+            Height = 36,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Background = ThemeManager.Brush(preset.InputBg),
+            Foreground = ThemeManager.Brush(preset.TxtPrimary),
+            BorderBrush = ThemeManager.Brush(preset.BorderStrong),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(10, 5),
+        };
+        root.Children.Add(totpCombo);
+
+        var errTxt = Txt("", 12.5, FontWeight.SemiBold, "#DC2626", wrap: true);
+        errTxt.IsVisible = false;
+        root.Children.Add(errTxt);
+
+        UsbRotationInput? res = null;
+        var cancelBtn = MakeSecondaryBtn("Cancel", preset);
+        var saveBtn = MakePrimaryBtn("Rotate Vault Credentials", preset, cfg);
+
+        void Submit()
+        {
+            string cp = curPass.Text ?? "";
+            string np1 = newPass1.Text ?? "";
+            string np2 = newPass2.Text ?? "";
+            if (string.IsNullOrEmpty(cp))
+            {
+                errTxt.Text = "Enter your current vault passphrase.";
+                errTxt.IsVisible = true;
+                return;
+            }
+            if (np1.Length < 8)
+            {
+                errTxt.Text = "New passphrase must be at least 8 characters.";
+                errTxt.IsVisible = true;
+                return;
+            }
+            if (np1 != np2)
+            {
+                errTxt.Text = "New passphrases do not match.";
+                errTxt.IsVisible = true;
+                return;
+            }
+
+            string choice = (totpCombo.SelectedItem as ComboOption)?.Value ?? "keep";
+            bool? enableOverride = choice switch
+            {
+                "enroll" => true,
+                "disable" => false,
+                _ => null,
+            };
+            res = new UsbRotationInput(cp, (curTotp?.Text ?? "").Trim(), np1, enableOverride, choice == "enroll", (ssoBox?.Text ?? "").Trim());
+            dlg.Close();
+        }
+
+        cancelBtn.Click += (_, _) => dlg.Close();
+        saveBtn.Click += (_, _) => Submit();
+        dlg.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Escape) dlg.Close();
+            else if (e.Key == Key.Enter) Submit();
+        };
+
+        var btnRow = new SpacedGrid { ColumnDefinitions = new ColumnDefinitions("*,*"), ColumnSpacing = 10, Margin = new Thickness(0, 4, 0, 0) };
+        btnRow.Children.Add(cancelBtn);
+        Grid.SetColumn(saveBtn, 1);
+        btnRow.Children.Add(saveBtn);
+        root.Children.Add(btnRow);
+
+        dlg.Content = root;
+        dlg.Opened += (_, _) => curPass.Focus();
+        await dlg.ShowDialog(owner);
+        return res;
+    }
+
+    public static async Task<(string Passphrase, string TotpCode)?> PromptAppVaultRestoreAuthAsync(
+        Window owner,
+        FortressThemePreset preset,
+        FortressUiSettings cfg,
+        AppVaultSummary summary)
+    {
+        bool needPw = summary.AuthMode is AppVaultAuthMode.PasswordOnly or AppVaultAuthMode.PasswordAndTotp;
+        bool needTotp = summary.AuthMode is AppVaultAuthMode.TotpOnlyTpm or AppVaultAuthMode.PasswordAndTotp or AppVaultAuthMode.WindowsHelloAndTotp;
+
+        if (!needPw && !needTotp)
+        {
+            bool ok = await ConfirmAsync(
+                owner, preset, cfg,
+                $"Restore {summary.AppName} to Normal Unvaulted App?",
+                $"This will verify Windows Hello, permanently decrypt '{summary.AppName}' and its AppData back to their original folders, restore its normal shortcut, and remove the App Vault.",
+                "Verify & Restore App");
+            return ok ? ("", "") : null;
+        }
+
+        var dlg = CreateShell(owner, preset, cfg, $"Restore {summary.AppName}", width: 470);
+        var root = new StackPanel { Spacing = 10, Margin = new Thickness(24, 20) };
+        root.Children.Add(Txt($"Restore {summary.AppName} (Unvault)", 19.5, FontWeight.Bold, preset.TxtPrimary));
+        root.Children.Add(Txt(
+            $"Authenticate to decrypt '{summary.AppName}' back to its original folders and remove its PQC App Vault container.",
+            12.5, FontWeight.Normal, preset.TxtSecondary, wrap: true));
+
+        TextBox? pwBox = null;
+        if (needPw)
+        {
+            root.Children.Add(FieldLbl("App Vault passphrase", preset));
+            pwBox = MakeBox("", "Enter passphrase", preset, password: true);
+            root.Children.Add(pwBox);
+        }
+
+        TextBox? totpBox = null;
+        if (needTotp)
+        {
+            root.Children.Add(FieldLbl("6-digit Phone Authenticator code", preset));
+            totpBox = MakeBox("", "000000", preset);
+            totpBox.FontFamily = new FontFamily("Consolas, JetBrains Mono, monospace");
+            root.Children.Add(totpBox);
+        }
+
+        var errTxt = Txt("", 12.5, FontWeight.SemiBold, "#DC2626", wrap: true);
+        errTxt.IsVisible = false;
+        root.Children.Add(errTxt);
+
+        (string, string)? res = null;
+        var cancelBtn = MakeSecondaryBtn("Cancel", preset);
+        var okBtn = MakePrimaryBtn("Restore Unvaulted App", preset, cfg);
+
+        void Submit()
+        {
+            string pw = pwBox?.Text ?? "";
+            string code = (totpBox?.Text ?? "").Trim();
+            if (needPw && string.IsNullOrEmpty(pw))
+            {
+                errTxt.Text = "Enter your App Vault passphrase.";
+                errTxt.IsVisible = true;
+                return;
+            }
+            if (needTotp && code.Length < 6)
+            {
+                errTxt.Text = "Enter your 6-digit Phone Authenticator code.";
+                errTxt.IsVisible = true;
+                return;
+            }
+            res = (pw, code);
+            dlg.Close();
+        }
+
+        cancelBtn.Click += (_, _) => dlg.Close();
+        okBtn.Click += (_, _) => Submit();
+        dlg.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Escape) dlg.Close();
+            else if (e.Key == Key.Enter) Submit();
+        };
+
+        var btnRow = new SpacedGrid { ColumnDefinitions = new ColumnDefinitions("*,*"), ColumnSpacing = 10, Margin = new Thickness(0, 4, 0, 0) };
+        btnRow.Children.Add(cancelBtn);
+        Grid.SetColumn(okBtn, 1);
+        btnRow.Children.Add(okBtn);
+        root.Children.Add(btnRow);
+
+        dlg.Content = root;
+        dlg.Opened += (_, _) => (pwBox ?? totpBox ?? (Control)okBtn).Focus();
+        await dlg.ShowDialog(owner);
+        return res;
     }
 
     private static Window CreateShell(Window owner, FortressThemePreset preset, FortressUiSettings cfg, string title, double width)

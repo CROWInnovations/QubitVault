@@ -5,7 +5,7 @@ using System.Security.Cryptography;
 using System.Text;
 
 /// <summary>
-/// Pure C# Packager for QUBIT VAULT v2.5.6 (zero .ps1, .bat, .sh, or .py scripts).
+/// Pure C# Packager for QUBIT VAULT v2.6.0 (zero .ps1, .bat, .sh, or .py scripts).
 /// Produces ONLY clean standalone & installer binaries inside dist\:
 ///   - dist\QubitVault.exe        (Windows Single-File Standalone GUI + CLI + Self-Embedding USB Vault)
 ///   - dist\QubitVault-Setup.exe  (Windows Single-File Graphical & Silent Installer + Uninstaller)
@@ -16,7 +16,7 @@ internal static class PackagerProgram
     private const string Win32ManifestXml =
 @"<?xml version=""1.0"" encoding=""utf-8""?>
 <assembly manifestVersion=""1.0"" xmlns=""urn:schemas-microsoft-com:asm.v1"">
-  <assemblyIdentity version=""2.5.6.0"" processorArchitecture=""amd64"" name=""CROWInnovations.QubitVault.Setup"" type=""win32""/>
+  <assemblyIdentity version=""2.6.0.0"" processorArchitecture=""amd64"" name=""CROWInnovations.QubitVault.Setup"" type=""win32""/>
   <description>QUBIT VAULT (QZip) Post-Quantum 7-Zip &amp; Multi-USB Vault Setup</description>
   <trustInfo xmlns=""urn:schemas-microsoft-com:asm.v3"">
     <security>
@@ -159,11 +159,92 @@ internal static class PackagerProgram
             Console.WriteLine($"Packaged Standalone Windows EXE : {standaloneWinExe} ({new FileInfo(standaloneWinExe).Length:N0} B)");
             Console.WriteLine($"Packaged Windows Installer EXE  : {setupOutExe} ({new FileInfo(setupOutExe).Length:N0} B · SHA-384 sealed)");
             Console.WriteLine($"Packaged Standalone Linux Binary: {standaloneLinBin} ({new FileInfo(standaloneLinBin).Length:N0} B)");
+
+            // 5. On Windows dev/build hosts where QUBIT VAULT is already installed, automatically upgrade the local
+            //    installation in place (unless --skip-local-sync is passed or an active GUI/wipe job is running)
+            //    so Start Menu, Explorer right-click, PATH, and --watch-usb never lag behind dist\!
+            if (OperatingSystem.IsWindows() && !args.Any(a => a.Equals("--skip-local-sync", StringComparison.OrdinalIgnoreCase)))
+                TryAutoSyncExistingLocalWindowsInstall(setupOutExe);
+
             return 0;
         }
         finally
         {
             try { Directory.Delete(tempOut, recursive: true); } catch { }
+        }
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static void TryAutoSyncExistingLocalWindowsInstall(string setupOutExe)
+    {
+        try
+        {
+            using var hklmKey = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\QubitVault");
+            using var hkcuKey = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\QubitVault");
+            string pfExe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "QubitVault", "QubitVault.exe");
+            string usrExe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "QubitVault", "QubitVault.exe");
+
+            bool hasSys = hklmKey is not null || File.Exists(pfExe);
+            bool hasUsr = hkcuKey is not null || File.Exists(usrExe);
+            if (!hasSys && !hasUsr)
+                return;
+
+            // Never interrupt an active drive wipe or open interactive QubitVault GUI window during background build packaging
+            DateTime wipeCutoff = DateTime.UtcNow.AddSeconds(-75);
+            if (Directory.GetDirectories(Path.GetTempPath(), "qv_wipe_ipc_*")
+                .Any(d => File.Exists(Path.Combine(d, "progress.txt")) && File.GetLastWriteTimeUtc(Path.Combine(d, "progress.txt")) >= wipeCutoff))
+            {
+                Console.WriteLine("Skipped automatic local install sync because an active drive wipe is currently running.");
+                return;
+            }
+
+            bool hasOpenGuiWindow = Process.GetProcessesByName("QubitVault").Any(p =>
+            {
+                try { return p.MainWindowHandle != IntPtr.Zero; }
+                catch { return false; }
+                finally { p.Dispose(); }
+            });
+            if (hasOpenGuiWindow)
+            {
+                Console.WriteLine("Skipped automatic local install sync while a QUBIT VAULT GUI window is open (run dist\\QubitVault-Setup.exe --silent once closed).");
+                return;
+            }
+
+            bool isAdmin = false;
+            try
+            {
+                using var id = System.Security.Principal.WindowsIdentity.GetCurrent();
+                isAdmin = new System.Security.Principal.WindowsPrincipal(id).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+            }
+            catch { }
+
+            if (hasSys && !isAdmin)
+            {
+                Console.WriteLine("Note: System-wide QUBIT VAULT install detected; run dist\\QubitVault-Setup.exe to elevate and sync Program Files.");
+                return;
+            }
+
+            string scopeFlag = hasSys ? "--system" : "--user";
+            RunProcess(setupOutExe, ["--silent", scopeFlag]);
+            string activeExe = hasSys ? pfExe : usrExe;
+            if (File.Exists(activeExe))
+            {
+                try
+                {
+                    Process.Start(new ProcessStartInfo(activeExe, "--watch-usb")
+                    {
+                        WorkingDirectory = Path.GetDirectoryName(activeExe) ?? "",
+                        UseShellExecute = true,
+                        WindowStyle = ProcessWindowStyle.Hidden,
+                    });
+                }
+                catch { }
+            }
+            Console.WriteLine($"Auto-synced installed Windows QUBIT VAULT ({scopeFlag}) + retired any duplicate older copy.");
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Warning: Local install auto-sync skipped: {ex.Message}");
         }
     }
 

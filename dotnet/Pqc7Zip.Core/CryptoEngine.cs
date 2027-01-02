@@ -126,8 +126,8 @@ public static class CryptoEngine
     public const int MaxArgon2Parallelism = 16;
     public const int P384UncompressedPointSize = 97;
 
-    public static readonly string[] KemProfiles = ["X25519-MLKEM768", "P384-MLKEM1024"];
-    public static readonly string[] SigProfiles = ["MLDSA65-ED25519", "MLDSA87-ECDSAP384", "SLHDSA-SHA2-128S"];
+    public static readonly string[] KemProfiles = ["P384-MLKEM1024", "X25519-MLKEM768"];
+    public static readonly string[] SigProfiles = ["MLDSA87-ECDSAP384", "MLDSA65-ECDSAP384", "SLHDSA-SHA2-128S", "MLDSA65-ED25519"];
     public static readonly string[] AeadProfiles = ["AES-256-GCM", "CHACHA20-POLY1305", "CASCADE-AES256GCM-CHACHA20"];
 
     private static readonly object EntropyPoolLock = new();
@@ -846,16 +846,20 @@ public static class CryptoEngine
                 Zeroize(dsaSeed32);
             }
         }
-        else if (profile == "MLDSA87-ECDSAP384")
+        else if (profile is "MLDSA87-ECDSAP384" or "MLDSA65-ECDSAP384")
         {
             using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP384);
             cPk = EncodeUncompressedP384Point(ecdsa.ExportParameters(false).Q);
             cSk = ecdsa.ExportPkcs8PrivateKey();
 
-            byte[] dsaSeed32 = GenerateConditionedSeed(32, "FIPS204-MLDSA87-KEYGEN-XI-32B");
+            var mlParams = profile == "MLDSA87-ECDSAP384" ? MLDsaParameters.ml_dsa_87 : MLDsaParameters.ml_dsa_65;
+            string seedDom = profile == "MLDSA87-ECDSAP384"
+                ? "FIPS204-MLDSA87-KEYGEN-XI-32B"
+                : "FIPS204-MLDSA65-P384-KEYGEN-XI-32B";
+            byte[] dsaSeed32 = GenerateConditionedSeed(32, seedDom);
             try
             {
-                var pqPriv = MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_87, dsaSeed32);
+                var pqPriv = MLDsaPrivateKeyParameters.FromSeed(mlParams, dsaSeed32);
                 pqPk = pqPriv.GetPublicKeyEncoded();
                 pqSk = pqPriv.WithPreferredFormat(MLDsaPrivateKeyParameters.Format.EncodingOnly).GetEncoded();
             }
@@ -929,7 +933,7 @@ public static class CryptoEngine
                 mlSigner.BlockUpdate(domainMsg, 0, domainMsg.Length);
                 pqSig = mlSigner.GenerateSignature();
             }
-            else if (profile == "MLDSA87-ECDSAP384")
+            else if (profile is "MLDSA87-ECDSAP384" or "MLDSA65-ECDSAP384")
             {
                 byte[] cSk = B64D(signerPriv["classical_sk"]?.GetValue<string>(), 1024);
                 using var ecdsa = ECDsa.Create();
@@ -937,11 +941,15 @@ public static class CryptoEngine
                 cSig = ecdsa.SignData(domainMsg, HashAlgorithmName.SHA384, DSASignatureFormat.Rfc3279DerSequence);
                 Zeroize(cSk);
 
+                var mlParams = profile == "MLDSA87-ECDSAP384" ? MLDsaParameters.ml_dsa_87 : MLDsaParameters.ml_dsa_65;
+                string signDom = profile == "MLDSA87-ECDSAP384"
+                    ? "FIPS204-MLDSA87-SIGN-RND-32B"
+                    : "FIPS204-MLDSA65-P384-SIGN-RND-32B";
                 var pqParam = pqSk.Length == 32
-                    ? MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_87, pqSk)
-                    : MLDsaPrivateKeyParameters.FromEncoding(MLDsaParameters.ml_dsa_87, pqSk);
-                var mlSigner = new MLDsaSigner(MLDsaParameters.ml_dsa_87, deterministic: false);
-                mlSigner.Init(true, new ParametersWithRandom(pqParam, CreateConditionedDrbg("FIPS204-MLDSA87-SIGN-RND-32B")));
+                    ? MLDsaPrivateKeyParameters.FromSeed(mlParams, pqSk)
+                    : MLDsaPrivateKeyParameters.FromEncoding(mlParams, pqSk);
+                var mlSigner = new MLDsaSigner(mlParams, deterministic: false);
+                mlSigner.Init(true, new ParametersWithRandom(pqParam, CreateConditionedDrbg(signDom)));
                 mlSigner.BlockUpdate(domainMsg, 0, domainMsg.Length);
                 pqSig = mlSigner.GenerateSignature();
             }
@@ -1018,19 +1026,22 @@ public static class CryptoEngine
                 mlVerifier.BlockUpdate(domainMsg, 0, domainMsg.Length);
                 return mlVerifier.VerifySignature(pqSig);
             }
-            if (profile == "MLDSA87-ECDSAP384")
+            if (profile is "MLDSA87-ECDSAP384" or "MLDSA65-ECDSAP384")
             {
                 byte[] cPk = B64D(cPkB64, 256);
                 byte[] cSig = B64D(sigBundle["classical_sig"]?.GetValue<string>(), 256);
-                if (cPk.Length != P384UncompressedPointSize || pqPk.Length != 2592 || pqSig.Length != 4627)
+                int expPqPk = profile == "MLDSA87-ECDSAP384" ? 2592 : 1952;
+                int expPqSig = profile == "MLDSA87-ECDSAP384" ? 4627 : 3309;
+                if (cPk.Length != P384UncompressedPointSize || pqPk.Length != expPqPk || pqSig.Length != expPqSig)
                     return false;
 
                 using var ecdsa = ImportUncompressedP384Ecdsa(cPk);
                 if (!ecdsa.VerifyData(domainMsg, cSig, HashAlgorithmName.SHA384, DSASignatureFormat.Rfc3279DerSequence))
                     return false;
 
-                var mlVerifier = new MLDsaSigner(MLDsaParameters.ml_dsa_87, deterministic: true);
-                mlVerifier.Init(false, MLDsaPublicKeyParameters.FromEncoding(MLDsaParameters.ml_dsa_87, pqPk));
+                var mlParams = profile == "MLDSA87-ECDSAP384" ? MLDsaParameters.ml_dsa_87 : MLDsaParameters.ml_dsa_65;
+                var mlVerifier = new MLDsaSigner(mlParams, deterministic: true);
+                mlVerifier.Init(false, MLDsaPublicKeyParameters.FromEncoding(mlParams, pqPk));
                 mlVerifier.BlockUpdate(domainMsg, 0, domainMsg.Length);
                 return mlVerifier.VerifySignature(pqSig);
             }

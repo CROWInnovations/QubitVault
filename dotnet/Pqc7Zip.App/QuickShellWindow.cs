@@ -64,22 +64,22 @@ public sealed class QuickShellWindow : Window
         Icon = BrandAssets.GetWindowIcon();
         Title = action switch
         {
-            QuickShellAction.ComputePqcHash     => "QUBIT VAULT · PQC File Hash (BLAKE3 / SHA-384 / CRC-32)",
+            QuickShellAction.ComputePqcHash     => "QZip · PQC File Hash (BLAKE3 / SHA-384 / CRC-32)",
             QuickShellAction.QuickSealQz        => isMulti
-                                                    ? $"QUBIT VAULT · Batch Seal {_targetPaths.Count} Items to .qz (1 Password for All)"
-                                                    : "QUBIT VAULT · Quick Seal to .qz (PQC-Enabled)",
+                                                    ? $"QZip · Batch Seal {_targetPaths.Count} Items to .qz (1 Password for All)"
+                                                    : "QZip · Quick Seal to .qz (Qubit Vault PQC)",
             QuickShellAction.QuickCreateZip     => isMulti
-                                                    ? $"QUBIT VAULT · Batch Add {_targetPaths.Count} Items to .zip"
-                                                    : "QUBIT VAULT · Add to .zip Archive",
+                                                    ? $"QZip · Batch Add {_targetPaths.Count} Items to .zip"
+                                                    : "QZip · Add to .zip Archive",
             QuickShellAction.ExtractHere        => isMulti
-                                                    ? $"QUBIT VAULT · Batch Extract {_targetPaths.Count} Archives Here"
-                                                    : "QUBIT VAULT · Extract Here (QZip)",
+                                                    ? $"QZip · Batch Extract {_targetPaths.Count} Archives Here"
+                                                    : "QZip · Extract Here (Qubit Vault)",
             QuickShellAction.ExtractToSubfolder => isMulti
-                                                    ? $"QUBIT VAULT · Batch Extract {_targetPaths.Count} Archives to Subfolders"
-                                                    : "QUBIT VAULT · Extract to Subfolder (QZip)",
+                                                    ? $"QZip · Batch Extract {_targetPaths.Count} Archives to Subfolders"
+                                                    : "QZip · Extract to Subfolder (Qubit Vault)",
             _                                   => isMulti
-                                                    ? $"QUBIT VAULT · Batch Test {_targetPaths.Count} Archives (Qz)"
-                                                    : "QUBIT VAULT · Test Archive Integrity (Qz)",
+                                                    ? $"QZip · Batch Test {_targetPaths.Count} Archives (Qz)"
+                                                    : "QZip · Test Archive Integrity (Qz)",
         };
 
         Width = action == QuickShellAction.ComputePqcHash ? 640 : 600;

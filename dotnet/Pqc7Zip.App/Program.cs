@@ -17,6 +17,7 @@ public sealed class FortressAvaloniaApp : Application
 {
     public static string LaunchMode { get; set; } = "suite";
     public static string? TargetVaultPath { get; set; }
+    public static string? TargetAppVaultId { get; set; }
     public static string? ShellActionFlag { get; set; }
     public static string? ShellTargetPath { get; set; }
     public static IReadOnlyList<string> ShellTargetPaths { get; set; } = [];
@@ -34,7 +35,15 @@ public sealed class FortressAvaloniaApp : Application
                 ? ShellTargetPaths
                 : (!string.IsNullOrEmpty(ShellTargetPath) ? [ShellTargetPath] : []);
 
-            if (LaunchMode == "vault-login" && !string.IsNullOrWhiteSpace(TargetVaultPath))
+            if (LaunchMode == "app-vault-launch" && !string.IsNullOrWhiteSpace(TargetAppVaultId))
+            {
+                desktop.MainWindow = new AppVaultLauncherWindow(TargetAppVaultId);
+            }
+            else if (LaunchMode == "app-vault-unvault" && !string.IsNullOrWhiteSpace(TargetAppVaultId))
+            {
+                desktop.MainWindow = new AppVaultLauncherWindow(TargetAppVaultId, startInUnvaultMode: true);
+            }
+            else if (LaunchMode == "vault-login" && !string.IsNullOrWhiteSpace(TargetVaultPath))
             {
                 desktop.MainWindow = new VaultLoginWindow(TargetVaultPath);
             }
@@ -71,8 +80,8 @@ public sealed class FortressAvaloniaApp : Application
 
 public static class Program
 {
-    public const string VersionString = "2.5.6";
-    public const string BannerLine = "QUBIT VAULT v2.5.6 · QZip (qz) Post-Quantum 7-Zip & Multi-USB Vault (CROW Innovations · https://crowinnovations.com)";
+    public const string VersionString = "2.6.0";
+    public const string BannerLine = "QZip v2.6.0 (Qubit Vault · qz) · Post-Quantum 7-Zip, App Vault & Multi-USB Vault (CROW Innovations · https://crowinnovations.com)";
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool AttachConsole(int dwProcessId);
@@ -82,6 +91,7 @@ public static class Program
         "--add-dialog", "--quick-qz", "--quick-zip", "--open-archive",
         "--extract-dialog", "--extract-here", "--extract-subdir",
         "--test-archive", "--hash-file", "--usb-target", "--wipe-drive",
+        "--app-vault-setup", "--app-vault-unvault",
     ];
 
     public static (string LaunchMode, string? TargetVaultPath) DetectStartupModeForDirectory(string exeDirectory, string[] args)
@@ -284,6 +294,7 @@ public static class Program
     {
         FortressAvaloniaApp.LaunchMode = "suite";
         FortressAvaloniaApp.TargetVaultPath = null;
+        FortressAvaloniaApp.TargetAppVaultId = null;
         FortressAvaloniaApp.ShellActionFlag = null;
         FortressAvaloniaApp.ShellTargetPath = null;
         var targets = new List<string>();
@@ -296,6 +307,14 @@ public static class Program
                 FortressAvaloniaApp.LaunchMode = args[++i];
             else if (args[i] == "--vault" && i + 1 < args.Length)
                 FortressAvaloniaApp.TargetVaultPath = ValidateCliPath(args[++i], "--vault");
+            else if (args[i].Equals("--app-vault", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                string rawVid = args[++i].Trim().Trim('"').Trim();
+                if (!Regex.IsMatch(rawVid, @"^[A-Za-z0-9_-]{1,64}$"))
+                    throw new ArgumentException($"Invalid App Vault ID: {rawVid}");
+                FortressAvaloniaApp.LaunchMode = "app-vault-launch";
+                FortressAvaloniaApp.TargetAppVaultId = rawVid;
+            }
             else if (GuiActionFlags.Contains(args[i], StringComparer.OrdinalIgnoreCase) && i + 1 < args.Length)
             {
                 string flag = args[i].ToLowerInvariant();
@@ -311,6 +330,30 @@ public static class Program
         var dedup = targets.Distinct(cmp).ToList();
         FortressAvaloniaApp.ShellTargetPaths = dedup;
         FortressAvaloniaApp.ShellTargetPath = dedup.Count > 0 ? dedup[0] : null;
+
+        // Smart shortcut recognition:
+        // - If user right-clicks a vaulted shortcut -> "Unvault Application from QZip..." (--app-vault-unvault <path>),
+        //   OR accidentally clicks "Lock Application in QZip..." (--app-vault-setup <path>) on an ALREADY-vaulted shortcut,
+        //   extract <vaultId> directly and open the authenticated Unvault & Restore popup!
+        if (dedup.Count == 1 &&
+            (FortressAvaloniaApp.ShellActionFlag == "--app-vault-unvault" ||
+             FortressAvaloniaApp.ShellActionFlag == "--app-vault-setup"))
+        {
+            string? existingVid = AppVaultEngine.TryExtractVaultIdFromShortcut(dedup[0]);
+            if (!string.IsNullOrWhiteSpace(existingVid))
+            {
+                FortressAvaloniaApp.LaunchMode = "app-vault-unvault";
+                FortressAvaloniaApp.TargetAppVaultId = existingVid;
+                FortressAvaloniaApp.ShellActionFlag = null;
+                FortressAvaloniaApp.ShellTargetPaths = [];
+                FortressAvaloniaApp.ShellTargetPath = null;
+            }
+            else if (FortressAvaloniaApp.ShellActionFlag == "--app-vault-unvault")
+            {
+                // Not a vaulted shortcut — route cleanly to the App vault tab in MainWindow
+                FortressAvaloniaApp.ShellActionFlag = "--app-vault-setup";
+            }
+        }
     }
 
     /// <summary>
@@ -869,7 +912,7 @@ public static class Program
             Console.WriteLine("Formats : qz (QZip PQC Default · Unlimited 64-Bit Streaming), pqc7z (PQC), 7z, zip, tar.zst, tar, rar");
             Console.WriteLine("Codecs  : ZSTD, LZMA2, LZMA, PPMd, BZip2, Deflate, Brotli, LZ4, Store");
             Console.WriteLine("PQC KEM : P384-MLKEM1024 (FIPS 203 · 512-bit d||z seed), X25519-MLKEM768 (FIPS 203 · 512-bit d||z seed)");
-            Console.WriteLine("PQC SIG : MLDSA87-ECDSAP384 (FIPS 204 · 256-bit xi + hedged rnd), MLDSA65-ED25519, SLHDSA-SHA2-128S (FIPS 205)");
+            Console.WriteLine("PQC SIG : MLDSA87-ECDSAP384 (FIPS 204 · 256-bit xi + hedged rnd), MLDSA65-ECDSAP384, SLHDSA-SHA2-128S (FIPS 205)");
             Console.WriteLine("AEAD/KDF: CASCADE-AES256GCM-CHACHA20, AES-256-GCM, CHACHA20-POLY1305 | Argon2id (64..1024 MiB)");
             Console.WriteLine($"RNG/Seed: {seedAudit["cryptographic_extractor"]} -> {seedAudit["drbg"]} (Strength: {seedAudit["security_strength_bits"]}-bit · Health: {seedAudit["status"]})");
             Console.WriteLine("Hashes  : BLAKE3-256, SHA-384, SHA-512, SHA-256, CRC-32");

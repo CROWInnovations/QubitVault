@@ -1,47 +1,63 @@
 <div align="center">
-  <img src="docs/images/qubit_vault_hero_banner.png" alt="QUBIT VAULT — 7-Zip with Post-Quantum Encryption" width="100%" />
+  <img src="docs/images/qubit_vault_hero_banner.png" alt="QZip | QUBIT VAULT — 7-Zip with Post-Quantum Encryption" width="100%" />
 
   <p>
     <a href="https://crowinnovations.com"><img src="https://img.shields.io/badge/Engineered_by-CROW_Innovations-683AD7?style=flat-square" alt="CROW Innovations" /></a>
-    <img src="https://img.shields.io/badge/Version-2.5.6-5324B4?style=flat-square" alt="Version 2.5.6" />
+    <img src="https://img.shields.io/badge/Version-2.6.0-5324B4?style=flat-square" alt="Version 2.6.0" />
     <img src="https://img.shields.io/badge/NIST_PQC-FIPS_203_%7C_204_%7C_205-0F766E?style=flat-square" alt="NIST FIPS 203 204 205" />
     <img src="https://img.shields.io/badge/Platform-Windows_x64_%7C_Linux_x64-1D4ED8?style=flat-square" alt="Windows and Linux" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-334155?style=flat-square" alt="Apache-2.0 License" /></a>
   </p>
 
-  <h3>Future-Proof 7-Zip (<code>.qz</code>) with Full NIST Post-Quantum Cryptography &amp; Self-Contained 1–32 Drive Multi-USB Quantum RAID-0 Vaults</h3>
+  <h3>Future-Proof 7-Zip (<code>.qz</code>) with Full NIST Post-Quantum Cryptography, PQC App Vault &amp; Self-Contained 1–32 Drive Multi-USB Quantum RAID-0 Vaults</h3>
 </div>
 
-**QUBIT VAULT (`QZip` · `qz`)** is a native cross-platform C# archiver and portable multi-USB encryption suite built by **[CROW Innovations](https://crowinnovations.com)** to protect archives and removable drives against both modern classical attacks and *Harvest-Now, Decrypt-Later (HNDL)* quantum decryption.
+**QZip (`QUBIT VAULT` · `qz`)** is a native cross-platform C# archiver, desktop application mini-vault, and portable multi-USB encryption suite built by **[CROW Innovations](https://crowinnovations.com)** to protect archives, sensitive apps, and removable drives against both modern classical attacks and *Harvest-Now, Decrypt-Later (HNDL)* quantum decryption.
 
-> **Apache-2.0 Attribution & Shoutout:** Special credit and thanks go to **Igor Pavlov**, original creator of **[7-Zip](https://www.7-zip.org/)**. QUBIT VAULT is an independent cross-platform Post-Quantum Cryptography archiver and Multi-USB Quantum RAID-0 suite engineered by **CROW Innovations**.
+> **Apache-2.0 Attribution & Shoutout:** Special credit and thanks go to **Igor Pavlov**, original creator of **[7-Zip](https://www.7-zip.org/)**. QZip (`QUBIT VAULT`) is an independent cross-platform Post-Quantum Cryptography archiver and Multi-USB Quantum RAID-0 suite engineered by **CROW Innovations**.
 
 ---
 
 ## Native Desktop Interface (Full-Width Pages, Button Target Picker & Light/Dark Mode)
 
-QUBIT VAULT opens cleanly with **no pre-loaded default directory**—pick any directory or file(s) via the top action buttons (or drag-and-drop) to inspect them in the structured bottom target table (`Drive`, `Directory Location`, `Selected Folder / File Name(s)`, `Files / Type`, `Total Size`, `Modified`), while right-clicking any file in Explorer or Linux opens an instant standalone **PQC Hash Popup Window**:
+**QZip (`QUBIT VAULT`)** opens cleanly with **no pre-loaded default directory**—pick any directory or file(s) via the top action buttons (or drag-and-drop) to inspect them in the structured bottom target table (`Drive`, `Directory Location`, `Selected Folder / File Name(s)`, `Files / Type`, `Total Size`, `Modified`), while right-clicking any file in Explorer or Linux opens an instant standalone **PQC Hash Popup Window**:
 
-![Qubit Vault 2.5.6 Create Archive with Selected Targets](docs/images/ui_main_light.png)
+![QZip 2.6.0 Create Archive with Selected Targets](docs/images/ui_main_light.png)
 
 | Right-Click Standalone PQC Hash Popup (`BLAKE3` / `SHA-384` / `CRC-32`) | Local User vs Everyone Installer Prompt (`QubitVault-Setup.exe`) |
 | --- | --- |
 | ![Standalone Right-Click PQC Hash Popup](docs/images/ui_pqc_hash_popup.png) | ![Local User vs Everyone Installer Prompt](docs/images/ui_installer_prompt.png) |
 
 <details>
-<summary><b>View Clean Startup, Dark Mode, Settings Scope &amp; About Popup Screenshots</b></summary>
+<summary><b>View Clean Startup, Dark Mode, PQC App Vault, Settings Scope &amp; About Popup Screenshots</b></summary>
 <br />
 
-![Qubit Vault 2.5.6 Clean Startup](docs/images/ui_clean_startup.png)
+![QZip 2.6.0 Clean Startup](docs/images/ui_clean_startup.png)
 
-![Qubit Vault 2.5.6 Dark Mode](docs/images/ui_main_dark.png)
+![QZip 2.6.0 Dark Mode](docs/images/ui_main_dark.png)
 
-![Qubit Vault 2.5.6 Counter-Forensic Cleaner Page](docs/images/ui_cleaner_page.png)
+![QZip 2.6.0 PQC Application Mini-Vault Page](docs/images/ui_app_vault_page.png)
+
+![QZip 2.6.0 Counter-Forensic Cleaner Page](docs/images/ui_cleaner_page.png)
 
 ![USER vs SYSTEM Integration Scope](docs/images/ui_settings_scope.png)
 
-![About Qubit Vault 2.5.6](docs/images/ui_about_popup.png)
+![About QZip 2.6.0](docs/images/ui_about_popup.png)
 </details>
+
+---
+
+## PQC Application Mini-Vault ("App Shield" — Zero-Docker Desktop App Protection)
+
+Right-click any installed desktop application shortcut (`.lnk` / `.desktop`) or `.exe` -> **`Lock Application in QZip App Vault...`** to seal sensitive messengers, notes, or wallets (such as Signal, Telegram, Obsidian, or Thunderbird) **and** their `AppData\Roaming` / `AppData\Local` databases inside an `ML-KEM-1024 + P-384 + ML-DSA-87 + Cascade AES-256-GCM/ChaCha20` container (`AppVaults\<AppName>_Vault_<id>\<AppName>.qvault`) and 3-pass shred cleartext files when closed:
+
+| `QZip` PQC App Vault Management & `Force Stop & Seal` | Shortcut Unlock & 1-Click `Unvault & Restore` Gate |
+| --- | --- |
+| ![QZip App Vault Page](docs/images/ui_app_vault_page.png) | ![QZip Shortcut Unlock and Unvault Popup](docs/images/ui_app_unlock_popup.png) |
+
+- **5 Unlock Options**: Choose **Passphrase Only** (`Argon2id` 64 MiB), **Windows Hello / PIN** (TPM PQC seal), **6-Digit Phone Authenticator Code Only** (offline scannable QR code cryptographically bound to this PC's Hardware TPM seal), or **Dual-Factor**.
+- **Original App Icon + Corner QZip Lock Badge**: Keeps each application's recognizable icon overlaid with a crisp corner Qubit Vault USB shield badge.
+- **Per-Process `TEMP` Isolation, Auto-Seal on Exit / `Win + L` & 1-Click Unvault**: Isolates `TEMP`/`TMP` strictly to the launched app process, re-seals automatically with zero password prompt via `P384-MLKEM1024` public key when the app closes or `Win + L` locks your screen, includes **`Force Stop & Seal`** for lingering background helpers/services, and lets you **`Unvault & Restore`** directly from the shortcut popup or right-click menu.
 
 ---
 
@@ -87,7 +103,7 @@ Every defense layer is operator-controlled so you can dial in the exact security
 
 | Capability | How It Protects Your Data |
 | --- | --- |
-| **NIST Post-Quantum Core** | **FIPS 203** Hybrid `ECDH-P384 + ML-KEM-1024` (`HKDF-SHA-512`) & `X25519 + ML-KEM-768`; **FIPS 204** `ML-DSA-87 + ECDSA-P384` & `ML-DSA-65 + Ed25519`; **FIPS 205** stateless `SLH-DSA-SHA2-128s`. |
+| **NIST Post-Quantum Core** | **FIPS 203** Hybrid `ECDH-P384 + ML-KEM-1024` (`HKDF-SHA-512`) & `X25519 + ML-KEM-768`; **FIPS 204** `ML-DSA-87 + ECDSA-P384` & `ML-DSA-65 + ECDSA-P384` (Post-2027 NIST `P-384+` compliant); **FIPS 205** stateless `SLH-DSA-SHA2-128s`. |
 | **Dual-Key Cascade AEAD & KDF** | `Argon2id` (`64–256 MiB` RAM) + independent-key Cascade **`AES-256-GCM` + `ChaCha20-Poly1305`** with encrypted archive & vault filenames. |
 | **4-Layer Unlock Controls** | Combine **Passphrase** + **Hardware-ID PQC Lock** (binds decryption to a specific PC's `ML-KEM-1024` identity) + **6-Digit TOTP Authenticator 2FA** + **SSO Identity**. |
 | **Silent 3-Pass Self-Destruct** | Optional failsafes execute an immediate 3-pass cryptographic shred of vault headers and stripes on **max failed login attempts**, **first-fail countdown expiry**, **dead-man inactivity days**, or a **Panic / Duress Password**. |
@@ -101,7 +117,7 @@ Every defense layer is operator-controlled so you can dial in the exact security
 Download ready-to-run single-file binaries from **[GitHub Releases](../../releases)**:
 
 1. **`QubitVault.exe`** *(Windows x64 Standalone)* — Zero-install Desktop GUI, full `7z`-compatible CLI (`QubitVault.exe a|x|l|t|h|...`), and self-embedding USB Vault engine.
-2. **`QubitVault-Setup.exe`** *(Windows x64 Local User / Everyone Installer & Uninstaller)* — `SHA-384`-verified progress-bar installer (`Local User Only` in `%LOCALAPPDATA%\Programs\QubitVault` with no Admin required, or `Everyone` in `C:\Program Files\QubitVault` via UAC) that installs `QubitVault.exe`, adds the synchronous **`qz.exe` CLI to Windows `PATH`** (run `qz` anywhere in PowerShell or CMD just like `7z`), registers the Windows Explorer **`QUBIT VAULT (QZip)`** right-click menu across **files, folders, and drives in This PC** (including **`Wipe Drive / Free Space... (Cleaner)`**, **`Add to .qz Archive`**, **`Open / Setup QUBIT VAULT USB Drive`**, and the standalone PQC Hash popup), `.qz` file association, USB Vault insertion watcher, and dedicated **`Uninstall.exe`** (in Start Menu & Windows **Settings -> Installed apps**).
+2. **`QubitVault-Setup.exe`** *(Windows x64 Local User / Everyone Installer & Uninstaller)* — `SHA-384`-verified progress-bar installer (`Local User Only` in `%LOCALAPPDATA%\Programs\QubitVault` with no Admin required, or `Everyone` in `C:\Program Files\QubitVault` via UAC, with automatic upgrade scope-mismatch protection) that installs `QubitVault.exe`, adds the synchronous **`qz.exe` CLI to Windows `PATH`** (run `qz` anywhere in PowerShell or CMD just like `7z`), registers the Windows Explorer **`QZip (Qubit Vault)`** right-click menu across **files, shortcuts, folders, and drives in This PC** (including **`Lock Application in QZip App Vault...`**, **`Unvault Application from QZip...`**, **`Wipe Drive / Free Space... (Cleaner)`**, **`Add to .qz Archive`**, **`Open / Setup QZip Qubit Vault USB Drive`**, and the standalone PQC Hash popup), `.qz` file association, USB Vault insertion watcher, and dedicated **`Uninstall.exe`** (in Start Menu & Windows **Settings -> Installed apps**).
 3. **`qz-linux-x64`** *(Linux x64 Standalone & Self-Installer)* — Run `./qz-linux-x64` for the Desktop GUI, `./qz-linux-x64 a|x|l|t|h|...` for the CLI, or `./qz-linux-x64 install` to register Nautilus / Dolphin / Nemo right-click menus and `~/.local/bin/qz` on `PATH`.
 
 ---

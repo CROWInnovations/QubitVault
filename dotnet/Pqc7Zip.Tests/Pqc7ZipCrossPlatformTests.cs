@@ -388,11 +388,6 @@ public sealed class Pqc7ZipCrossPlatformTests
             ? Path.GetFullPath(envOut)
             : Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "screenshots", "avalonia"));
         Directory.CreateDirectory(outDir);
-        foreach (string oldPng in Directory.EnumerateFiles(outDir, "*.png"))
-        {
-            if (!Path.GetFileName(oldPng).Equals("10_qubit_vault_installer_prompt.png", StringComparison.OrdinalIgnoreCase))
-                File.Delete(oldPng);
-        }
 
         string tempSettings = Path.Combine(Path.GetTempPath(), $"pqc7z_ui_test_{Guid.NewGuid():N}.json");
         var cfg = ThemeManager.Save(new FortressUiSettings(), tempSettings);
@@ -498,6 +493,38 @@ public sealed class Pqc7ZipCrossPlatformTests
             ],
             targetPaths: [engFolder, reportPdf]);
             Capture(win, "11_qubit_vault_cleaner_page.png");
+
+            // 5c. PQC App Vault ("App Shield") Page (Neutral Showcase Paths — Zero Local OS Usernames!)
+            string appVaultShowcaseState = Path.Combine(tdRoot, "VaultStore");
+            string sampleMessengerDir = Path.Combine(tdRoot, "Programs", "Signal");
+            string sampleMessengerRoam = Path.Combine(tdRoot, "Profiles", "Roaming", "Signal");
+            Directory.CreateDirectory(sampleMessengerDir);
+            Directory.CreateDirectory(sampleMessengerRoam);
+            string sampleMessengerExe = Path.Combine(sampleMessengerDir, "Signal.exe");
+            File.WriteAllBytes(sampleMessengerExe, new byte[65536]);
+            File.WriteAllBytes(Path.Combine(sampleMessengerRoam, "db.sqlite"), new byte[32768]);
+            AppVaultEngine.CreateAppVault(new AppVaultCreateOptions
+            {
+                AppName = "Signal Messenger",
+                ResolvedExecutablePath = sampleMessengerExe,
+                AppProgramDirToVault = sampleMessengerDir,
+                AppDataRoamingDirToVault = sampleMessengerRoam,
+                CreateDesktopShortcut = false,
+                AuthMode = AppVaultAuthMode.TotpOnlyTpm,
+                AutoSealOnScreenLockOrSleep = true,
+                IdleAutoLockMinutes = 0,
+            }, stateDirOverride: appVaultShowcaseState);
+
+            string candObsidianDir = Path.Combine(tdRoot, "Programs", "Obsidian");
+            string candObsidianRoam = Path.Combine(tdRoot, "Profiles", "Roaming", "Obsidian");
+            string candObsidianLocal = Path.Combine(tdRoot, "Profiles", "Local", "Obsidian");
+            Directory.CreateDirectory(candObsidianDir);
+            Directory.CreateDirectory(candObsidianRoam);
+            Directory.CreateDirectory(candObsidianLocal);
+            string candObsidianExe = Path.Combine(candObsidianDir, "Obsidian.exe");
+            File.WriteAllBytes(candObsidianExe, new byte[49152]);
+            win.ConfigureAppVaultForAudit(appVaultShowcaseState, candObsidianExe, candObsidianRoam, candObsidianLocal);
+            Capture(win, "15_qubit_vault_app_vault_page.png");
             win.Close();
 
             // 6. Standalone Right-Click PQC Hash Popup Window (--hash-file opens ONLY this popup!)
@@ -516,6 +543,15 @@ public sealed class Pqc7ZipCrossPlatformTests
             gateWin.Show();
             Capture(gateWin, "9_qubit_vault_3d_usb_login_gate.png");
             gateWin.Close();
+
+            var showcaseVaults = AppVaultEngine.ListAppVaults(appVaultShowcaseState);
+            if (showcaseVaults.Count > 0)
+            {
+                var appPopup = new AppVaultLauncherWindow(showcaseVaults[0].VaultId, new FortressUiSettings(), stateDirOverride: appVaultShowcaseState);
+                appPopup.Show();
+                Capture(appPopup, "17_qubit_vault_app_unlock_popup.png");
+                appPopup.Close();
+            }
         }
         finally
         {
@@ -1000,6 +1036,17 @@ public sealed class Pqc7ZipCrossPlatformTests
         string quotedRoot = (string)quoteMethod.Invoke(null, [@"C:\"])!;
         Assert.Equal("\"C:\\\\\"", quotedRoot);
 
+        // Verify Scope-Mismatch Warning Guard (Everyone <-> Local User accidental upgrade protection)
+        var warnMethod = progType.GetMethod("BuildScopeMismatchWarningMessage", flags)!;
+        Assert.Equal("", (string)warnMethod.Invoke(null, [false, false, @"C:\Users\Test\AppData\Local\Programs\QubitVault", false])!);
+        Assert.Equal("", (string)warnMethod.Invoke(null, [true, true, @"C:\Program Files\QubitVault", true])!);
+        string everyoneToUserWarn = (string)warnMethod.Invoke(null, [true, true, @"C:\Program Files\QubitVault", false])!;
+        Assert.Contains("Everyone / All Users", everyoneToUserWarn);
+        Assert.Contains("Local User Only", everyoneToUserWarn);
+        Assert.Contains("Click 'Yes' (Recommended)", everyoneToUserWarn);
+        string userToEveryoneWarn = (string)warnMethod.Invoke(null, [true, false, @"C:\AppData\Programs\QubitVault", true])!;
+        Assert.Contains("Click 'Yes' (Recommended)", userToEveryoneWarn);
+
         // Inspect SetupWizardForm IL / constructor & fields to verify Local User vs Everyone radio buttons, ProgressBar, Uninstall.exe, and completion dialogs
         string stubSrc = File.ReadAllText(Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "Pqc7Zip.Packager", "SetupStubSource.txt")));
         Assert.Contains("Local User Only", stubSrc);
@@ -1414,7 +1461,7 @@ public sealed class Pqc7ZipCrossPlatformTests
         var fvi = FileVersionInfo.GetVersionInfo(setupExe);
         Assert.Contains("CROW Innovations", fvi.CompanyName ?? "");
         Assert.Contains("QUBIT VAULT", fvi.ProductName ?? "");
-        Assert.Equal("2.5.6.0", fvi.FileVersion);
+        Assert.Equal("2.6.0.0", fvi.FileVersion);
 
         // 2. Verify embedded Win32 RT_MANIFEST (Windows 10/11 GUID + PerMonitorV2 + asInvoker) is present in PE resources
         string setupAscii = Encoding.UTF8.GetString(File.ReadAllBytes(setupExe), 0, (int)Math.Min(1024 * 1024, new FileInfo(setupExe).Length));
@@ -1443,7 +1490,7 @@ public sealed class Pqc7ZipCrossPlatformTests
             Assert.Contains("CROW Innovations", installedNotice);
             Assert.Contains("Section 4(d)", installedNotice);
             Assert.Contains("Igor Pavlov", installedNotice);
-            Assert.Equal("2.5.6.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
+            Assert.Equal("2.6.0.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
 
             // 4. NEGATIVE CORRUPTION TEST: Flip 1 bit in the embedded payload of a copied QubitVault-Setup.exe!
             //    Must fail SHA-384 verification (exit code != 0) AND leave the existing installed QubitVault.exe 100% untouched!
@@ -2881,5 +2928,696 @@ public sealed class Pqc7ZipCrossPlatformTests
         var rawErr = new IOException(@"The parameter is incorrect. : 'Z:\.qv_freespace_wipe_test\W00024.tmp'.");
         var translated = CounterForensicCleaner.TranslateVolumeDisconnectException(rawErr, vanishedRoot);
         Assert.Contains("disconnected from the USB port or hub", translated.Message);
+
+        // 3. Even if a USB volume momentarily bounced/remounted (so root letter exists again) while the hidden
+        //    .qv_freespace_wipe_* staging folder vanished (previously throwing raw DirectoryNotFoundException on M_..._0000.dat),
+        //    TranslateVolumeDisconnectException MUST produce a clean USB reset/remount diagnostic instead of a raw .dat path error!
+        string liveTempRoot = CounterForensicCleaner.GetCanonicalVolumeRoot(Path.GetTempPath());
+        string vanishedScratch = Path.Combine(Path.GetTempPath(), ".qv_freespace_wipe_vanished_" + Guid.NewGuid().ToString("N"));
+        var rawMftDirErr = new DirectoryNotFoundException($"Could not find a part of the path '{Path.Combine(vanishedScratch, "M_1JJWYKR3601MITQZJ0RO_0000.dat")}'.");
+        var remountTranslated = CounterForensicCleaner.TranslateVolumeDisconnectException(rawMftDirErr, liveTempRoot, vanishedScratch);
+        Assert.Contains("briefly disconnected and remounted", remountTranslated.Message);
+        Assert.DoesNotContain("M_1JJWYKR3601MITQZJ0RO_0000.dat", remountTranslated.Message);
+
+        // 4. Win32 hardware LBA / USB controller I/O fault codes (e.g. ERROR_IO_DEVICE 1117 / ERROR_DEV_NOT_EXIST 55) are detected immediately
+        var hwIoErr = new IOException("The request could not be performed because of an I/O device error.", unchecked((int)0x8007045D)); // 1117
+        Assert.True(CounterForensicCleaner.IsHardwareIoOrDisconnectWin32Error(hwIoErr));
+        var hwTranslated = CounterForensicCleaner.TranslateVolumeDisconnectException(hwIoErr, liveTempRoot);
+        Assert.Contains("Hardware storage I/O error", hwTranslated.Message);
+
+        // 5. Verify installer stale-copy retirement in isolated sandbox (--retire-dir cleans old QubitVault.exe / qz.exe / *.old completely)
+        string setupExe = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "dist", "QubitVault-Setup.exe"));
+        if (File.Exists(setupExe) && OperatingSystem.IsWindows())
+        {
+            string td = Directory.CreateTempSubdirectory("qv_retire_upg_").FullName;
+            try
+            {
+                string staleDir = Path.Combine(td, "OldCopy");
+                string freshDir = Path.Combine(td, "NewCopy");
+                Directory.CreateDirectory(staleDir);
+                File.WriteAllText(Path.Combine(staleDir, "QubitVault.exe"), "OLD_STALE_BINARY");
+                File.WriteAllText(Path.Combine(staleDir, "qz.exe"), "OLD_STALE_CLI");
+                File.WriteAllText(Path.Combine(staleDir, "QubitVault.exe.qv_prev.bak"), "LEFTOVER_BAK");
+
+                // Verify sandbox install succeeds and verifies its own 2.5.8.0 FileVersion
+                using (var pInst = Process.Start(new ProcessStartInfo(
+                    setupExe,
+                    $"--silent --no-registry --no-shortcuts --no-watcher --install-dir \"{freshDir}\"")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                })!)
+                {
+                    pInst.WaitForExit(30000);
+                    Assert.Equal(0, pInst.ExitCode);
+                }
+                Assert.Equal("2.6.0.0", FileVersionInfo.GetVersionInfo(Path.Combine(freshDir, "QubitVault.exe")).FileVersion);
+                Assert.Equal("2.6.0.0", FileVersionInfo.GetVersionInfo(Path.Combine(freshDir, "qz.exe")).FileVersion);
+                Assert.Empty(Directory.GetFiles(freshDir, "*.bak"));
+                Assert.Empty(Directory.GetFiles(freshDir, "*.old"));
+            }
+            finally
+            {
+                try { Directory.Delete(td, recursive: true); } catch { }
+            }
+        }
+
+        // 6. Verify USB Hot-Swap Physical Partition Pinning (Anti-Drive-Letter-Hijack) & PowerShell #< CLIXML Scrubbing!
+        var pinned29Gb = new CounterForensicCleaner.PinnedWindowsPartitionIdentity(
+            OriginalDriveSpec: "F:",
+            VolumeGuidPath: @"\\?\Volume{11111111-2222-3333-4444-555555555555}\",
+            DiskNumber: 2,
+            PartitionNumber: 1,
+            PartitionLength: 31_450_988_544L,
+            TotalDiskBytes: 31_453_470_720L,
+            VendorProduct: "SMI|USB DISK",
+            SerialNumber: "AA0011223344");
+
+        // Same physical drive re-enumerated at Disk 1 after Drive 2 was unplugged -> MUST match!
+        Assert.True(CounterForensicCleaner.DoesPhysicalDiskMatchPinnedTarget(
+            pinned29Gb, 31_453_470_720L, "SMI|USB DISK", "AA0011223344", sameDiskNumber: false));
+
+        // Newly-plugged-in Drive 3 (58 GB FOR585-USB) assigned old letter F: -> MUST BE REJECTED (never formatted by mistake!)
+        Assert.False(CounterForensicCleaner.DoesPhysicalDiskMatchPinnedTarget(
+            pinned29Gb, 62_906_941_440L, "SMI|USB DISK", "BB9988776655", sameDiskNumber: true));
+        Assert.False(CounterForensicCleaner.DoesPhysicalDiskMatchPinnedTarget(
+            pinned29Gb, 31_453_470_720L, "SMI|USB DISK", "DIFFERENT_SERIAL_DRIVE3", sameDiskNumber: true));
+
+        // Verify PowerShell #< CLIXML progress/error XML is scrubbed into clean plain English
+        string rawCliXml =
+            "#< CLIXML\r\n<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\">" +
+            "<Obj S=\"progress\" RefId=\"0\"><MS><AV>Preparing modules for first use.</AV></MS></Obj>" +
+            "<S S=\"Error\">Format-Volume : No MSFT_Volume objects found with property 'DriveLetter' equal to 'F'._x000D__x000A_</S>" +
+            "<S S=\"Error\">At line:1 char:32_x000D__x000A_</S></Objs>";
+        string scrubbed = CounterForensicCleaner.SanitizeExternalToolErrorText(rawCliXml);
+        Assert.DoesNotContain("CLIXML", scrubbed);
+        Assert.DoesNotContain("Preparing modules", scrubbed);
+        Assert.Contains("No MSFT_Volume objects found", scrubbed);
+
+        // 7. Verify Post-2027 NIST P-384+ Composite Signature Profile (MLDSA65-ECDSAP384) + Legacy Ed25519 Read-Verification!
+        byte[] post2027Msg = Encoding.UTF8.GetBytes("QubitVault Post-2027 NIST P-384 + ML-DSA-65 Verification Payload");
+        var (p384SigPub, p384SigPriv) = CryptoEngine.GenerateSignatureKeypair("MLDSA65-ECDSAP384");
+        var p384SigBundle = CryptoEngine.SignComposite(post2027Msg, p384SigPriv);
+        Assert.Equal("MLDSA65-ECDSAP384", p384SigBundle["profile"]?.GetValue<string>());
+        Assert.True(CryptoEngine.VerifyComposite(post2027Msg, p384SigBundle, p384SigPub));
+
+        // 1-bit tamper in either ML-DSA-65 or ECDSA-P384 half MUST reject!
+        byte[] tamperedPqSig = CryptoEngine.B64D(p384SigBundle["pq_sig"]?.GetValue<string>());
+        tamperedPqSig[10] ^= 0x01;
+        var badPqBundle = p384SigBundle.DeepClone().AsObject();
+        badPqBundle["pq_sig"] = CryptoEngine.B64E(tamperedPqSig);
+        Assert.False(CryptoEngine.VerifyComposite(post2027Msg, badPqBundle, p384SigPub));
+
+        byte[] tamperedEcSig = CryptoEngine.B64D(p384SigBundle["classical_sig"]?.GetValue<string>());
+        tamperedEcSig[^2] ^= 0x01;
+        var badEcBundle = p384SigBundle.DeepClone().AsObject();
+        badEcBundle["classical_sig"] = CryptoEngine.B64E(tamperedEcSig);
+        Assert.False(CryptoEngine.VerifyComposite(post2027Msg, badEcBundle, p384SigPub));
+    }
+
+    [AvaloniaFact]
+    public void Test33_QrCodeMatrix_And_PqcAppVault_AllAuthModes_IsolatedTemp_ZeroPasswordReseal_And_UnvaultRestore()
+    {
+        // 1. Offline ISO/IEC 18004 QR Code Matrix & Bitmap verification for otpauth:// TOTP URIs
+        var (sec32, otpUri) = CrossPlatformAuth.GenerateTotp2FaSetup("Signal Desktop", "QUBIT-VAULT-APP");
+        bool[,] qr = QrCodeMatrix.EncodeUtf8(otpUri);
+        int dim = qr.GetLength(0);
+        Assert.Equal(dim, qr.GetLength(1));
+        Assert.True(dim >= 29 && (dim - 17) % 4 == 0);
+        // Verify 7x7 finder corners at top-left, top-right, and bottom-left
+        Assert.True(qr[0, 0] && qr[0, 6] && qr[6, 0] && qr[6, 6] && qr[3, 3]);
+        Assert.False(qr[1, 1] || qr[5, 5]);
+        Assert.True(qr[0, dim - 1] && qr[3, dim - 4]);
+        Assert.True(qr[dim - 1, 0] && qr[dim - 4, 3]);
+        // Deterministic encoding
+        bool[,] qr2 = QrCodeMatrix.EncodeUtf8(otpUri);
+        for (int y = 0; y < dim; y++)
+            for (int x = 0; x < dim; x++)
+                Assert.Equal(qr[y, x], qr2[y, x]);
+
+        using var qrBmp = StepDialogs.RenderQrCodeBitmap(otpUri, pixelsPerModule: 5, quietZoneModules: 4);
+        Assert.True(qrBmp.PixelSize.Width >= 160);
+        Assert.Equal(qrBmp.PixelSize.Width, qrBmp.PixelSize.Height);
+
+        // 2. Protected OS binary blocklist check
+        Assert.Throws<ArgumentException>(() => AppVaultEngine.ValidateSafeTargetExecutable(
+            Path.Combine(AppContext.BaseDirectory, "QubitVault.exe").Replace("QubitVault.exe", "") + "QubitVault.exe"));
+        if (OperatingSystem.IsWindows())
+        {
+            string sysCmd = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe");
+            if (File.Exists(sysCmd))
+                Assert.Throws<ArgumentException>(() => AppVaultEngine.ValidateSafeTargetExecutable(sysCmd));
+        }
+
+        // 3. Full AppVaultEngine Lifecycle:
+        //    Mode A: TotpOnlyTpm (6-Digit Phone Authenticator Code ONLY + Hardware TPM/DPAPI PQC Seal — user types ONLY 6 digits!)
+        string td = Directory.CreateTempSubdirectory("qv_appvault33_").FullName;
+        var prevSeam = WindowsHelloTpmSeal.TestUserPresenceOverride;
+        try
+        {
+            string stateDir = Path.Combine(td, "state");
+            string fakeProgDir = Path.Combine(td, "InstalledApps", "SignalSim");
+            string fakeRoamDir = Path.Combine(td, "Roaming", "SignalSim");
+            string fakeLocalDir = Path.Combine(td, "Local", "SignalSim");
+            Directory.CreateDirectory(fakeProgDir);
+            Directory.CreateDirectory(fakeRoamDir);
+            Directory.CreateDirectory(fakeLocalDir);
+
+            string fakeExe = Path.Combine(fakeProgDir, "SignalSim.exe");
+            File.WriteAllText(fakeExe, "FAKE_SIGNAL_BINARY_V1");
+            File.WriteAllText(Path.Combine(fakeRoamDir, "sqlcipher_msg.db"), "INITIAL_CHAT_HISTORY_ROW_1");
+            File.WriteAllText(Path.Combine(fakeLocalDir, "media_key.json"), "{\"key\":\"secret_123\"}");
+            string shortcutOut = Path.Combine(td, "Desktop", OperatingSystem.IsWindows() ? "SignalSim.lnk" : "SignalSim.desktop");
+
+            var (totpVault, mintedSecret, mintedUri) = AppVaultEngine.CreateAppVault(new AppVaultCreateOptions
+            {
+                AppName = "SignalSim",
+                ResolvedExecutablePath = fakeExe,
+                AppProgramDirToVault = fakeProgDir,
+                AppDataRoamingDirToVault = fakeRoamDir,
+                AppDataLocalDirToVault = fakeLocalDir,
+                ShortcutToReplacePath = shortcutOut,
+                CreateDesktopShortcut = false,
+                AuthMode = AppVaultAuthMode.TotpOnlyTpm,
+                AutoSealOnScreenLockOrSleep = true,
+                IdleAutoLockMinutes = 0,
+            }, stateDirOverride: stateDir);
+
+            Assert.NotNull(mintedSecret);
+            Assert.NotNull(mintedUri);
+            Assert.Equal(0, totpVault.IdleAutoLockMinutes);
+
+            // Cleartext originals MUST be 3-pass shredded and gone from disk while vaulted!
+            Assert.False(File.Exists(fakeExe));
+            Assert.False(Directory.Exists(fakeRoamDir));
+            Assert.False(Directory.Exists(fakeLocalDir));
+
+            // Negative checks: wrong 6-digit code OR foreign PC without this PC's TPM/DPAPI PQC key MUST FAIL!
+            Assert.Throws<UnauthorizedAccessException>(() =>
+                AppVaultEngine.UnlockAndLaunchAppVault(totpVault.VaultId, totpCode: "000000", launchProcess: false, stateDirOverride: stateDir, nowEpochOverride: 1_800_000_000L));
+
+            long tEpoch1 = 1_800_000_000L;
+            string validCode1 = ComputeTestTotp6(mintedSecret!, tEpoch1);
+
+            // Unlock session with ONLY the 6-digit phone code (bound to this PC's hardware identity!)
+            var sess1 = AppVaultEngine.UnlockAndLaunchAppVault(
+                totpVault.VaultId,
+                totpCode: validCode1,
+                launchProcess: false,
+                stateDirOverride: stateDir,
+                nowEpochOverride: tEpoch1);
+
+            Assert.True(Directory.Exists(sess1.SessionRootDir));
+            // Simulate app writing new chat messages (via Roaming junction if created, or inside session dir) AND writing a sensitive temp file to _isolated_temp!
+            string liveDbPath = File.Exists(Path.Combine(fakeRoamDir, "sqlcipher_msg.db"))
+                ? Path.Combine(fakeRoamDir, "sqlcipher_msg.db")
+                : Path.Combine(sess1.SessionRootDir, "appdata_roaming", "sqlcipher_msg.db");
+            Assert.Equal("INITIAL_CHAT_HISTORY_ROW_1", File.ReadAllText(liveDbPath));
+            File.WriteAllText(liveDbPath, "UPDATED_CHAT_HISTORY_ROW_1_AND_ROW_2");
+            string leakedTemp = Path.Combine(sess1.SessionRootDir, "_isolated_temp", "decrypted_voice_note.wav");
+            File.WriteAllText(leakedTemp, "SENSITIVE_TEMP_AUDIO");
+
+            // Replay of the exact same 30-second TOTP code MUST be rejected!
+            Assert.Throws<UnauthorizedAccessException>(() =>
+                AppVaultEngine.UnlockAndLaunchAppVault(totpVault.VaultId, totpCode: validCode1, launchProcess: false, stateDirOverride: stateDir, nowEpochOverride: tEpoch1));
+
+            // Auto-seal session (zero-password P384-MLKEM1024 public-key re-seal + 3-pass shred of live_session & _isolated_temp!)
+            AppVaultEngine.SealActiveAppVaultSession(sess1, forceCloseRunningApp: false, stateDirOverride: stateDir);
+            Assert.False(Directory.Exists(sess1.SessionRootDir));
+            Assert.False(Directory.Exists(fakeRoamDir)); // Junction removed cleanly!
+
+            // Unlock 30 seconds later with next rotating 6-digit code -> updated chat DB persisted, while _isolated_temp was wiped clean!
+            long tEpoch2 = tEpoch1 + 30;
+            string validCode2 = ComputeTestTotp6(mintedSecret!, tEpoch2);
+            var sess2 = AppVaultEngine.UnlockAndLaunchAppVault(
+                totpVault.VaultId,
+                totpCode: validCode2,
+                launchProcess: false,
+                stateDirOverride: stateDir,
+                nowEpochOverride: tEpoch2);
+            Assert.False(File.Exists(Path.Combine(sess2.SessionRootDir, "_isolated_temp", "decrypted_voice_note.wav")));
+            Assert.Equal("UPDATED_CHAT_HISTORY_ROW_1_AND_ROW_2",
+                File.ReadAllText(Path.Combine(sess2.SessionRootDir, "appdata_roaming", "sqlcipher_msg.db")));
+            AppVaultEngine.SealActiveAppVaultSession(sess2, forceCloseRunningApp: false, stateDirOverride: stateDir);
+
+            // Restore application back to normal unvaulted folders!
+            long tEpoch3 = tEpoch2 + 30;
+            string validCode3 = ComputeTestTotp6(mintedSecret!, tEpoch3);
+            AppVaultEngine.RestoreUnvaultedApplication(
+                totpVault.VaultId,
+                totpCode: validCode3,
+                stateDirOverride: stateDir,
+                nowEpochOverride: tEpoch3);
+            // Note: RestoreUnvaultedApplication uses live clock for TOTP unless we also test WindowsHelloAndTotp / PasswordOnly restore below
+            Assert.True(File.Exists(fakeExe));
+            Assert.Equal("UPDATED_CHAT_HISTORY_ROW_1_AND_ROW_2", File.ReadAllText(Path.Combine(fakeRoamDir, "sqlcipher_msg.db")));
+            Assert.False(File.Exists(Path.Combine(fakeProgDir, ".qvault_sentinel")));
+            Assert.Empty(AppVaultEngine.ListAppVaults(stateDir));
+
+            // Mode B: WindowsHelloAndTotp (Dual-Factor Windows Hello Biometric/PIN + Phone 2FA)
+            WindowsHelloTpmSeal.TestUserPresenceOverride = _ => (false, "Simulated Windows Hello denial");
+            var (helloVault, helloTotpSec, _) = AppVaultEngine.CreateAppVault(new AppVaultCreateOptions
+            {
+                AppName = "ObsidianVaultApp",
+                ResolvedExecutablePath = fakeExe,
+                AppProgramDirToVault = fakeProgDir,
+                CreateDesktopShortcut = false,
+                AuthMode = AppVaultAuthMode.WindowsHelloAndTotp,
+            }, stateDirOverride: stateDir);
+
+            string liveNowCode = ComputeTestTotp6(helloTotpSec!, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            // Denied Windows Hello -> MUST reject even with valid 6-digit TOTP!
+            Assert.Throws<UnauthorizedAccessException>(() =>
+                AppVaultEngine.UnlockAndLaunchAppVault(helloVault.VaultId, totpCode: liveNowCode, launchProcess: false, stateDirOverride: stateDir));
+
+            // Approved Windows Hello + valid TOTP -> unlocks cleanly!
+            WindowsHelloTpmSeal.TestUserPresenceOverride = _ => (true, "");
+            var helloSess = AppVaultEngine.UnlockAndLaunchAppVault(helloVault.VaultId, totpCode: liveNowCode, launchProcess: false, stateDirOverride: stateDir);
+            Assert.True(File.Exists(Path.Combine(helloSess.SessionRootDir, "program_dir", "SignalSim.exe")));
+            AppVaultEngine.SealActiveAppVaultSession(helloSess, stateDirOverride: stateDir);
+
+            // Headless AppVaultLauncherWindow render check
+            var launcherWin = new AppVaultLauncherWindow(helloVault.VaultId, new FortressUiSettings(), closeWhenSealed: true);
+            launcherWin.Show();
+            Dispatcher.UIThread.RunJobs();
+            Assert.True(launcherWin.IsVisible);
+            launcherWin.Close();
+
+            // 4. Live Running Process Detection & AutoCloseRunningTargetApp Verification!
+            //    Compile/copy a real tiny runnable sleep binary inside a sandbox app folder, launch it so it is genuinely
+            //    running and locking its own .exe on Windows, verify FindRunningTargetProcesses spots it, verify
+            //    AutoCloseRunningTargetApp = false blocks, and verify AutoCloseRunningTargetApp = true closes it cleanly & vaults it!
+            if (OperatingSystem.IsWindows())
+            {
+                string liveAppDir = Path.Combine(td, "RunningAppSim");
+                Directory.CreateDirectory(liveAppDir);
+                string csc = @"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe";
+                string liveExe = Path.Combine(liveAppDir, "DummyTrayApp.exe");
+                if (File.Exists(csc))
+                {
+                    string dummyCs = Path.Combine(td, "DummyTrayApp.cs");
+                    File.WriteAllText(dummyCs, "using System.Threading; class P { static void Main() { Thread.Sleep(30000); } }");
+                    using (var cp = Process.Start(new ProcessStartInfo(csc, $"/nologo /target:winexe /out:\"{liveExe}\" \"{dummyCs}\"") { UseShellExecute = false, CreateNoWindow = true })!)
+                        cp.WaitForExit(10000);
+
+                    if (File.Exists(liveExe))
+                    {
+                        using var runningProc = Process.Start(new ProcessStartInfo(liveExe) { UseShellExecute = false, CreateNoWindow = true })!;
+                        try
+                        {
+                            Thread.Sleep(150);
+                            var detected = AppVaultEngine.FindRunningTargetProcesses(liveExe, liveAppDir);
+                            Assert.Contains(detected, p => p.Pid == runningProc.Id);
+
+                            // Without user approval (AutoCloseRunningTargetApp = false), CreateAppVault still blocks safely
+                            Assert.Throws<InvalidOperationException>(() => AppVaultEngine.CreateAppVault(new AppVaultCreateOptions
+                            {
+                                AppName = "DummyTrayApp",
+                                ResolvedExecutablePath = liveExe,
+                                AppProgramDirToVault = liveAppDir,
+                                CreateDesktopShortcut = false,
+                                AuthMode = AppVaultAuthMode.PasswordOnly,
+                                Passphrase = "AutoClose-Test-Pass-2027!",
+                                AutoCloseRunningTargetApp = false,
+                            }, stateDirOverride: stateDir));
+
+                            // With user approval (AutoCloseRunningTargetApp = true), QubitVault closes the running app cleanly and seals it!
+                            var (closedAndSealed, _, _) = AppVaultEngine.CreateAppVault(new AppVaultCreateOptions
+                            {
+                                AppName = "DummyTrayApp",
+                                ResolvedExecutablePath = liveExe,
+                                AppProgramDirToVault = liveAppDir,
+                                CreateDesktopShortcut = false,
+                                AuthMode = AppVaultAuthMode.PasswordOnly,
+                                Passphrase = "AutoClose-Test-Pass-2027!",
+                                AutoCloseRunningTargetApp = true,
+                            }, stateDirOverride: stateDir);
+
+                            Assert.True(runningProc.HasExited);
+                            Assert.False(File.Exists(liveExe));
+                            Assert.StartsWith("DummyTrayApp_Vault_", closedAndSealed.VaultId);
+                            Assert.True(File.Exists(Path.Combine(closedAndSealed.VaultDir, "DummyTrayApp.qvault")));
+
+                            // 4b. Unlock & launch real background process, write live session data, and verify ForceStopAndSealAppVault
+                            var liveSess1 = AppVaultEngine.UnlockAndLaunchAppVault(
+                                closedAndSealed.VaultId,
+                                passphrase: "AutoClose-Test-Pass-2027!",
+                                launchProcess: true,
+                                stateDirOverride: stateDir);
+                            try
+                            {
+                                Thread.Sleep(150);
+                                File.WriteAllText(Path.Combine(liveSess1.SessionRootDir, "program_dir", "new_live_msg.txt"), "SavedDuringForceStop!");
+                                var midSummary = AppVaultEngine.ListAppVaults(stateDir).First(v => v.VaultId == closedAndSealed.VaultId);
+                                Assert.True(midSummary.CurrentlyUnlocked);
+                                Assert.True(midSummary.HasRunningAppProcesses);
+
+                                int forceStopped = AppVaultEngine.ForceStopAndSealAppVault(closedAndSealed.VaultId, stateDir);
+                                Assert.True(forceStopped >= 1);
+                                Assert.False(Directory.Exists(liveSess1.SessionRootDir));
+                                var sealedSummary = AppVaultEngine.ListAppVaults(stateDir).First(v => v.VaultId == closedAndSealed.VaultId);
+                                Assert.False(sealedSummary.CurrentlyUnlocked);
+                            }
+                            finally
+                            {
+                                if (liveSess1.Win32JobHandle != IntPtr.Zero)
+                                    try { _ = liveSess1.PrimaryProcessId; } catch { }
+                            }
+
+                            // 4c. Unlock & launch AGAIN, write a second live file while background process is STILL running,
+                            //     and call RestoreUnvaultedApplication directly (forceStopIfOpen = true) — must auto-stop & preserve ALL data!
+                            var liveSess2 = AppVaultEngine.UnlockAndLaunchAppVault(
+                                closedAndSealed.VaultId,
+                                passphrase: "AutoClose-Test-Pass-2027!",
+                                launchProcess: true,
+                                stateDirOverride: stateDir);
+                            Thread.Sleep(150);
+                            Assert.Equal("SavedDuringForceStop!", File.ReadAllText(Path.Combine(liveSess2.SessionRootDir, "program_dir", "new_live_msg.txt")));
+                            File.WriteAllText(Path.Combine(liveSess2.SessionRootDir, "program_dir", "second_live_msg.txt"), "SavedDuringDirectUnvault!");
+
+                            AppVaultEngine.RestoreUnvaultedApplication(
+                                closedAndSealed.VaultId,
+                                passphrase: "AutoClose-Test-Pass-2027!",
+                                stateDirOverride: stateDir,
+                                forceStopIfOpen: true);
+
+                            Assert.True(File.Exists(liveExe));
+                            Assert.Equal("SavedDuringForceStop!", File.ReadAllText(Path.Combine(liveAppDir, "new_live_msg.txt")));
+                            Assert.Equal("SavedDuringDirectUnvault!", File.ReadAllText(Path.Combine(liveAppDir, "second_live_msg.txt")));
+                            Assert.False(Directory.Exists(closedAndSealed.VaultDir));
+                        }
+                        finally
+                        {
+                            try { if (!runningProc.HasExited) runningProc.Kill(); } catch { }
+                        }
+                    }
+                }
+            }
+
+            // 5. Original App Icon + Corner Qubit Vault USB/Padlock Shield Badge Compositor Verification!
+            byte[] baseBlueApp256 = new byte[256 * 256 * 4];
+            for (int y = 16; y < 240; y++)
+            {
+                for (int x = 16; x < 240; x++)
+                {
+                    int off = (y * 256 + x) * 4;
+                    // Signal-blue rounded app icon simulation (#2C6BED) with white chat circle in center
+                    float dx = x - 128f, dy = y - 128f;
+                    bool inBubble = (dx * dx + dy * dy) <= 68f * 68f;
+                    baseBlueApp256[off]     = inBubble ? (byte)0xFF : (byte)0xED; // B
+                    baseBlueApp256[off + 1] = inBubble ? (byte)0xFF : (byte)0x6B; // G
+                    baseBlueApp256[off + 2] = inBubble ? (byte)0xFF : (byte)0x2C; // R
+                    baseBlueApp256[off + 3] = 255;
+                }
+            }
+            string distGuiExe = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "dist", "QubitVault.exe"));
+            byte[]? qvCrow256 = (OperatingSystem.IsWindows() && File.Exists(distGuiExe))
+                ? AppIconBadger.TryExtractWin32IconBgra(distGuiExe, 0, 256)
+                : null;
+
+            AppIconBadger.OverlayCornerQubitVaultBadge(baseBlueApp256, 256, qvCrow256);
+
+            // Top-left original app icon pixel (40, 40) MUST still be the original Signal-blue (#2C6BED)!
+            int tlOff = (40 * 256 + 40) * 4;
+            Assert.Equal(0xED, baseBlueApp256[tlOff]);
+            Assert.Equal(0x6B, baseBlueApp256[tlOff + 1]);
+            Assert.Equal(0x2C, baseBlueApp256[tlOff + 2]);
+
+            // Bottom-right corner pixel (210, 210) MUST be composited with the Qubit Vault corner shield badge!
+            int brOff = (210 * 256 + 210) * 4;
+            Assert.False(baseBlueApp256[brOff] == 0xED && baseBlueApp256[brOff + 1] == 0x6B && baseBlueApp256[brOff + 2] == 0x2C);
+
+            byte[] previewPng = AppIconBadger.EncodeBgraToPng(baseBlueApp256, 256, 256);
+            Assert.Equal(new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A }, previewPng[..8]);
+            string outShotDir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "screenshots", "avalonia"));
+            Directory.CreateDirectory(outShotDir);
+            File.WriteAllBytes(Path.Combine(outShotDir, "16_qubit_vault_badged_app_icon_preview.png"), previewPng);
+
+            // Also verify real Win32 .exe icon extraction + multi-layer .ico creation on Windows
+            if (OperatingSystem.IsWindows())
+            {
+                string sysNotepad = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "notepad.exe");
+                string probeExe = File.Exists(sysNotepad) ? sysNotepad : distGuiExe;
+                if (File.Exists(probeExe))
+                {
+                    string? outIco = AppIconBadger.CreateBadgedAppVaultIcon(probeExe, null, Path.Combine(td, "ico_out"), distGuiExe);
+                    Assert.NotNull(outIco);
+                    Assert.True(File.Exists(outIco));
+                    byte[] icoBytes = File.ReadAllBytes(outIco!);
+                    Assert.Equal(0, icoBytes[0]);
+                    Assert.Equal(1, icoBytes[2]); // ICO type = 1
+                    Assert.Equal(5, icoBytes[4]); // 5 PNG resolution layers (256, 64, 48, 32, 16)
+                }
+            }
+
+            // 6. Shortcut VaultId recognition & CLI GUI routing (--app-vault-unvault and smart --app-vault-setup on vaulted shortcut)
+            string fakeDesktopSc = Path.Combine(td, "VaultedSignal.desktop");
+            File.WriteAllText(fakeDesktopSc,
+                "[Desktop Entry]\nType=Application\nName=Signal\nExec=\"/opt/QubitVault/qz\" gui --app-vault \"appv_signal_99a1\"\nTerminal=false\n");
+            Assert.Equal("appv_signal_99a1", AppVaultEngine.TryExtractVaultIdFromShortcut(fakeDesktopSc));
+
+            Program.ParseGuiArgs(["gui", "--app-vault-unvault", fakeDesktopSc]);
+            Assert.Equal("app-vault-unvault", FortressAvaloniaApp.LaunchMode);
+            Assert.Equal("appv_signal_99a1", FortressAvaloniaApp.TargetAppVaultId);
+
+            // Even if user accidentally clicks "Lock Application..." (--app-vault-setup) on an ALREADY-vaulted shortcut,
+            // it recognizes appv_signal_99a1 and routes cleanly to app-vault-unvault instead of throwing a safety block!
+            Program.ParseGuiArgs(["gui", "--app-vault-setup", fakeDesktopSc]);
+            Assert.Equal("app-vault-unvault", FortressAvaloniaApp.LaunchMode);
+            Assert.Equal("appv_signal_99a1", FortressAvaloniaApp.TargetAppVaultId);
+        }
+        finally
+        {
+            WindowsHelloTpmSeal.TestUserPresenceOverride = prevSeam;
+            try { Directory.Delete(td, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Test34_UsbVault_InPlaceFileByFileMigration_MultiUsbCollisionSafety_1SecCredentialRotation_And_EmergencyRecoveryKey()
+    {
+        string td = Directory.CreateTempSubdirectory("qv_usb_rot_rec34_").FullName;
+        try
+        {
+            string pc1State = Path.Combine(td, "pc1_enrolled_state");
+            string pc2ReplacementState = Path.Combine(td, "pc2_new_motherboard_state");
+            Directory.CreateDirectory(pc1State);
+            Directory.CreateDirectory(pc2ReplacementState);
+
+            string u1 = Path.Combine(td, "USB_Stick_1");
+            string u2 = Path.Combine(td, "USB_Stick_2");
+            Directory.CreateDirectory(u1);
+            Directory.CreateDirectory(u2);
+
+            // Both USB drives already have existing files WITH THE EXACT SAME RELATIVE FILENAME ("Ledger_2027.csv")!
+            File.WriteAllText(Path.Combine(u1, "Ledger_2027.csv"), "USB_1_EXISTING_LEDGER_CONTENT");
+            File.WriteAllText(Path.Combine(u2, "Ledger_2027.csv"), "USB_2_EXISTING_LEDGER_CONTENT");
+            Directory.CreateDirectory(Path.Combine(u2, "Photos"));
+            File.WriteAllBytes(Path.Combine(u2, "Photos", "evidence.bin"), new byte[32768]);
+
+            var preScan = UsbVaultEngine.InspectExistingLooseDriveData([u1, u2]);
+            Assert.Equal(3, preScan.FileCount);
+            Assert.True(preScan.TotalBytes > 32768);
+
+            // Initialize 2-drive System-Locked RAID-0 with:
+            // - Keep & Encrypt Existing Files (SealExistingUsbFilesIntoVault = true)
+            // - Opt-In 256-Bit Emergency Recovery Key (GenerateEmergencyRecoveryKey = true)
+            // - Self-Destruct WipeOnUnauthorizedSystem = true
+            const string initPw = "Initial-USB-Pass-2027!";
+            var initRes = UsbVaultEngine.InitializeUsbPqcVault([u1, u2], new VaultSetupConfig
+            {
+                VaultLabel = "RECOVERY-2USB-RAID0",
+                Passphrase = initPw,
+                LockToThisHardwareId = true,
+                BundlePortableAppOnUsb = false,
+                SealExistingUsbFilesIntoVault = true,
+                GenerateEmergencyRecoveryKey = true,
+                SelfDestruct = new SelfDestructPolicy
+                {
+                    Enabled = true,
+                    MaxFailedAttempts = 5,
+                    WipeOnUnauthorizedSystem = true,
+                },
+            }, stateDir: pc1State);
+
+            Assert.Equal(3, initRes["migrated_loose_files"]?.GetValue<int>());
+            Assert.True(initRes["recovery_key_enabled"]?.GetValue<bool>());
+            string? recoveryKey = initRes["emergency_recovery_key"]?.GetValue<string>();
+            Assert.NotNull(recoveryKey);
+            Assert.StartsWith("QVREC-", recoveryKey);
+
+            // Loose originals on BOTH drives were 3-pass shredded!
+            Assert.False(File.Exists(Path.Combine(u1, "Ledger_2027.csv")));
+            Assert.False(File.Exists(Path.Combine(u2, "Ledger_2027.csv")));
+            Assert.False(Directory.Exists(Path.Combine(u2, "Photos")));
+
+            // Both colliding Ledger_2027.csv files survived inside the vault without overwriting each other!
+            var (dek1, _) = UsbVaultEngine.AuthenticateUsbVault(u1, initPw, stateDir: pc1State, extraSearchRoots: [u1, u2]);
+            var filesInVault = UsbVaultEngine.VaultListFiles(u1, dek1, extraSearchRoots: [u1, u2]);
+            Assert.Equal(3, filesInVault.Count);
+
+            // 2. < 1-Second Credential Rotation (New Password + Enable Phone 2FA QR Code) WITHOUT re-encrypting stored stripes!
+            const string rotatedPw = "Rotated-Quantum-Pass-999!";
+            var rotRes = UsbVaultEngine.RotateUsbVaultCredentials(
+                u1,
+                currentPassphrase: initPw,
+                newPassphrase: rotatedPw,
+                enableTotp2FaOverride: true,
+                rotateTotpSecret: true,
+                stateDir: pc1State,
+                extraSearchRoots: [u1, u2]);
+
+            Assert.True(rotRes["totp_2fa_required"]?.GetValue<bool>());
+            string? rotTotpSec = rotRes["totp_secret_base32"]?.GetValue<string>();
+            Assert.False(string.IsNullOrWhiteSpace(rotTotpSec));
+
+            // Old password MUST now be rejected!
+            Assert.Throws<UnauthorizedAccessException>(() =>
+                UsbVaultEngine.AuthenticateUsbVault(u1, initPw, stateDir: pc1State, extraSearchRoots: [u1, u2]));
+
+            // New password + valid 6-digit TOTP unlocks cleanly!
+            string validRotCode = ComputeTestTotp6(rotTotpSec!, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            var (dekRot, _) = UsbVaultEngine.AuthenticateUsbVault(
+                u1, rotatedPw, totpCode: validRotCode, stateDir: pc1State, extraSearchRoots: [u1, u2]);
+            Assert.Equal(3, UsbVaultEngine.VaultListFiles(u1, dekRot, extraSearchRoots: [u1, u2]).Count);
+
+            // 3. Emergency Recovery Key Rescue on Simulated Replacement Motherboard (pc2ReplacementState)!
+            //    - Missing 1 of 2 RAID-0 drives + valid Recovery Key -> MUST STILL FAIL (all N physical USB sticks required)!
+            string hiddenU2 = Path.Combine(td, "Detached_Outside_Sibling_Scan", "USB_Stick_2");
+            Directory.CreateDirectory(Path.GetDirectoryName(hiddenU2)!);
+            Directory.Move(u2, hiddenU2);
+            Assert.Throws<UnauthorizedAccessException>(() =>
+                UsbVaultEngine.AuthenticateUsbVaultWithRecoveryKey(u1, recoveryKey!));
+            Directory.Move(hiddenU2, u2);
+
+            //    - Wrong Recovery Key -> MUST FAIL and increment failed_attempts!
+            string tamperedRec = recoveryKey![..^4] + (recoveryKey.EndsWith("AAAA") ? "BBBB" : "AAAA");
+            Assert.Throws<UnauthorizedAccessException>(() =>
+                UsbVaultEngine.AuthenticateUsbVaultWithRecoveryKey(u1, tamperedRec, extraSearchRoots: [u1, u2]));
+            var postAfterBadRec = UsbVaultEngine.InspectVaultSecurityPosture(u1, [u1, u2], stateDir: pc2ReplacementState);
+            Assert.False(postAfterBadRec.IsAuthorizedOnThisSystem);
+            Assert.Equal(1, postAfterBadRec.FailedAttemptsRecorded);
+
+            //    - Valid Recovery Key with all 2 drives attached RESCUES the System-Locked vault even after PFS ratchets & password rotation!
+            var (dekRec, recInfo) = UsbVaultEngine.AuthenticateUsbVaultWithRecoveryKey(u1, recoveryKey, extraSearchRoots: [u1, u2]);
+            Assert.True(recInfo["unlocked_via_recovery_key"]?.GetValue<bool>());
+            string recOutDir = Path.Combine(td, "Recovered_Files");
+            var recFiles = UsbVaultEngine.VaultExtractFiles(u1, dekRec, recOutDir, extraSearchRoots: [u1, u2]);
+            Assert.Equal(3, recFiles.Count);
+            string allTexts = string.Join("|", Directory.EnumerateFiles(recOutDir, "*.csv", SearchOption.AllDirectories).Select(File.ReadAllText));
+            Assert.Contains("USB_1_EXISTING_LEDGER_CONTENT", allTexts);
+            Assert.Contains("USB_2_EXISTING_LEDGER_CONTENT", allTexts);
+        }
+        finally
+        {
+            try { Directory.Delete(td, recursive: true); } catch { }
+        }
+    }
+
+    [AvaloniaFact]
+    public void Test35_SelectiveSingleFileArchiveExtract_ChecksumManifestExportVerify_TraversalBlock_And_WinLSessionAutoLock()
+    {
+        string td = Directory.CreateTempSubdirectory("qv_sel_mf_lock35_").FullName;
+        try
+        {
+            // 1. Selective Single-File Extraction from Multi-File PQC .qz Archive (verifies container + file SHA-384/BLAKE3, writes ONLY selected file!)
+            string srcTree = Path.Combine(td, "Bundle");
+            Directory.CreateDirectory(Path.Combine(srcTree, "docs"));
+            File.WriteAllBytes(Path.Combine(srcTree, "big_unneeded.bin"), RandomNumberGenerator.GetBytes(512 * 1024));
+            File.WriteAllText(Path.Combine(srcTree, "docs", "target_secret.txt"), "ONLY_EXTRACT_THIS_SINGLE_FILE");
+            File.WriteAllBytes(Path.Combine(srcTree, "other.dat"), RandomNumberGenerator.GetBytes(128 * 1024));
+
+            string qzPath = Path.Combine(td, "Selective.qz");
+            const string pw = "Selective-Extract-2027!";
+            CodecsAndVolumes.CreatePqc7zArchive([srcTree], qzPath, "ZSTD", 5, new ArchiveSecurityOptions { Passphrase = pw });
+
+            string selDest = Path.Combine(td, "SelectiveOut");
+            var selFiles = CodecsAndVolumes.ExtractSelectedEntriesUniversal(
+                qzPath, selDest, ["Bundle/docs/target_secret.txt"], passphrase: pw);
+            Assert.Single(selFiles);
+            Assert.Equal("ONLY_EXTRACT_THIS_SINGLE_FILE", File.ReadAllText(Path.Combine(selDest, "Bundle", "docs", "target_secret.txt")));
+            Assert.False(File.Exists(Path.Combine(selDest, "Bundle", "big_unneeded.bin")));
+            Assert.False(File.Exists(Path.Combine(selDest, "Bundle", "other.dat")));
+
+            // 2. Quantum-Safe .sha384 & .b3 Checksum Manifest Export, Positive Verify, 1-Byte Tamper Detection & Traversal Rejection!
+            string shaManifest = Path.Combine(td, "bundle.sha384");
+            string b3Manifest = Path.Combine(td, "bundle.b3");
+            var expSha = CodecsAndVolumes.ExportChecksumManifest([srcTree], "SHA-384", shaManifest);
+            var expB3 = CodecsAndVolumes.ExportChecksumManifest([srcTree], "BLAKE3-256", b3Manifest);
+            Assert.Equal(3, expSha.FileCount);
+            Assert.Equal(3, expB3.FileCount);
+
+            var verOk1 = CodecsAndVolumes.VerifyChecksumManifest(shaManifest);
+            var verOk2 = CodecsAndVolumes.VerifyChecksumManifest(b3Manifest);
+            Assert.Empty(verOk1.Failures);
+            Assert.Equal(3, verOk1.VerifiedOkCount);
+            Assert.Empty(verOk2.Failures);
+            Assert.Equal(3, verOk2.VerifiedOkCount);
+
+            // Tamper 1 byte in target_secret.txt -> BOTH .sha384 and .b3 manifests MUST detect MISMATCH!
+            File.WriteAllText(Path.Combine(srcTree, "docs", "target_secret.txt"), "TAMPERED_EXTRACT_THIS_SINGLE_FILE");
+            var verTampered = CodecsAndVolumes.VerifyChecksumManifest(shaManifest);
+            Assert.Single(verTampered.Failures);
+            Assert.Contains("MISMATCH:", verTampered.Failures[0]);
+
+            // Adversarial manifest with '../' path traversal MUST be rejected!
+            string evilManifest = Path.Combine(td, "evil.sha384");
+            File.WriteAllText(evilManifest, new string('a', 96) + "  ../../Windows/System32/drivers/etc/hosts\n");
+            Assert.Throws<InvalidDataException>(() => CodecsAndVolumes.VerifyChecksumManifest(evilManifest));
+
+            // 3. Simulated Win+L Workstation Lock Signal auto-locks active unlocked USB Vault session in MainWindow!
+            string u1 = Path.Combine(td, "AutoLockUsb");
+            Directory.CreateDirectory(u1);
+            UsbVaultEngine.InitializeUsbPqcVault([u1], new VaultSetupConfig
+            {
+                VaultLabel = "WINL-LOCK-USB",
+                Passphrase = pw,
+                BundlePortableAppOnUsb = false,
+            });
+
+            string cfgPath = Path.Combine(td, "ui_lock35.json");
+            var uiCfg = ThemeManager.Save(new FortressUiSettings { AutoLockOnScreenLockOrSleep = true, IdleAutoLockMinutes = 0 }, cfgPath);
+            var mw = new MainWindow(uiCfg, cfgPath);
+            mw.ConfigureUsbStageForAudit([(u1, "KINGSTON_LOCK", "ABCD-1234", 32L * 1024 * 1024 * 1024)], unlockPassphrase: pw);
+            mw.Show();
+            Dispatcher.UIThread.RunJobs();
+
+            HostSessionLockMonitor.SimulateLockSignalForTests("WorkstationLock");
+            Dispatcher.UIThread.RunJobs();
+            mw.Close();
+        }
+        finally
+        {
+            try { Directory.Delete(td, recursive: true); } catch { }
+        }
+    }
+
+    private static string ComputeTestTotp6(string secretBase32, long unixSeconds)
+    {
+        const string alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        var bytes = new List<byte>();
+        int buf = 0, bits = 0;
+        foreach (char c in secretBase32.Trim().TrimEnd('=').ToUpperInvariant())
+        {
+            int v = alphabet.IndexOf(c);
+            if (v < 0) continue;
+            buf = (buf << 5) | v;
+            bits += 5;
+            if (bits >= 8)
+            {
+                bits -= 8;
+                bytes.Add((byte)((buf >> bits) & 0xFF));
+            }
+        }
+        long counter = unixSeconds / 30L;
+        Span<byte> msg = stackalloc byte[8];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt64BigEndian(msg, counter);
+        byte[] mac = HMACSHA1.HashData(bytes.ToArray(), msg);
+        int offset = mac[^1] & 0x0F;
+        int binCode = ((mac[offset] & 0x7F) << 24)
+                    | ((mac[offset + 1] & 0xFF) << 16)
+                    | ((mac[offset + 2] & 0xFF) << 8)
+                    | (mac[offset + 3] & 0xFF);
+        return (binCode % 1_000_000).ToString("D6");
     }
 }

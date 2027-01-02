@@ -119,13 +119,14 @@ public static class ShellIntegration
             string scope = sysMenu && userMenu ? "User+System" : (sysMenu ? "System" : (userMenu ? "User" : "None"));
             return new ShellIntegrationStatus(
                 menu, assoc, onPath, "Windows", guiExe, cliExe,
-                menu ? $"Windows Explorer QUBIT VAULT (QZip) right-click menu active ({scope} scope)." : "Windows Explorer right-click menu not installed.",
+                menu ? $"Windows Explorer QZip (Qubit Vault) right-click menu active ({scope} scope)." : "Windows Explorer right-click menu not installed.",
                 scope);
         }
 
         string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         bool uKde = File.Exists(Path.Combine(home, ".local", "share", "kio", "servicemenus", "qubit-vault-qzip.desktop"));
-        bool uNaut = Directory.Exists(Path.Combine(home, ".local", "share", "nautilus", "scripts", "QUBIT VAULT (QZip)"));
+        bool uNaut = Directory.Exists(Path.Combine(home, ".local", "share", "nautilus", "scripts", "QZip (Qubit Vault)"))
+                  || Directory.Exists(Path.Combine(home, ".local", "share", "nautilus", "scripts", "QUBIT VAULT (QZip)"));
         bool sKde = File.Exists("/usr/share/kio/servicemenus/qubit-vault-qzip.desktop");
         bool uDesk = File.Exists(Path.Combine(home, ".local", "share", "applications", "qubit-vault.desktop"));
         bool sDesk = File.Exists("/usr/share/applications/qubit-vault.desktop");
@@ -135,7 +136,7 @@ public static class ShellIntegration
 
         return new ShellIntegrationStatus(
             lMenu, uDesk || sDesk, lPath, OperatingSystem.IsMacOS() ? "macOS" : "Linux", guiExe, cliExe,
-            lMenu ? $"Linux file-manager QUBIT VAULT (QZip) context menus active ({lScope} scope)." : "File-manager right-click menu not installed.",
+            lMenu ? $"Linux file-manager QZip (Qubit Vault) context menus active ({lScope} scope)." : "File-manager right-click menu not installed.",
             lScope);
     }
 
@@ -184,8 +185,8 @@ public static class ShellIntegration
 
         using (var prog = hive.CreateSubKey($@"Software\Classes\{WinProgId}"))
         {
-            prog.SetValue("", "QUBIT VAULT Post-Quantum Archive (.qz)", RegistryValueKind.String);
-            prog.SetValue("FriendlyTypeName", "QUBIT VAULT Post-Quantum Archive (.qz)", RegistryValueKind.String);
+            prog.SetValue("", "QZip · Qubit Vault Post-Quantum Archive (.qz)", RegistryValueKind.String);
+            prog.SetValue("FriendlyTypeName", "QZip · Qubit Vault Post-Quantum Archive (.qz)", RegistryValueKind.String);
             using (var di = prog.CreateSubKey("DefaultIcon"))
                 di.SetValue("", iconSpec, RegistryValueKind.String);
             using (var cmd = prog.CreateSubKey(@"shell\open\command"))
@@ -197,21 +198,39 @@ public static class ShellIntegration
             ("01_AddDialog",   "Add to archive... (QZip PQC)",                    "--add-dialog"),
             ("02_QuickQz",     "Add to .qz Archive (PQC-Enabled)",                "--quick-qz"),
             ("03_QuickZip",    "Add to .zip Archive",                             "--quick-zip"),
-            ("04_OpenArchive", "Open / Browse in QUBIT VAULT",                    "--open-archive"),
+            ("04_OpenArchive", "Open / Browse in QZip",                           "--open-archive"),
             ("05_ExtractDlg",  "Extract files...",                                "--extract-dialog"),
             ("06_ExtractHere", "Extract Here",                                    "--extract-here"),
             ("07_ExtractSub",  "Extract to Subfolder",                            "--extract-subdir"),
             ("08_TestArchive", "Test Archive Integrity (Qz)",                     "--test-archive"),
             ("09_Checksum",    "Compute PQC Hash (BLAKE3 / SHA-384 / CRC)",       "--hash-file"),
+            ("10_AppVault",    "Lock Application in QZip App Vault...",           "--app-vault-setup"),
         ];
         WriteCascadingVerbTree(hive, $@"Software\Classes\*\shell\{WinMenuKeyName}", guiExe, iconSpec, "%1", fileVerbs);
+
+        // Dedicated Windows shortcut (.lnk) context-menu entries so right-clicking any Desktop/Start Menu app icon
+        // offers 1-click "Lock Application in QZip App Vault..." AND "Unvault Application from QZip..."
+        using (var lnkVerb = hive.CreateSubKey(@"Software\Classes\lnkfile\shell\QubitVaultAppVault"))
+        {
+            lnkVerb.SetValue("MUIVerb", "Lock Application in QZip App Vault...", RegistryValueKind.String);
+            lnkVerb.SetValue("Icon", iconSpec, RegistryValueKind.String);
+            using var lnkCmd = lnkVerb.CreateSubKey("command");
+            lnkCmd.SetValue("", $"\"{guiExe}\" gui --app-vault-setup \"%1\"", RegistryValueKind.String);
+        }
+        using (var lnkUnvault = hive.CreateSubKey(@"Software\Classes\lnkfile\shell\QubitVaultAppUnvault"))
+        {
+            lnkUnvault.SetValue("MUIVerb", "Unvault Application from QZip...", RegistryValueKind.String);
+            lnkUnvault.SetValue("Icon", iconSpec, RegistryValueKind.String);
+            using var lnkUnvaultCmd = lnkUnvault.CreateSubKey("command");
+            lnkUnvaultCmd.SetValue("", $"\"{guiExe}\" gui --app-vault-unvault \"%1\"", RegistryValueKind.String);
+        }
 
         (string Id, string Label, string ArgFlag)[] dirVerbs =
         [
             ("01_AddDialog", "Add to archive... (QZip PQC)",              "--add-dialog"),
             ("02_QuickQz",   "Add to .qz Archive (PQC-Enabled)",          "--quick-qz"),
             ("03_QuickZip",  "Add to .zip Archive",                       "--quick-zip"),
-            ("04_UsbVault",  "Open / Setup QUBIT VAULT USB Drive",        "--usb-target"),
+            ("04_UsbVault",  "Open / Setup QZip Qubit Vault USB Drive",   "--usb-target"),
             ("05_Checksum",  "Compute PQC Hash (BLAKE3 / SHA-384 / CRC)", "--hash-file"),
         ];
         WriteCascadingVerbTree(hive, $@"Software\Classes\Directory\shell\{WinMenuKeyName}", guiExe, iconSpec, "%1 ", dirVerbs);
@@ -223,7 +242,7 @@ public static class ShellIntegration
             ("01_AddDialog", "Add to archive... (QZip PQC)",              "--add-dialog"),
             ("02_QuickQz",   "Add to .qz Archive (PQC-Enabled)",          "--quick-qz"),
             ("03_QuickZip",  "Add to .zip Archive",                       "--quick-zip"),
-            ("04_UsbVault",  "Open / Setup QUBIT VAULT USB Drive",        "--usb-target"),
+            ("04_UsbVault",  "Open / Setup QZip Qubit Vault USB Drive",   "--usb-target"),
             ("05_WipeDrive", "Wipe Drive / Free Space... (Cleaner)",      "--wipe-drive"),
             ("06_Checksum",  "Compute PQC Hash (BLAKE3 / SHA-384 / CRC)", "--hash-file"),
         ];
@@ -231,7 +250,7 @@ public static class ShellIntegration
 
         using (var bg = hive.CreateSubKey($@"Software\Classes\Directory\Background\shell\{WinMenuKeyName}"))
         {
-            bg.SetValue("MUIVerb", "Open QUBIT VAULT (QZip)", RegistryValueKind.String);
+            bg.SetValue("MUIVerb", "Open QZip (Qubit Vault)", RegistryValueKind.String);
             bg.SetValue("Icon", iconSpec, RegistryValueKind.String);
             using var cmd = bg.CreateSubKey("command");
             cmd.SetValue("", $"\"{guiExe}\" gui --mode suite", RegistryValueKind.String);
@@ -249,6 +268,8 @@ public static class ShellIntegration
         if (systemWide)
         {
             TryDeleteTree(Registry.CurrentUser, $@"Software\Classes\*\shell\{WinMenuKeyName}");
+            TryDeleteTree(Registry.CurrentUser, @"Software\Classes\lnkfile\shell\QubitVaultAppVault");
+            TryDeleteTree(Registry.CurrentUser, @"Software\Classes\lnkfile\shell\QubitVaultAppUnvault");
             TryDeleteTree(Registry.CurrentUser, $@"Software\Classes\Directory\shell\{WinMenuKeyName}");
             TryDeleteTree(Registry.CurrentUser, $@"Software\Classes\Directory\Background\shell\{WinMenuKeyName}");
             TryDeleteTree(Registry.CurrentUser, $@"Software\Classes\Drive\shell\{WinMenuKeyName}");
@@ -263,6 +284,37 @@ public static class ShellIntegration
                     TryDeleteTree(Registry.CurrentUser, @"Software\Classes\.pqc7z");
                 using var cuRun = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", writable: true);
                 cuRun?.DeleteValue("QubitVaultUsbWatcher", throwOnMissingValue: false);
+
+                // Also prune any stale %LOCALAPPDATA%\Programs\QubitVault entry from User PATH so CLI 'qz' never resolves an old copy
+                string staleUserAppDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "QubitVault");
+                string curUserPath = Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.User) ?? "";
+                var uParts = curUserPath.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+                int removedCnt = uParts.RemoveAll(p => string.Equals(p.TrimEnd('\\', '/'), staleUserAppDir.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase));
+                if (removedCnt > 0)
+                    Environment.SetEnvironmentVariable("PATH", string.Join(";", uParts), EnvironmentVariableTarget.User);
+            }
+            catch { /* non-fatal */ }
+        }
+        else if (IsCurrentProcessElevated())
+        {
+            // Conversely, when elevated and explicitly installing in User scope, clear stale HKLM shell/watcher/PATH entries
+            TryDeleteTree(Registry.LocalMachine, $@"Software\Classes\*\shell\{WinMenuKeyName}");
+            TryDeleteTree(Registry.LocalMachine, @"Software\Classes\lnkfile\shell\QubitVaultAppVault");
+            TryDeleteTree(Registry.LocalMachine, @"Software\Classes\lnkfile\shell\QubitVaultAppUnvault");
+            TryDeleteTree(Registry.LocalMachine, $@"Software\Classes\Directory\shell\{WinMenuKeyName}");
+            TryDeleteTree(Registry.LocalMachine, $@"Software\Classes\Directory\Background\shell\{WinMenuKeyName}");
+            TryDeleteTree(Registry.LocalMachine, $@"Software\Classes\Drive\shell\{WinMenuKeyName}");
+            TryDeleteTree(Registry.LocalMachine, $@"Software\Classes\{WinProgId}");
+            try
+            {
+                using var lmQz = Registry.LocalMachine.OpenSubKey(@"Software\Classes\.qz");
+                if (string.Equals(lmQz?.GetValue("") as string, WinProgId, StringComparison.OrdinalIgnoreCase))
+                    TryDeleteTree(Registry.LocalMachine, @"Software\Classes\.qz");
+                using var lmPqc = Registry.LocalMachine.OpenSubKey(@"Software\Classes\.pqc7z");
+                if (string.Equals(lmPqc?.GetValue("") as string, WinProgId, StringComparison.OrdinalIgnoreCase))
+                    TryDeleteTree(Registry.LocalMachine, @"Software\Classes\.pqc7z");
+                using var lmRun = Registry.LocalMachine.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", writable: true);
+                lmRun?.DeleteValue("QubitVaultUsbWatcher", throwOnMissingValue: false);
             }
             catch { /* non-fatal */ }
         }
@@ -296,7 +348,7 @@ public static class ShellIntegration
     {
         TryDeleteTree(hive, rootSubKey);
         using var root = hive.CreateSubKey(rootSubKey);
-        root.SetValue("MUIVerb", "QUBIT VAULT (QZip)", RegistryValueKind.String);
+        root.SetValue("MUIVerb", "QZip (Qubit Vault)", RegistryValueKind.String);
         root.SetValue("Icon", iconSpec, RegistryValueKind.String);
         root.SetValue("SubCommands", "", RegistryValueKind.String);
 
@@ -322,6 +374,8 @@ public static class ShellIntegration
         string[] keys =
         [
             $@"Software\Classes\*\shell\{WinMenuKeyName}",
+            @"Software\Classes\lnkfile\shell\QubitVaultAppVault",
+            @"Software\Classes\lnkfile\shell\QubitVaultAppUnvault",
             $@"Software\Classes\Directory\shell\{WinMenuKeyName}",
             $@"Software\Classes\Directory\Background\shell\{WinMenuKeyName}",
             $@"Software\Classes\Drive\shell\{WinMenuKeyName}",
@@ -426,7 +480,7 @@ public static class ShellIntegration
         string desktopContent =
             "[Desktop Entry]\n" +
             "Type=Application\n" +
-            "Name=QUBIT VAULT (QZip)\n" +
+            "Name=QZip (Qubit Vault)\n" +
             "GenericName=Post-Quantum 7-Zip Archiver & Multi-USB Vault\n" +
             "Comment=CROW Innovations Post-Quantum Cryptography Archiver (.qz)\n" +
             $"Exec=\"{cliExe}\" gui --open-archive %f\n" +
@@ -442,7 +496,7 @@ public static class ShellIntegration
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" +
             "<mime-info xmlns=\"http://www.freedesktop.org/standards/shared-mime-info\">\n" +
             "  <mime-type type=\"application/x-qz\">\n" +
-            "    <comment>QUBIT VAULT Post-Quantum Archive (.qz)</comment>\n" +
+            "    <comment>QZip · Qubit Vault Post-Quantum Archive (.qz)</comment>\n" +
             "    <glob pattern=\"*.qz\"/>\n" +
             "    <glob pattern=\"*.pqc7z\"/>\n" +
             "  </mime-type>\n" +
@@ -451,7 +505,10 @@ public static class ShellIntegration
 
         if (!systemWide)
         {
-            string nautSub = Path.Combine(home, ".local", "share", "nautilus", "scripts", "QUBIT VAULT (QZip)");
+            string oldNautSub = Path.Combine(home, ".local", "share", "nautilus", "scripts", "QUBIT VAULT (QZip)");
+            try { if (Directory.Exists(oldNautSub)) Directory.Delete(oldNautSub, recursive: true); } catch { }
+
+            string nautSub = Path.Combine(home, ".local", "share", "nautilus", "scripts", "QZip (Qubit Vault)");
             Directory.CreateDirectory(nautSub);
             (string ScriptName, string Flag)[] linuxVerbs =
             [
@@ -462,9 +519,11 @@ public static class ShellIntegration
                 ("Extract Here",                              "--extract-here"),
                 ("Extract to Subfolder",                      "--extract-subdir"),
                 ("Test Archive Integrity (Qz)",               "--test-archive"),
-                ("Open or Setup QUBIT VAULT USB Drive",       "--usb-target"),
+                ("Open or Setup QZip Qubit Vault USB Drive",  "--usb-target"),
                 ("Wipe Drive or Free Space... (Cleaner)",     "--wipe-drive"),
                 ("Compute PQC Hash (BLAKE3 & SHA-384)",       "--hash-file"),
+                ("Lock Application in QZip App Vault...",     "--app-vault-setup"),
+                ("Unvault Application from QZip...",          "--app-vault-unvault"),
             ];
             foreach (var (name, flag) in linuxVerbs)
             {
@@ -488,8 +547,8 @@ public static class ShellIntegration
             "[Desktop Entry]\n" +
             "Type=Service\n" +
             "MimeType=all/all;inode/directory;\n" +
-            "Actions=AddDlg;QuickQz;QuickZip;ExtractDlg;ExtractHere;ExtractSub;TestQz;UsbVault;WipeDrive;HashQz;\n" +
-            "X-KDE-Submenu=QUBIT VAULT (QZip)\n\n" +
+            "Actions=AddDlg;QuickQz;QuickZip;ExtractDlg;ExtractHere;ExtractSub;TestQz;UsbVault;WipeDrive;HashQz;AppVault;AppUnvault;\n" +
+            "X-KDE-Submenu=QZip (Qubit Vault)\n\n" +
             $"[Desktop Action AddDlg]\nName=Add to archive... (QZip PQC)\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --add-dialog %F\n\n" +
             $"[Desktop Action QuickQz]\nName=Add to .qz Archive (PQC-Enabled)\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --quick-qz %F\n\n" +
             $"[Desktop Action QuickZip]\nName=Add to .zip Archive\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --quick-zip %F\n\n" +
@@ -497,9 +556,11 @@ public static class ShellIntegration
             $"[Desktop Action ExtractHere]\nName=Extract Here\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --extract-here %F\n\n" +
             $"[Desktop Action ExtractSub]\nName=Extract to Subfolder\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --extract-subdir %F\n\n" +
             $"[Desktop Action TestQz]\nName=Test Archive Integrity (Qz)\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --test-archive %F\n\n" +
-            $"[Desktop Action UsbVault]\nName=Open / Setup QUBIT VAULT USB Drive\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --usb-target %F\n\n" +
+            $"[Desktop Action UsbVault]\nName=Open / Setup QZip Qubit Vault USB Drive\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --usb-target %F\n\n" +
             $"[Desktop Action WipeDrive]\nName=Wipe Drive / Free Space... (Cleaner)\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --wipe-drive %F\n\n" +
-            $"[Desktop Action HashQz]\nName=Compute PQC Hash (BLAKE3 / SHA-384 / CRC)\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --hash-file %f\n";
+            $"[Desktop Action HashQz]\nName=Compute PQC Hash (BLAKE3 / SHA-384 / CRC)\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --hash-file %f\n\n" +
+            $"[Desktop Action AppVault]\nName=Lock Application in QZip App Vault...\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --app-vault-setup %f\n\n" +
+            $"[Desktop Action AppUnvault]\nName=Unvault Application from QZip...\nIcon={iconTarget}\nExec=\"{cliExe}\" gui --app-vault-unvault %f\n";
         CodecsAndVolumes.AtomicWrite(Path.Combine(kdeDir, "qubit-vault-qzip.desktop"), Encoding.UTF8.GetBytes(kdeDesktop));
         Chmod755(Path.Combine(kdeDir, "qubit-vault-qzip.desktop"));
 
@@ -507,12 +568,14 @@ public static class ShellIntegration
         Directory.CreateDirectory(nemoDir);
         (string FileName, string Title, string Comment, string Flag, string Sel)[] nemoActions =
         [
-            ("qubit-vault-qzip.nemo_action",    "QUBIT VAULT — Add to .qz (PQC-Enabled)",        "Compress and Post-Quantum encrypt into .qz archive(s)", "--quick-qz",    "any"),
-            ("qubit-vault-add-dlg.nemo_action", "QUBIT VAULT — Add to archive... (QZip PQC)",    "Open QUBIT VAULT archive creation options",             "--add-dialog",  "any"),
-            ("qubit-vault-extract.nemo_action", "QUBIT VAULT — Extract Here",                    "Verify and extract QZip or classic archive(s)",         "--extract-here","any"),
-            ("qubit-vault-usb.nemo_action",     "QUBIT VAULT — Open / Setup USB Vault",          "Open or configure 1–32 drive Quantum RAID-0 USB Vault", "--usb-target",  "any"),
-            ("qubit-vault-wipe.nemo_action",    "QUBIT VAULT — Wipe Drive / Free Space...",      "Open Counter-Forensic Drive Wiper & Shredder",          "--wipe-drive",  "s"),
-            ("qubit-vault-hash.nemo_action",    "QUBIT VAULT — Compute PQC Hash",                "Compute BLAKE3-256, SHA-384, and CRC-32 digests",       "--hash-file",   "s"),
+            ("qubit-vault-qzip.nemo_action",    "QZip — Add to .qz (PQC-Enabled)",               "Compress and Post-Quantum encrypt into .qz archive(s)", "--quick-qz",          "any"),
+            ("qubit-vault-add-dlg.nemo_action", "QZip — Add to archive... (QZip PQC)",           "Open QZip Qubit Vault archive creation options",        "--add-dialog",        "any"),
+            ("qubit-vault-extract.nemo_action", "QZip — Extract Here",                           "Verify and extract QZip or classic archive(s)",         "--extract-here",      "any"),
+            ("qubit-vault-usb.nemo_action",     "QZip — Open / Setup USB Vault",                 "Open or configure 1–32 drive Quantum RAID-0 USB Vault", "--usb-target",        "any"),
+            ("qubit-vault-wipe.nemo_action",    "QZip — Wipe Drive / Free Space...",             "Open Counter-Forensic Drive Wiper & Shredder",          "--wipe-drive",        "s"),
+            ("qubit-vault-hash.nemo_action",    "QZip — Compute PQC Hash",                       "Compute BLAKE3-256, SHA-384, and CRC-32 digests",       "--hash-file",         "s"),
+            ("qubit-vault-app.nemo_action",     "QZip — Lock App in QZip App Vault...",          "Seal installed application & AppData in PQC mini-vault","--app-vault-setup",   "s"),
+            ("qubit-vault-unvault.nemo_action", "QZip — Unvault Application from QZip...",       "Restore vaulted application back to normal storage",    "--app-vault-unvault", "s"),
         ];
         foreach (var (fn, title, comment, flag, sel) in nemoActions)
         {
@@ -564,6 +627,8 @@ public static class ShellIntegration
                 Path.Combine(shareRoot, "nemo", "actions", "qubit-vault-usb.nemo_action"),
                 Path.Combine(shareRoot, "nemo", "actions", "qubit-vault-wipe.nemo_action"),
                 Path.Combine(shareRoot, "nemo", "actions", "qubit-vault-hash.nemo_action"),
+                Path.Combine(shareRoot, "nemo", "actions", "qubit-vault-app.nemo_action"),
+                Path.Combine(shareRoot, "nemo", "actions", "qubit-vault-unvault.nemo_action"),
             ];
             foreach (string f in files)
                 try { if (File.Exists(f)) File.Delete(f); } catch { /* ignore */ }
@@ -575,8 +640,11 @@ public static class ShellIntegration
             try { if (File.Exists(autoFile)) File.Delete(autoFile); } catch { }
         }
 
-        string nautSub = Path.Combine(home, ".local", "share", "nautilus", "scripts", "QUBIT VAULT (QZip)");
-        try { if (Directory.Exists(nautSub)) Directory.Delete(nautSub, recursive: true); } catch { /* ignore */ }
+        foreach (string subName in new[] { "QZip (Qubit Vault)", "QUBIT VAULT (QZip)" })
+        {
+            string nautSub = Path.Combine(home, ".local", "share", "nautilus", "scripts", subName);
+            try { if (Directory.Exists(nautSub)) Directory.Delete(nautSub, recursive: true); } catch { /* ignore */ }
+        }
 
         if (removeCliFromPath)
         {

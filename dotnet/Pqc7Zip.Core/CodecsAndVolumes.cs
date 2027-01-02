@@ -1406,6 +1406,7 @@ public static class CodecsAndVolumes
         private readonly string? _destRoot;
         private readonly ExtractPathMode _pathMode;
         private readonly ExtractOverwriteMode _overwriteMode;
+        private readonly IReadOnlySet<string>? _selectedRelPaths;
         private readonly IncrementalHash _blobSha384 = IncrementalHash.CreateHash(HashAlgorithmName.SHA384);
         private readonly Org.BouncyCastle.Crypto.Digests.Blake3Digest _blobB3 = new(256);
         private readonly List<string> _extracted = [];
@@ -1427,12 +1428,14 @@ public static class CodecsAndVolumes
             JsonArray files,
             string? destRoot,
             ExtractPathMode pathMode = ExtractPathMode.FullPathnames,
-            ExtractOverwriteMode overwriteMode = ExtractOverwriteMode.OverwriteExisting)
+            ExtractOverwriteMode overwriteMode = ExtractOverwriteMode.OverwriteExisting,
+            IReadOnlySet<string>? selectedRelPaths = null)
         {
             _files = files;
             _destRoot = destRoot;
             _pathMode = pathMode;
             _overwriteMode = overwriteMode;
+            _selectedRelPaths = selectedRelPaths;
             AdvanceZeroLengthFiles();
         }
 
@@ -1536,6 +1539,15 @@ public static class CodecsAndVolumes
 
             if (_destRoot is null)
                 return;
+
+            string normCur = _curRel.Replace('\\', '/').TrimStart('/');
+            if (_selectedRelPaths is not null && !_selectedRelPaths.Contains(normCur))
+            {
+                _curFinalTarget = null;
+                _curTmpPath = null;
+                _curOutFs = null;
+                return;
+            }
 
             string rel = _curRel;
             if (_pathMode == ExtractPathMode.FlatNoPathnames)
@@ -2522,6 +2534,272 @@ public static class CodecsAndVolumes
             trustedSignerPub,
             requireSignature);
 
+    public static IReadOnlyList<string> ExtractSelectedEntriesUniversal(
+        string archivePath,
+        string outputDir,
+        IReadOnlyCollection<string> selectedRelPaths,
+        string? passphrase = null,
+        JsonObject? recipientKemPriv = null,
+        ExtractPathMode pathMode = ExtractPathMode.FullPathnames,
+        ExtractOverwriteMode overwriteMode = ExtractOverwriteMode.OverwriteExisting,
+        JsonObject? trustedSignerPub = null,
+        bool requireSignature = false)
+    {
+        if (selectedRelPaths is null || selectedRelPaths.Count == 0)
+            throw new ArgumentException("Select at least one entry in Browse to extract.");
+
+        var selectedSet = new HashSet<string>(
+            selectedRelPaths.Where(p => !string.IsNullOrWhiteSpace(p)).Select(p => p.Trim().Replace('\\', '/').TrimStart('/')),
+            StringComparer.OrdinalIgnoreCase);
+        if (selectedSet.Count == 0)
+            throw new ArgumentException("Select at least one valid archive entry path.");
+
+        string full = Path.GetFullPath(archivePath);
+        string destRoot = Path.GetFullPath(outputDir);
+        Directory.CreateDirectory(destRoot);
+
+        static string MapPathMode(string rel, ExtractPathMode pm)
+        {
+            if (pm == ExtractPathMode.FlatNoPathnames) return Path.GetFileName(rel);
+            if (pm == ExtractPathMode.CurrentPathnames)
+            {
+                int slash = rel.IndexOf('/');
+                if (slash > 0 && slash + 1 < rel.Length) return rel[(slash + 1)..];
+            }
+            return rel;
+        }
+
+        if (IsTarZstPath(full) || IsTarGzPath(full))
+        {
+            using var srcFs = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Read, IoBufSize, FileOptions.SequentialScan);
+            using Stream decomp = IsTarZstPath(full)
+                ? new DecompressionStream(srcFs, 0, true)
+                : new GZipStream(srcFs, CompressionMode.Decompress);
+            using var tr = new TarReader(decomp);
+            var extracted = new List<string>();
+            while (tr.GetNextEntry() is { } te)
+            {
+                if (te.EntryType is not (TarEntryType.RegularFile or TarEntryType.V7RegularFile)) continue;
+                string norm = te.Name.Replace('\\', '/').TrimStart('/');
+                if (!selectedSet.Contains(norm)) continue;
+                EnsureSufficientDiskSpace(destRoot, Math.Max(0L, te.Length));
+                string target = SanitizeAndResolveExtractPath(destRoot, MapPathMode(norm, pathMode));
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                string tmp = CreateTempStagingPath(target, "qz_file");
+                try
+                {
+                    using (var outFs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, IoBufSize))
+                    {
+                        if (te.DataStream is not null)
+                            CopyBoundedStream(te.DataStream, outFs, long.MaxValue, "SELECTIVE-TAR");
+                        outFs.Flush(flushToDisk: true);
+                    }
+                    File.Move(tmp, target, overwrite: true);
+                    extracted.Add(target);
+                }
+                catch
+                {
+                    DeleteStagingFileReliable(tmp);
+                    throw;
+                }
+            }
+            if (extracted.Count == 0)
+                throw new FileNotFoundException("None of the selected entries were found inside the archive.");
+            return extracted;
+        }
+
+        string extLow = Path.GetExtension(full).ToLowerInvariant();
+        if ((extLow is ".7z" or ".zip" or ".rar" or ".tar" || IsCompoundOrSingleStreamArchivePath(full)) && !IsQZipContainerPath(full))
+        {
+            var extracted = new List<string>();
+            using var archive = ArchiveFactory.OpenArchive(full, new SharpCompress.Readers.ReaderOptions { Password = passphrase });
+            foreach (var e in archive.Entries.Where(x => !x.IsDirectory))
+            {
+                string norm = (e.Key ?? "").Replace('\\', '/').TrimStart('/');
+                if (!selectedSet.Contains(norm)) continue;
+                EnsureSufficientDiskSpace(destRoot, Math.Max(0L, e.Size));
+                string target = SanitizeAndResolveExtractPath(destRoot, MapPathMode(norm, pathMode));
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                string tmp = CreateTempStagingPath(target, "qz_file");
+                try
+                {
+                    using (var entryStream = e.OpenEntryStream())
+                    using (var outFs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, IoBufSize))
+                    {
+                        CopyBoundedStream(entryStream, outFs, long.MaxValue, "SELECTIVE-ARCHIVE");
+                        outFs.Flush(flushToDisk: true);
+                    }
+                    File.Move(tmp, target, overwrite: true);
+                    extracted.Add(target);
+                }
+                catch
+                {
+                    DeleteStagingFileReliable(tmp);
+                    throw;
+                }
+            }
+            if (extracted.Count == 0)
+                throw new FileNotFoundException("None of the selected entries were found inside the archive.");
+            return extracted;
+        }
+
+        // QZip (.qz / .pqc7z) container: authenticate AEAD + PQC signature + dual SHA-384/BLAKE3 while writing ONLY selected entries!
+        JsonObject? hwPriv = null;
+        try { (_, hwPriv) = CrossPlatformAuth.LoadThisDeviceUnsealedKemPrivate(); } catch { }
+
+        string tmpComp = CreateTempStagingPath(destRoot, "qz_ext_comp");
+        string tmpRaw = CreateTempStagingPath(destRoot, "qz_ext_raw");
+        try
+        {
+            using var compFs = new FileStream(
+                tmpComp,
+                FileMode.CreateNew,
+                FileAccess.ReadWrite,
+                FileShare.None,
+                1024 * 1024,
+                FileOptions.DeleteOnClose | FileOptions.SequentialScan);
+
+            JsonObject manifest;
+            JsonObject audit;
+            long compLen;
+            using (var containerStream = OpenContainerReadStream(full))
+            {
+                (manifest, audit) = CryptoEngine.UnsealPqc7zContainerStream(
+                    containerStream,
+                    compFs,
+                    passphrase,
+                    recipientKemPriv,
+                    hwPriv,
+                    null,
+                    trustedSignerPub,
+                    requireSignature || trustedSignerPub is not null);
+                compLen = compFs.Length;
+            }
+
+            var filesArr = manifest["files"]?.AsArray() ?? [];
+            long selectedBytes = 0;
+            int matchedInManifest = 0;
+            foreach (var node in filesArr)
+            {
+                var f = node!.AsObject();
+                string norm = f["relpath"]!.GetValue<string>().Replace('\\', '/').TrimStart('/');
+                if (selectedSet.Contains(norm))
+                {
+                    matchedInManifest++;
+                    selectedBytes += Math.Max(0L, JsonInt64(f["size"]));
+                }
+            }
+            if (matchedInManifest == 0)
+                throw new FileNotFoundException("None of the selected entries matched the QZip manifest.");
+
+            EnsureSufficientDiskSpace(destRoot, selectedBytes);
+
+            string codec = manifest["codec"]?.GetValue<string>() ?? "ZSTD";
+            long declaredUncomp = JsonInt64(manifest["uncompressed_total_bytes"]);
+            var expDig = manifest["blob_digests"]?.AsObject();
+
+            if (AreManifestSlicesContiguousSequential(filesArr, declaredUncomp))
+            {
+                compFs.Seek(0, SeekOrigin.Begin);
+                using var selectiveExtractor = new ContiguousMultiFileExtractOrVerifyStream(
+                    filesArr, destRoot, pathMode, overwriteMode, selectedSet);
+                long rawStreamed = DecompressStream(codec, compFs, compLen, selectiveExtractor);
+                DualDigest streamBlobDig = selectiveExtractor.FinishAll();
+                if (rawStreamed != declaredUncomp ||
+                    streamBlobDig.Sha384 != expDig?["sha384"]?.GetValue<string>() ||
+                    streamBlobDig.Blake3 != expDig?["blake3"]?.GetValue<string>())
+                {
+                    throw new InvalidDataException("Inner uncompressed payload SHA-384/BLAKE3 digest mismatch!");
+                }
+                return selectiveExtractor.ExtractedFiles;
+            }
+
+            // Fallback for non-contiguous manifests
+            EnsureSufficientDiskSpace(destRoot, declaredUncomp + selectedBytes);
+            using var rawFs = new FileStream(
+                tmpRaw,
+                FileMode.CreateNew,
+                FileAccess.ReadWrite,
+                FileShare.None,
+                1024 * 1024,
+                FileOptions.DeleteOnClose | FileOptions.RandomAccess);
+
+            compFs.Seek(0, SeekOrigin.Begin);
+            long rawLen;
+            DualDigest blobDig;
+            using (var hasher = new DualDigestPassThroughStream(rawFs))
+            {
+                rawLen = DecompressStream(codec, compFs, compLen, hasher);
+                rawFs.Flush();
+                blobDig = hasher.Finish();
+            }
+            if (blobDig.Sha384 != expDig?["sha384"]?.GetValue<string>() || blobDig.Blake3 != expDig?["blake3"]?.GetValue<string>())
+                throw new InvalidDataException("Inner uncompressed payload SHA-384/BLAKE3 digest mismatch!");
+
+            var extractedFallback = new List<string>();
+            byte[] copyBuf = new byte[IoBufSize];
+            foreach (var node in filesArr)
+            {
+                var f = node!.AsObject();
+                string rawRel = f["relpath"]!.GetValue<string>();
+                string norm = rawRel.Replace('\\', '/').TrimStart('/');
+                if (!selectedSet.Contains(norm)) continue;
+
+                string target = SanitizeAndResolveExtractPath(destRoot, MapPathMode(norm, pathMode));
+                long off = JsonInt64(f["offset"]);
+                long sz = JsonInt64(f["size"]);
+                if (off < 0 || sz < 0 || off + sz > rawLen)
+                    throw new InvalidDataException($"Out-of-bounds file slice in manifest: {rawRel}");
+
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                string tmpOut = CreateTempStagingPath(target, "qz_file");
+                try
+                {
+                    rawFs.Seek(off, SeekOrigin.Begin);
+                    using var fSha384 = IncrementalHash.CreateHash(HashAlgorithmName.SHA384);
+                    var fB3 = new Org.BouncyCastle.Crypto.Digests.Blake3Digest(256);
+                    using (var outFs = new FileStream(tmpOut, FileMode.CreateNew, FileAccess.Write, FileShare.None, IoBufSize))
+                    {
+                        long rem = sz;
+                        while (rem > 0)
+                        {
+                            OperationProgressContext.ThrowIfCancellationRequested();
+                            int take = (int)Math.Min(copyBuf.Length, rem);
+                            int got = rawFs.Read(copyBuf, 0, take);
+                            if (got <= 0) throw new EndOfStreamException($"Truncated blob slice while extracting {rawRel}");
+                            outFs.Write(copyBuf, 0, got);
+                            fSha384.AppendData(copyBuf.AsSpan(0, got));
+                            fB3.BlockUpdate(copyBuf, 0, got);
+                            rem -= got;
+                        }
+                        outFs.Flush(flushToDisk: true);
+                    }
+                    byte[] b3Out = new byte[32];
+                    fB3.DoFinal(b3Out, 0);
+                    if (Convert.ToHexStringLower(fSha384.GetHashAndReset()) != f["sha384"]?.GetValue<string>() ||
+                        Convert.ToHexStringLower(b3Out) != f["blake3"]?.GetValue<string>())
+                    {
+                        throw new InvalidDataException($"Per-file SHA-384/BLAKE3 integrity failure on {rawRel}");
+                    }
+                    File.Move(tmpOut, target, overwrite: true);
+                }
+                catch
+                {
+                    DeleteStagingFileReliable(tmpOut);
+                    throw;
+                }
+                RestoreSavedMtimeUtc(target, f["mtime_utc"]?.GetValue<string>());
+                extractedFallback.Add(target);
+            }
+            return extractedFallback;
+        }
+        finally
+        {
+            DeleteStagingFileReliable(tmpComp);
+            DeleteStagingFileReliable(tmpRaw);
+        }
+    }
+
     public static (int VerifiedFiles, long VerifiedBytes, string Summary) TestArchiveIntegrity(
         string archivePath,
         string? passphrase = null,
@@ -3092,6 +3370,217 @@ public static class CodecsAndVolumes
             Convert.ToHexStringLower(h384.GetHashAndReset()),
             Convert.ToHexStringLower(h512.GetHashAndReset()),
             Convert.ToHexStringLower(b3Out));
+    }
+
+    public sealed record ChecksumManifestVerificationResult(
+        string ManifestPath,
+        string Algorithm,
+        int TotalEntries,
+        int VerifiedOkCount,
+        IReadOnlyList<string> Failures);
+
+    public static (string ManifestPath, string Algorithm, int FileCount, long TotalBytes) ExportChecksumManifest(
+        IReadOnlyList<string> inputPaths,
+        string algorithm,
+        string manifestOutPath)
+    {
+        if (inputPaths is null || inputPaths.Count == 0)
+            throw new ArgumentException("Select at least one file or directory to export a checksum manifest.");
+
+        string normAlg = (algorithm ?? "SHA-384").Trim().ToUpperInvariant();
+        if (normAlg is "B3" or "BLAKE3" or "BLAKE3-256") normAlg = "BLAKE3-256";
+        else if (normAlg is "SHA384" or "SHA-384") normAlg = "SHA-384";
+        else if (normAlg is "SHA512" or "SHA-512") normAlg = "SHA-512";
+        else throw new ArgumentException($"Unsupported quantum-safe manifest digest algorithm '{algorithm}' (use SHA-384, SHA-512, or BLAKE3-256).");
+
+        string outFull = Path.GetFullPath(manifestOutPath);
+        string baseDir = Path.GetDirectoryName(outFull) ?? Directory.GetCurrentDirectory();
+        Directory.CreateDirectory(baseDir);
+
+        var files = CollectInputFileList(inputPaths, excludeOutputArchive: outFull);
+        var lines = new List<string>(files.Count + 2)
+        {
+            $"# QUBIT VAULT Post-Quantum Integrity Manifest ({normAlg})",
+            $"# Generated UTC: {DateTime.UtcNow:O} · Files: {files.Count}",
+        };
+
+        long totalBytes = 0;
+        byte[] buf = new byte[4 * 1024 * 1024];
+        for (int i = 0; i < files.Count; i++)
+        {
+            OperationProgressContext.ThrowIfCancellationRequested();
+            var (fallbackRel, fi) = files[i];
+            if ((fi.Attributes & FileAttributes.ReparsePoint) != 0 || fi.LinkTarget is not null)
+                throw new ArgumentException($"Refusing symlink in checksum manifest: {fi.FullName}");
+
+            string relToManifest = Path.GetRelativePath(baseDir, fi.FullName).Replace('\\', '/');
+            if (relToManifest.StartsWith("../", StringComparison.Ordinal) ||
+                relToManifest.Equals("..", StringComparison.Ordinal) ||
+                Path.IsPathRooted(relToManifest))
+            {
+                relToManifest = fallbackRel.Replace('\\', '/');
+            }
+
+            OperationProgressContext.Report(
+                5 + ((i * 90) / Math.Max(1, files.Count)),
+                $"Computing {normAlg} ({i + 1}/{files.Count}): {relToManifest}");
+
+            string hex = ComputeSingleStreamingDigestHex(fi.FullName, normAlg, buf, out long fBytes);
+            totalBytes += fBytes;
+            lines.Add($"{hex}  {relToManifest}");
+        }
+
+        AtomicWrite(outFull, Encoding.UTF8.GetBytes(string.Join("\n", lines) + "\n"));
+        return (outFull, normAlg, files.Count, totalBytes);
+    }
+
+    public static ChecksumManifestVerificationResult VerifyChecksumManifest(string manifestPath, string? baseDirectoryOverride = null)
+    {
+        string fullManifest = Path.GetFullPath(manifestPath);
+        if (!File.Exists(fullManifest))
+            throw new FileNotFoundException($"Checksum manifest not found: {manifestPath}");
+
+        string baseDir = Path.GetFullPath(string.IsNullOrWhiteSpace(baseDirectoryOverride)
+            ? (Path.GetDirectoryName(fullManifest) ?? Directory.GetCurrentDirectory())
+            : baseDirectoryOverride);
+
+        string ext = Path.GetExtension(fullManifest).ToLowerInvariant();
+        string detectedAlg = ext switch
+        {
+            ".b3" or ".blake3" => "BLAKE3-256",
+            ".sha512" => "SHA-512",
+            ".sha256" => "SHA-256",
+            _ => "SHA-384",
+        };
+
+        string[] rawLines = File.ReadAllLines(fullManifest, Encoding.UTF8);
+        var entries = new List<(string ExpectedHex, string RelPath)>();
+        foreach (string raw in rawLines)
+        {
+            string line = raw.Trim();
+            if (line.Length == 0) continue;
+            if (line.StartsWith('#'))
+            {
+                if (line.Contains("BLAKE3", StringComparison.OrdinalIgnoreCase)) detectedAlg = "BLAKE3-256";
+                else if (line.Contains("SHA-512", StringComparison.OrdinalIgnoreCase)) detectedAlg = "SHA-512";
+                else if (line.Contains("SHA-384", StringComparison.OrdinalIgnoreCase)) detectedAlg = "SHA-384";
+                else if (line.Contains("SHA-256", StringComparison.OrdinalIgnoreCase)) detectedAlg = "SHA-256";
+                continue;
+            }
+
+            int sep = line.IndexOf("  ", StringComparison.Ordinal);
+            string hex, rel;
+            if (sep > 0)
+            {
+                hex = line[..sep].Trim();
+                rel = line[(sep + 2)..].Trim();
+            }
+            else
+            {
+                int sp = line.IndexOfAny([' ', '\t']);
+                if (sp <= 0) throw new InvalidDataException($"Malformed checksum manifest line: '{line}'");
+                hex = line[..sp].Trim();
+                rel = line[(sp + 1)..].Trim().TrimStart('*');
+            }
+
+            if (hex.Length == 96) detectedAlg = "SHA-384";
+            else if (hex.Length == 128) detectedAlg = "SHA-512";
+            else if (hex.Length == 64 && detectedAlg is not ("BLAKE3-256" or "SHA-256")) detectedAlg = "BLAKE3-256";
+
+            if (hex.Length is not (64 or 96 or 128) || !hex.All(Uri.IsHexDigit))
+                throw new InvalidDataException($"Invalid hex digest in manifest: '{hex}'");
+
+            // Block rooted paths and '..' directory traversal attacks inside untrusted manifest files!
+            if (string.IsNullOrWhiteSpace(rel) || rel.Contains('\0') || Path.IsPathRooted(rel))
+                throw new InvalidDataException($"Unsafe rooted or empty path rejected in manifest: '{rel}'");
+            string normRel = rel.Replace('\\', '/');
+            string[] segs = normRel.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            if (segs.Length == 0 || segs.Any(s => s is "." or "..") || segs[0].EndsWith(':'))
+                throw new InvalidDataException($"Path traversal segment rejected in manifest: '{rel}'");
+
+            entries.Add((hex.ToLowerInvariant(), normRel));
+        }
+
+        if (entries.Count == 0)
+            throw new InvalidDataException("Checksum manifest contains zero file entries.");
+
+        var failures = new List<string>();
+        int okCount = 0;
+        byte[] buf = new byte[4 * 1024 * 1024];
+
+        for (int i = 0; i < entries.Count; i++)
+        {
+            OperationProgressContext.ThrowIfCancellationRequested();
+            var (expHex, normRel) = entries[i];
+            OperationProgressContext.Report(
+                5 + ((i * 92) / entries.Count),
+                $"Verifying {detectedAlg} ({i + 1}/{entries.Count}): {normRel}");
+
+            string resolved = SanitizeAndResolveExtractPath(baseDir, normRel);
+            var fi = new FileInfo(resolved);
+            if (!fi.Exists)
+            {
+                failures.Add($"MISSING: {normRel}");
+                continue;
+            }
+            if ((fi.Attributes & FileAttributes.ReparsePoint) != 0 || fi.LinkTarget is not null)
+            {
+                failures.Add($"SYMLINK_REJECTED: {normRel}");
+                continue;
+            }
+
+            string rowAlg = expHex.Length switch
+            {
+                96 => "SHA-384",
+                128 => "SHA-512",
+                64 => detectedAlg == "SHA-256" ? "SHA-256" : "BLAKE3-256",
+                _ => detectedAlg,
+            };
+            string actualHex = ComputeSingleStreamingDigestHex(fi.FullName, rowAlg, buf, out _);
+            bool match = CryptographicOperations.FixedTimeEquals(
+                Encoding.ASCII.GetBytes(actualHex),
+                Encoding.ASCII.GetBytes(expHex));
+            if (match) okCount++;
+            else failures.Add($"MISMATCH: {normRel} (expected {expHex[..16]}…, got {actualHex[..16]}…)");
+        }
+
+        return new ChecksumManifestVerificationResult(fullManifest, detectedAlg, entries.Count, okCount, failures);
+    }
+
+    private static string ComputeSingleStreamingDigestHex(string filePath, string normAlg, byte[] buf, out long totalBytes)
+    {
+        totalBytes = 0;
+        using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, 1024 * 1024, FileOptions.SequentialScan);
+        if (normAlg == "BLAKE3-256")
+        {
+            var b3 = new Org.BouncyCastle.Crypto.Digests.Blake3Digest(256);
+            int got;
+            while ((got = fs.Read(buf, 0, buf.Length)) > 0)
+            {
+                OperationProgressContext.ThrowIfCancellationRequested();
+                b3.BlockUpdate(buf, 0, got);
+                totalBytes += got;
+            }
+            byte[] outB3 = new byte[32];
+            b3.DoFinal(outB3, 0);
+            return Convert.ToHexStringLower(outB3);
+        }
+
+        HashAlgorithmName algName = normAlg switch
+        {
+            "SHA-512" => HashAlgorithmName.SHA512,
+            "SHA-256" => HashAlgorithmName.SHA256,
+            _ => HashAlgorithmName.SHA384,
+        };
+        using var ih = IncrementalHash.CreateHash(algName);
+        int read;
+        while ((read = fs.Read(buf, 0, buf.Length)) > 0)
+        {
+            OperationProgressContext.ThrowIfCancellationRequested();
+            ih.AppendData(buf.AsSpan(0, read));
+            totalBytes += read;
+        }
+        return Convert.ToHexStringLower(ih.GetHashAndReset());
     }
 
     public static BenchmarkReport RunRealSystemBenchmark()

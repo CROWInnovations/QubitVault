@@ -34,6 +34,7 @@ public sealed class VaultLoginWindow : Window
     private readonly TextBox _ssoSubjectBox;
     private readonly TextBlock _errorTxt;
     private readonly Button _unlockBtn;
+    private readonly Button _recoveryUnlockBtn;
 
     private readonly TextBlock _expTitle;
     private readonly TextBlock _expEpoch;
@@ -54,7 +55,7 @@ public sealed class VaultLoginWindow : Window
         _preset = ThemeManager.GetPreset(_settings.ThemeId);
 
         Icon = BrandAssets.GetWindowIcon();
-        Title = "QUBIT VAULT · 3D Post-Quantum USB Vault Gate (QZip)";
+        Title = "QZip · Qubit Vault 3D Post-Quantum USB Gate";
         Width = 940;
         Height = 650;
         MinWidth = 680;
@@ -119,6 +120,12 @@ public sealed class VaultLoginWindow : Window
         _unlockBtn.HorizontalContentAlignment = HorizontalAlignment.Center;
         _unlockBtn.Click += OnUnlockClicked;
 
+        _recoveryUnlockBtn = MakeButton("Unlock with Emergency Recovery Key…");
+        _recoveryUnlockBtn.HorizontalAlignment = HorizontalAlignment.Stretch;
+        _recoveryUnlockBtn.HorizontalContentAlignment = HorizontalAlignment.Center;
+        _recoveryUnlockBtn.IsVisible = false;
+        _recoveryUnlockBtn.Click += OnRecoveryUnlockClicked;
+
         void SubmitUnlockOnEnter(object? s, Avalonia.Input.KeyEventArgs ke)
         {
             if (ke.Key == Avalonia.Input.Key.Enter && _unlockBtn.IsEnabled)
@@ -169,6 +176,7 @@ public sealed class VaultLoginWindow : Window
                     _ssoGroup,
                     _errorTxt,
                     _unlockBtn,
+                    _recoveryUnlockBtn,
                 },
             },
         };
@@ -280,6 +288,22 @@ public sealed class VaultLoginWindow : Window
         rootGrid.Children.Add(_explorerCard);
         Content = rootGrid;
 
+        HostSessionLockMonitor.EnsureStarted();
+        Action<string> sessionLockHandler = reason =>
+        {
+            if (!_settings.AutoLockOnScreenLockOrSleep) return;
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (_unlockedDek is not null && Volatile.Read(ref _activeVaultIoCount) == 0)
+                {
+                    LockVaultSession();
+                    _errorTxt.Text = $"Auto-locked for security ({reason}). Re-enter credentials to unseal.";
+                    _errorTxt.IsVisible = true;
+                }
+            });
+        };
+        HostSessionLockMonitor.SessionLockedOrSuspending += sessionLockHandler;
+
         _raidPollTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
         _raidPollTimer.Tick += (_, _) => RefreshLoginMetadata(titleTxt, hwBadge);
         scanGateBtn.Click += (_, _) => RefreshLoginMetadata(titleTxt, hwBadge);
@@ -289,6 +313,7 @@ public sealed class VaultLoginWindow : Window
         Closed += (_, _) =>
         {
             _raidPollTimer.Stop();
+            HostSessionLockMonitor.SessionLockedOrSuspending -= sessionLockHandler;
             CryptoEngine.Zeroize(_unlockedDek);
             _unlockedDek = null;
         };
@@ -296,6 +321,9 @@ public sealed class VaultLoginWindow : Window
 
     private void RefreshLoginMetadata(TextBlock titleTxt, Control hwBadge)
     {
+        if (CounterForensicCleaner.IsElevatedWipeActiveOnHost())
+            return;
+
         if (_unlockedDek is not null)
         {
             // Live Yank Failsafe: while unlocked (and no active I/O call is mid-flight), verify all RAID-0 USBs remain plugged in!
@@ -311,6 +339,12 @@ public sealed class VaultLoginWindow : Window
                 _errorTxt.Text = $"Auto-locked for security: USB drive disconnected ({q.AttachedCount} of {q.RequiredCount} attached). Re-insert into ANY USB port to unlock.";
                 _errorTxt.IsVisible = true;
                 // Continue below to refresh the Login Gate drive badges immediately!
+            }
+            else if (_settings.IdleAutoLockMinutes > 0 && HostSessionLockMonitor.GetUserIdleSeconds() >= _settings.IdleAutoLockMinutes * 60.0)
+            {
+                LockVaultSession();
+                _errorTxt.Text = $"Auto-locked after {_settings.IdleAutoLockMinutes} min of inactivity.";
+                _errorTxt.IsVisible = true;
             }
             else
             {
@@ -337,6 +371,8 @@ public sealed class VaultLoginWindow : Window
             hwBadge.IsVisible = meta.HardwareLocked;
             _totpGroup.IsVisible = meta.TotpRequired;
             _ssoGroup.IsVisible = meta.SsoRequired;
+            _recoveryUnlockBtn.IsVisible = meta.RecoveryKeyEnabled;
+            _recoveryUnlockBtn.IsEnabled = meta.AllMembersPresent;
 
             if (meta.MemberCount <= 1)
             {
@@ -432,6 +468,49 @@ public sealed class VaultLoginWindow : Window
                 _unlockBtn.Content = prevLabel;
                 _unlockBtn.IsEnabled = true;
             }
+        }
+    }
+
+    private async void OnRecoveryUnlockClicked(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    {
+        string? recKey = await StepDialogs.PromptRecoveryKeyUnlockAsync(this, _preset, _settings, _expTitle.Text ?? "USB Vault");
+        if (string.IsNullOrWhiteSpace(recKey)) return;
+
+        _recoveryUnlockBtn.IsEnabled = false;
+        Interlocked.Increment(ref _activeVaultIoCount);
+        try
+        {
+            string rootSnap = _vaultRoot;
+            var (dek, info, listed) = await Task.Run(() =>
+            {
+                var (d, inf) = UsbVaultEngine.AuthenticateUsbVaultWithRecoveryKey(rootSnap, recKey);
+                var fl = UsbVaultEngine.VaultListFiles(rootSnap, d);
+                return (d, inf, fl);
+            });
+
+            _unlockedDek = dek;
+            _lattice.IsDeniedState = false;
+            _errorTxt.IsVisible = false;
+            _loginCard.IsVisible = false;
+            _explorerCard.IsVisible = true;
+
+            int mCnt = info["member_count"]?.GetValue<int>() ?? 1;
+            _requiredMemberCount = mCnt;
+            _activeArrayUuid = info["array_uuid"]?.GetValue<string>() ?? _activeArrayUuid;
+            _expTitle.Text = info["vault_label"]?.GetValue<string>() ?? "Recovered PQC USB Vault";
+            _expEpoch.Text = $"UNLOCKED VIA EMERGENCY RECOVERY KEY · {(mCnt > 1 ? $"{mCnt}-Drive RAID-0" : "Single USB")}";
+            RenderFilesList(listed);
+        }
+        catch (Exception ex)
+        {
+            _lattice.IsDeniedState = true;
+            _errorTxt.Text = ex.Message;
+            _errorTxt.IsVisible = true;
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _activeVaultIoCount);
+            _recoveryUnlockBtn.IsEnabled = true;
         }
     }
 

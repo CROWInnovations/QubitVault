@@ -15,7 +15,7 @@ using AvPath = Avalonia.Controls.Shapes.Path;
 namespace Pqc7Zip.App;
 
 /// <summary>
-/// Qubit Vault 2.5.6 Native Cross-Platform Desktop Interface (Windows & Linux).
+/// Qubit Vault 2.5.9 Native Cross-Platform Desktop Interface (Windows & Linux).
 /// - Full-width spacious pages with flush hairline sections (NO cramped 400 px right sidebar, NO bulky boxes).
 /// - ZERO default directory pre-loaded on startup; targets are chosen explicitly via "Select Directory..."
 ///   or "Select File(s)..." buttons (or drag-and-drop / Explorer right-click) and displayed in a structured
@@ -50,6 +50,7 @@ public sealed class MainWindow : Window
         ("Browse",    "Browse",    SvgFolder,   "#B77812", "#FFDA78", 1.9, true),
         ("Checksum",  "Checksum",  SvgChecksum, "#456080", null,      1.9, false),
         ("USB vault", "USB vault", SvgUsb,      "#703BDD", null,      1.9, true),
+        ("App vault", "App vault", SvgLock,     "#0D9488", null,      1.9, false),
         ("Cleaner",   "Cleaner",   SvgCleaner,  "#C2410C", null,      1.9, false),
         ("Keys",      "Keys",      SvgKeys,     "#A76416", null,      1.9, false),
         ("Tools",     "Tools",     SvgTools,    "#536582", null,      1.9, false),
@@ -198,7 +199,7 @@ public sealed class MainWindow : Window
     private static readonly ComboOption[] SigProfileOptions =
     [
         new("MLDSA87-ECDSAP384", "ML-DSA-87 + ECDSA-P384 (FIPS 204)"),
-        new("MLDSA65-ED25519",   "ML-DSA-65 + Ed25519 (FIPS 204)"),
+        new("MLDSA65-ECDSAP384", "ML-DSA-65 + ECDSA-P384 (FIPS 204)"),
         new("SLHDSA-SHA2-128S",  "SLH-DSA-SHA2-128s (FIPS 205)"),
     ];
 
@@ -227,6 +228,30 @@ public sealed class MainWindow : Window
         new("Gutmann_35Pass",        "Peter Gutmann · 35-Pass"),
     ];
 
+    private static readonly ComboOption[] UsbExistingDataOptions =
+    [
+        new("seal", "Keep & Encrypt Existing Files"),
+        new("wipe", "Wipe Existing Files Off Drive"),
+    ];
+
+    private static readonly ComboOption[] AppVaultAuthModeOptions =
+    [
+        new("PasswordOnly",        "Password Only (Argon2id 64 MiB)"),
+        new("WindowsHelloTpm",     "Windows Hello / PIN (TPM Seal)"),
+        new("TotpOnlyTpm",         "Phone 2FA Code Only (QR + TPM)"),
+        new("PasswordAndTotp",     "Password + Phone 2FA (QR Code)"),
+        new("WindowsHelloAndTotp", "Windows Hello + Phone 2FA (QR)"),
+    ];
+
+    private static readonly ComboOption[] IdleAutoLockOptions =
+    [
+        new("0",   "Off · App Close & Win+L Only"),
+        new("5",   "5 minutes idle"),
+        new("15",  "15 minutes idle"),
+        new("30",  "30 minutes idle"),
+        new("60",  "60 minutes idle"),
+    ];
+
     private sealed record SelectedTargetRow(
         string FullPath,
         string DriveLabel,
@@ -251,6 +276,7 @@ public sealed class MainWindow : Window
     private string? _browsingArchivePassphraseInMem;
     private List<ArchiveListingItem> _browsedArchiveEntries = [];
     private readonly HashSet<string> _selectedArchiveEntryPaths = new(StringComparer.OrdinalIgnoreCase);
+    private string _draftBrowseFilter = "";
 
     private string _activeMode = "Add";
     private string _footerStatus = "Ready · QZip (.qz) Post-Quantum Default";
@@ -337,11 +363,28 @@ public sealed class MainWindow : Window
     private string _draftUsbChaff = "0";
     private bool _draftUsbShredExisting = true;
     private bool _draftUsbWipeExisting;
+    private bool _draftUsbScrubFreeSpace;
+    private bool _draftUsbRecoveryKey;
     private bool _draftUsbSelfDestruct;
     private string _draftUsbSdMaxTries = "5";
     private string _draftUsbSdTimer = "120";
     private string _draftUsbSdIdleDays = "0";
     private bool _draftUsbSdWipeOnUnauthSystem = true;
+
+    // PQC App Vault ("App Shield") drafts & audit override
+    private AppVaultCandidateInspection? _appVaultCandidate;
+    private string _draftAppVaultName = "";
+    private bool _draftAppVaultSealProgram = true;
+    private bool _draftAppVaultSealRoaming = true;
+    private string _draftAppVaultRoamingPath = "";
+    private bool _draftAppVaultSealLocal = true;
+    private string _draftAppVaultLocalPath = "";
+    private bool _draftAppVaultCreateShortcut = true;
+    private string _draftAppVaultAuthMode = "PasswordOnly";
+    private bool _draftAppVaultAutoSealOnLock = true;
+    private string _draftAppVaultIdleMins = "0";
+    private string? _auditAppVaultStateDirOverride;
+    private readonly Action<string> _hostSessionLockHandler;
 
     private TextBlock? _footerRightTxt;
 
@@ -358,7 +401,7 @@ public sealed class MainWindow : Window
             _draftInstallScope = "system";
 
         Icon = BrandAssets.GetWindowIcon();
-        Title = $"Qubit Vault {Program.VersionString} — 7-Zip with Post-Quantum Encryption & 3D Multi-USB RAID-0";
+        Title = $"QZip {Program.VersionString} — Qubit Vault Post-Quantum 7-Zip & 3D Multi-USB RAID-0";
         Width = 1440;
         Height = 995;
         MinWidth = 980;
@@ -368,6 +411,25 @@ public sealed class MainWindow : Window
         DragDrop.SetAllowDrop(this, true);
         AddHandler(DragDrop.DropEvent, OnWindowDragDrop);
 
+        HostSessionLockMonitor.EnsureStarted();
+        _hostSessionLockHandler = reason =>
+        {
+            if (!_settings.AutoLockOnScreenLockOrSleep) return;
+            Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+            {
+                if (_windowClosed || Volatile.Read(ref _activeMainVaultIoCount) > 0 || StepDialogs.ActiveProgressWindow is not null)
+                    return;
+                bool hadSecret = _openUsbVaultDek is not null || !string.IsNullOrEmpty(_browsingArchivePassphraseInMem);
+                if (hadSecret)
+                {
+                    _browsingArchivePassphraseInMem = null;
+                    LockOpenUsbVaultSession(rebuild: true);
+                    SetFooterStatus($"Auto-locked active vault session ({reason}).");
+                }
+            });
+        };
+        HostSessionLockMonitor.SessionLockedOrSuspending += _hostSessionLockHandler;
+
         _usbQuorumWatchTimer = new Avalonia.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
         _usbQuorumWatchTimer.Tick += (_, _) => MonitorOpenUsbVaultQuorum();
         _usbQuorumWatchTimer.Start();
@@ -376,6 +438,8 @@ public sealed class MainWindow : Window
         {
             _windowClosed = true;
             _usbQuorumWatchTimer.Stop();
+            HostSessionLockMonitor.SessionLockedOrSuspending -= _hostSessionLockHandler;
+            _browsingArchivePassphraseInMem = null;
             LockOpenUsbVaultSession(rebuild: false);
         };
 
@@ -394,6 +458,14 @@ public sealed class MainWindow : Window
         _launchedFromShellQuickAction = actionFlag is "--add-dialog" or "--extract-dialog" or "--wipe-drive";
 
         string firstFull = Path.GetFullPath(Program.ValidateCliPath(targetPaths[0], actionFlag));
+        if (actionFlag == "--app-vault-setup" && File.Exists(firstFull))
+        {
+            _activeMode = "App vault";
+            TryInspectAppVaultCandidate(firstFull);
+            RebuildUi();
+            return;
+        }
+
         if (actionFlag == "--wipe-drive")
         {
             string driveRoot = Path.GetPathRoot(firstFull) ?? firstFull;
@@ -551,6 +623,7 @@ public sealed class MainWindow : Window
             "browse"                  => "Browse",
             "checksum"                => "Checksum",
             "usbvault" or "usb vault" => "USB vault",
+            "appvault" or "app vault" => "App vault",
             "cleaner"                 => "Cleaner",
             "keyring" or "keys"       => "Keys",
             "tools"                   => "Tools",
@@ -584,6 +657,63 @@ public sealed class MainWindow : Window
         _lastCleanerOutput = sampleReceipt ?? "";
         _activeMode = "Cleaner";
         RebuildUi();
+    }
+
+    public void ConfigureAppVaultForAudit(
+        string? stateDirOverride,
+        string? candidateExeOrShortcutPath = null,
+        string? neutralRoamingOverride = null,
+        string? neutralLocalOverride = null)
+    {
+        _auditAppVaultStateDirOverride = stateDirOverride;
+        if (!string.IsNullOrWhiteSpace(candidateExeOrShortcutPath) && File.Exists(candidateExeOrShortcutPath))
+            TryInspectAppVaultCandidate(candidateExeOrShortcutPath);
+        if (neutralRoamingOverride is not null)
+        {
+            _draftAppVaultRoamingPath = neutralRoamingOverride;
+            _draftAppVaultSealRoaming = neutralRoamingOverride.Length > 0;
+        }
+        if (neutralLocalOverride is not null)
+        {
+            _draftAppVaultLocalPath = neutralLocalOverride;
+            _draftAppVaultSealLocal = neutralLocalOverride.Length > 0;
+        }
+        _activeMode = "App vault";
+        RebuildUi();
+    }
+
+    private void TryInspectAppVaultCandidate(string shortcutOrBinaryPath)
+    {
+        try
+        {
+            string? existingVid = AppVaultEngine.TryExtractVaultIdFromShortcut(shortcutOrBinaryPath);
+            if (!string.IsNullOrWhiteSpace(existingVid))
+            {
+                _appVaultCandidate = null;
+                SetFooterStatus($"Shortcut belongs to protected App Vault '{existingVid}' — opening Unvault & Restore prompt.");
+                if (IsVisible)
+                {
+                    var unvaultWin = new AppVaultLauncherWindow(existingVid, _settings, closeWhenSealed: true, startInUnvaultMode: true);
+                    unvaultWin.VaultStateChanged += () => Avalonia.Threading.Dispatcher.UIThread.Post(RebuildUi);
+                    unvaultWin.Show();
+                }
+                return;
+            }
+
+            var cand = AppVaultEngine.InspectCandidateApplication(shortcutOrBinaryPath);
+            _appVaultCandidate = cand;
+            _draftAppVaultName = cand.AppName;
+            _draftAppVaultSealProgram = true;
+            _draftAppVaultRoamingPath = cand.DetectedAppDataRoamingDir ?? "";
+            _draftAppVaultSealRoaming = !string.IsNullOrEmpty(_draftAppVaultRoamingPath);
+            _draftAppVaultLocalPath = cand.DetectedAppDataLocalDir ?? "";
+            _draftAppVaultSealLocal = !string.IsNullOrEmpty(_draftAppVaultLocalPath);
+            SetFooterStatus($"Inspected '{cand.AppName}' ({cand.EstimatedFileCount:N0} files · {FormatHumanBytes(cand.EstimatedTotalBytes)}).");
+        }
+        catch (Exception ex)
+        {
+            SetFooterStatus($"App Vault inspection notice: {ex.Message}");
+        }
     }
 
     // =========================================================================
@@ -760,9 +890,20 @@ public sealed class MainWindow : Window
 
     private void MonitorOpenUsbVaultQuorum()
     {
-        if (_openUsbVaultDek is null || string.IsNullOrEmpty(_openUsbVaultSeedRoot))
+        if (Volatile.Read(ref _activeMainVaultIoCount) > 0 || StepDialogs.ActiveProgressWindow is not null || CounterForensicCleaner.IsElevatedWipeActiveOnHost())
             return;
-        if (Volatile.Read(ref _activeMainVaultIoCount) > 0 || CounterForensicCleaner.IsElevatedWipeActiveOnHost())
+
+        if (_settings.IdleAutoLockMinutes > 0 &&
+            (_openUsbVaultDek is not null || !string.IsNullOrEmpty(_browsingArchivePassphraseInMem)) &&
+            HostSessionLockMonitor.GetUserIdleSeconds() >= _settings.IdleAutoLockMinutes * 60.0)
+        {
+            _browsingArchivePassphraseInMem = null;
+            LockOpenUsbVaultSession(rebuild: true);
+            SetFooterStatus($"Auto-locked session after {_settings.IdleAutoLockMinutes} min of inactivity.");
+            return;
+        }
+
+        if (_openUsbVaultDek is null || string.IsNullOrEmpty(_openUsbVaultSeedRoot))
             return;
 
         var extraRoots = _detectedUsbDrives.Select(d => d.RootPath)
@@ -1083,6 +1224,15 @@ public sealed class MainWindow : Window
             if (picked.Count > 0)
                 await LoadArchiveIntoBrowserAsync(picked[0]);
         }
+        else if (modeTarget == "App vault")
+        {
+            var picked = await StepDialogs.PromptAddTargetsDialogAsync(this, _preset, _settings, "Select Application Shortcut (.lnk) or Executable (.exe)", allowDirectories: false, allowFiles: true);
+            if (picked.Count > 0)
+            {
+                TryInspectAppVaultCandidate(picked[0]);
+                RebuildUi();
+            }
+        }
     }
 
     private async Task LoadArchiveIntoBrowserAsync(string archivePath)
@@ -1128,6 +1278,7 @@ public sealed class MainWindow : Window
         "#B77812" => "#FBBF24",
         "#456080" => "#94A3B8",
         "#703BDD" => "#A78BFA",
+        "#0D9488" => "#2DD4BF",
         "#C2410C" => "#FB923C",
         "#A76416" => "#F59E0B",
         "#536582" => "#94A3B8",
@@ -1146,6 +1297,7 @@ public sealed class MainWindow : Window
             "Browse"    => BuildFullBrowsePage(),
             "Checksum"  => BuildFullChecksumPage(),
             "USB vault" => BuildFull3DUsbVaultPage(),
+            "App vault" => BuildFullAppVaultPage(),
             "Cleaner"   => BuildFullCleanerPage(),
             "Keys"      => BuildFullKeysPage(),
             "Tools"     => BuildFullToolsPage(),
@@ -1947,6 +2099,17 @@ public sealed class MainWindow : Window
         headGrid.Children.Add(pickBtn);
         root.Children.Add(headGrid);
 
+        var filterBar = new SpacedGrid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 12 };
+        var filterBox = MakeTextInput(_draftBrowseFilter, "Quick search filter inside archive (type filename or subfolder)…");
+        var clearFilterBtn = MakeOutlineButton("Clear Filter", compact: true);
+        clearFilterBtn.Height = 36;
+        clearFilterBtn.IsEnabled = !string.IsNullOrEmpty(_draftBrowseFilter);
+        clearFilterBtn.Click += (_, _) => { _draftBrowseFilter = ""; RebuildUi(); };
+        filterBar.Children.Add(filterBox);
+        Grid.SetColumn(clearFilterBtn, 1);
+        filterBar.Children.Add(clearFilterBtn);
+        root.Children.Add(filterBar);
+
         root.Children.Add(FlushSectionHeader("ARCHIVE ENTRIES"));
 
         var tableHead = new Grid
@@ -1967,17 +2130,34 @@ public sealed class MainWindow : Window
         });
 
         var rowsStack = new StackPanel();
-        if (_browsedArchiveEntries.Count == 0)
+        void PopulateFilteredBrowseRows()
         {
-            rowsStack.Children.Add(new Border
+            rowsStack.Children.Clear();
+            string q = (_draftBrowseFilter ?? "").Trim();
+            var filtered = string.IsNullOrEmpty(q)
+                ? _browsedArchiveEntries
+                : _browsedArchiveEntries.Where(e => e.RelPath.Contains(q, StringComparison.OrdinalIgnoreCase)).ToList();
+
+            if (_browsedArchiveEntries.Count == 0)
             {
-                Padding = new Thickness(14, 16),
-                Child = Txt("No archive loaded — click 'Open Archive to Browse…' above.", 13, FontWeight.Normal, _preset.TxtSecondary),
-            });
-        }
-        else
-        {
-            foreach (var it in _browsedArchiveEntries)
+                rowsStack.Children.Add(new Border
+                {
+                    Padding = new Thickness(14, 16),
+                    Child = Txt("No archive loaded — click 'Open Archive to Browse…' above.", 13, FontWeight.Normal, _preset.TxtSecondary),
+                });
+                return;
+            }
+            if (filtered.Count == 0)
+            {
+                rowsStack.Children.Add(new Border
+                {
+                    Padding = new Thickness(14, 16),
+                    Child = Txt($"No entries matched filter '{q}'.", 13, FontWeight.Normal, _preset.TxtSecondary),
+                });
+                return;
+            }
+
+            foreach (var it in filtered)
             {
                 bool isSel = _selectedArchiveEntryPaths.Contains(it.RelPath);
                 var rg = new Grid { ColumnDefinitions = new ColumnDefinitions("34,2.8*,120,170,190"), Margin = new Thickness(12, 0) };
@@ -2004,11 +2184,65 @@ public sealed class MainWindow : Window
             }
         }
 
-        root.Children.Add(new ScrollViewer { MaxHeight = 380, Content = rowsStack });
+        PopulateFilteredBrowseRows();
+        filterBox.TextChanged += (_, _) =>
+        {
+            _draftBrowseFilter = filterBox.Text ?? "";
+            clearFilterBtn.IsEnabled = !string.IsNullOrEmpty(_draftBrowseFilter);
+            PopulateFilteredBrowseRows();
+        };
+
+        root.Children.Add(new ScrollViewer { MaxHeight = 360, Content = rowsStack });
 
         if (_browsingArchivePath is not null)
         {
             var actBar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Margin = new Thickness(0, 8, 0, 0) };
+
+            var extSelBtn = MakePrimaryButton("Extract Checked…");
+            extSelBtn.Width = 175;
+            extSelBtn.Height = 36;
+            extSelBtn.Click += async (_, _) =>
+            {
+                if (_selectedArchiveEntryPaths.Count == 0)
+                {
+                    await StepDialogs.ShowAlertAsync(this, _preset, _settings, "No entries checked",
+                        "Check one or more files in the table above to extract only those files without unpacking the entire archive.", "OK");
+                    return;
+                }
+                var pickedDirs = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
+                {
+                    AllowMultiple = false,
+                    Title = "Select Destination Folder for Checked Entry/Entries",
+                });
+                if (pickedDirs.Count == 0 || StepDialogs.ResolveStorageLocalPath(pickedDirs[0]) is not { Length: > 0 } destDir)
+                    return;
+
+                extSelBtn.IsEnabled = false;
+                try
+                {
+                    string arcSnap = _browsingArchivePath;
+                    string? pwSnap = _browsingArchivePassphraseInMem;
+                    var selSnap = _selectedArchiveEntryPaths.ToList();
+                    var recKey = FindMatchingRecipientPrivateKey();
+                    var (ok, outFiles, _) = await StepDialogs.RunWithProgressModalAsync(
+                        this,
+                        _preset,
+                        _settings,
+                        $"Extracting {selSnap.Count} Selected File(s)…",
+                        "Selective Extraction Complete",
+                        "Selective Extraction Failed",
+                        files => $"Source Archive : {arcSnap}\nDestination    : {destDir}\nExtracted      : {files.Count:N0} verified file(s)",
+                        () => Task.Run(() => CodecsAndVolumes.ExtractSelectedEntriesUniversal(arcSnap, destDir, selSnap, pwSnap, recKey)),
+                        SetFooterStatus);
+                    if (ok && outFiles is not null)
+                        SetFooterStatus($"Extracted {outFiles.Count} selected file(s) -> {destDir}");
+                }
+                finally
+                {
+                    extSelBtn.IsEnabled = true;
+                }
+            };
+            actBar.Children.Add(extSelBtn);
             var renBtn = MakeOutlineButton("Rename Selected Entry…");
             renBtn.Width = 195;
             renBtn.Click += async (_, _) =>
@@ -2208,6 +2442,75 @@ public sealed class MainWindow : Window
             };
             left.Children.Add(copyBtn);
         }
+
+        left.Children.Add(FlushSectionHeader("QUANTUM-SAFE MANIFEST EXPORT & VERIFY (.SHA384 / .B3)"));
+        var expManifestBtn = MakeOutlineButton("Export .sha384 / .b3 Manifest…");
+        expManifestBtn.IsEnabled = _selectedTargets.Count > 0;
+        expManifestBtn.Click += async (_, _) =>
+        {
+            bool useB3 = _draftHashAlgo == "BLAKE3";
+            string defExt = useB3 ? "b3" : (_draftHashAlgo == "SHA512" ? "sha512" : "sha384");
+            string alg = useB3 ? "BLAKE3-256" : (_draftHashAlgo == "SHA512" ? "SHA-512" : "SHA-384");
+            var saveFile = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+            {
+                DefaultExtension = defExt,
+                SuggestedFileName = $"integrity-manifest.{defExt}",
+                Title = $"Export {alg} Checksum Manifest",
+            });
+            if (StepDialogs.ResolveStorageLocalPath(saveFile) is not { Length: > 0 } outPath)
+                return;
+
+            var pathsSnap = _selectedTargets.Select(t => t.FullPath).ToList();
+            var (ok, res, _) = await StepDialogs.RunWithProgressModalAsync(
+                this,
+                _preset,
+                _settings,
+                $"Exporting {alg} Checksum Manifest…",
+                "Checksum Manifest Exported",
+                "Manifest Export Failed",
+                r => $"Manifest File : {r.ManifestPath}\nAlgorithm     : {r.Algorithm}\nFiles Hashed  : {r.FileCount:N0} ({FormatHumanBytes(r.TotalBytes)})",
+                () => Task.Run(() => CodecsAndVolumes.ExportChecksumManifest(pathsSnap, alg, outPath)),
+                SetFooterStatus);
+            if (ok)
+            {
+                _lastChecksumOutput = $"Exported {res.Algorithm} manifest ({res.FileCount:N0} files · {FormatHumanBytes(res.TotalBytes)}):\n{res.ManifestPath}";
+                RebuildUi();
+            }
+        };
+        left.Children.Add(expManifestBtn);
+
+        var verManifestBtn = MakeOutlineButton("Verify .sha384 / .b3 Manifest…");
+        verManifestBtn.Click += async (_, _) =>
+        {
+            var picked = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+            {
+                AllowMultiple = false,
+                Title = "Select .sha384, .b3, or .sha512 Checksum Manifest",
+            });
+            if (picked.Count == 0 || StepDialogs.ResolveStorageLocalPath(picked[0]) is not { Length: > 0 } mfPath)
+                return;
+
+            var (ok, rep, _) = await StepDialogs.RunWithProgressModalAsync(
+                this,
+                _preset,
+                _settings,
+                $"Verifying {Path.GetFileName(mfPath)}…",
+                "Manifest Verification Complete",
+                "Manifest Verification Failed",
+                r => r.Failures.Count == 0
+                    ? $"Manifest : {r.ManifestPath}\nResult   : ALL {r.VerifiedOkCount:N0} / {r.TotalEntries:N0} file(s) PASSED {r.Algorithm} verification ✓"
+                    : $"Manifest : {r.ManifestPath}\nPassed   : {r.VerifiedOkCount:N0} / {r.TotalEntries:N0}\nFailures :\n  • {string.Join("\n  • ", r.Failures.Take(15))}",
+                () => Task.Run(() => CodecsAndVolumes.VerifyChecksumManifest(mfPath)),
+                SetFooterStatus);
+            if (ok && rep is not null)
+            {
+                _lastChecksumOutput = rep.Failures.Count == 0
+                    ? $"✓ MANIFEST PASS ({rep.Algorithm}): {rep.VerifiedOkCount:N0} / {rep.TotalEntries:N0} files verified intact.\n{rep.ManifestPath}"
+                    : $"✕ MANIFEST MISMATCH ({rep.Algorithm}): {rep.Failures.Count} failure(s) out of {rep.TotalEntries:N0} entries:\n" + string.Join("\n", rep.Failures);
+                RebuildUi();
+            }
+        };
+        left.Children.Add(verManifestBtn);
 
         var right = new StackPanel { Spacing = 8 };
         right.Children.Add(FlushSectionHeader("COMPUTED DIGESTS"));
@@ -2460,7 +2763,7 @@ public sealed class MainWindow : Window
                 sdHex = _preset.TxtSecondary;
             }
 
-            string mfaVal = $"2FA (TOTP): {(posture.Totp2FaRequired ? "REQUIRED" : "Off")}  ·  SSO Identity: {(posture.SsoOidcRequired ? "REQUIRED" : "Off")}  ·  Built-In USB EXE: Active";
+            string mfaVal = $"2FA (TOTP): {(posture.Totp2FaRequired ? "REQUIRED" : "Off")}  ·  Recovery Key: {(posture.RecoveryKeyEnabled ? "ENABLED" : "Off")}  ·  Built-In USB EXE: Active";
             string cryptoVal = $"{posture.KemProfile} · {posture.SigProfile} · {posture.AeadProfile} · Argon2id {posture.Argon2MemoryKiB / 1024} MiB";
 
             AddPostureRow(specGrid, 0, "Vault State:", stateVal, stateHex, boldVal: true);
@@ -2520,12 +2823,55 @@ public sealed class MainWindow : Window
                     RebuildUi();
                 };
                 left.Children.Add(unlockBtn);
+
+                if (posture.RecoveryKeyEnabled)
+                {
+                    var recUnlockBtn = MakeOutlineButton("Unlock with Emergency Recovery Key…");
+                    recUnlockBtn.IsEnabled = posture.AllMembersPresent;
+                    recUnlockBtn.Click += async (_, _) =>
+                    {
+                        if (string.IsNullOrEmpty(vaultSeed)) return;
+                        string? recKey = await StepDialogs.PromptRecoveryKeyUnlockAsync(this, _preset, _settings, posture.VaultLabel);
+                        if (string.IsNullOrWhiteSpace(recKey)) return;
+
+                        recUnlockBtn.IsEnabled = false;
+                        var (ok, unlockedRes, _) = await StepDialogs.RunWithProgressModalAsync(
+                            this,
+                            _preset,
+                            _settings,
+                            $"Recovering {posture.VaultLabel}…",
+                            "USB Vault Recovered & Unlocked",
+                            "Recovery Key Authentication Failed",
+                            u => $"Vault Label : {posture.VaultLabel}\nMode        : Emergency Recovery Key Unlock\nFiles Ready : {u.Listed.Count:N0} encrypted file(s)",
+                            () => Task.Run(() =>
+                            {
+                                var (d, inf) = UsbVaultEngine.AuthenticateUsbVaultWithRecoveryKey(vaultSeed, recKey, extraSearchRoots: extraSearchRoots);
+                                var fl = UsbVaultEngine.VaultListFiles(vaultSeed, d, extraSearchRoots).ToList();
+                                return (Dek: d, Info: inf, Listed: fl);
+                            }),
+                            SetFooterStatus,
+                            hideOwnerWhileRunning: false);
+
+                        if (ok)
+                        {
+                            _openUsbVaultSeedRoot = vaultSeed;
+                            _openUsbVaultArrayUuid = unlockedRes.Info["array_uuid"]?.GetValue<string>() ?? posture.ArrayUuid;
+                            _openUsbVaultMemberCount = unlockedRes.Info["member_count"]?.GetValue<int>() ?? posture.MemberCount;
+                            _openUsbVaultDek = unlockedRes.Dek;
+                            _openUsbVaultEpoch = 1;
+                            _openUsbVaultFiles = unlockedRes.Listed;
+                            SetFooterStatus($"Recovered & unlocked {posture.VaultLabel}.");
+                        }
+                        RebuildUi();
+                    };
+                    left.Children.Add(recUnlockBtn);
+                }
             }
             else
             {
                 var openActions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 4, 0, 4) };
-                var addVaultFilesBtn = MakePrimaryButton("+ Store Files in Open Vault");
-                addVaultFilesBtn.Width = 215;
+                var addVaultFilesBtn = MakePrimaryButton("+ Store Files in Vault");
+                addVaultFilesBtn.Width = 192;
                 addVaultFilesBtn.Height = 38;
                 addVaultFilesBtn.Click += async (_, _) =>
                 {
@@ -2609,8 +2955,59 @@ public sealed class MainWindow : Window
                     }
                 };
 
+                var rotateBtn = MakeOutlineButton("Password / 2FA…");
+                rotateBtn.Width = 152;
+                rotateBtn.Click += async (_, _) =>
+                {
+                    if (_openUsbVaultSeedRoot is null) return;
+                    var rot = await StepDialogs.PromptUsbPasswordRotationAsync(this, _preset, _settings, posture);
+                    if (rot is null) return;
+
+                    Interlocked.Increment(ref _activeMainVaultIoCount);
+                    try
+                    {
+                        string seedSnap = _openUsbVaultSeedRoot;
+                        var (ok, rotInfo, _) = await StepDialogs.RunWithProgressModalAsync(
+                            this,
+                            _preset,
+                            _settings,
+                            $"Rotating Keyslots on {posture.VaultLabel}…",
+                            "USB Vault Credentials Rotated",
+                            "Credential Rotation Failed",
+                            inf => $"Vault Label : {posture.VaultLabel}\nNew Epoch   : #{inf["pfs_ratchet_epoch"]}\nPhone 2FA   : {(inf["totp_2fa_required"]?.GetValue<bool>() == true ? "REQUIRED" : "Off")}",
+                            () => Task.Run(() => UsbVaultEngine.RotateUsbVaultCredentials(
+                                seedSnap,
+                                rot.CurrentPassphrase,
+                                rot.NewPassphrase,
+                                rot.CurrentTotpCode,
+                                rot.EnableTotpOverride,
+                                rot.RotateTotpSecret,
+                                rot.SsoSubject,
+                                extraSearchRoots: extraSearchRoots)),
+                            SetFooterStatus,
+                            hideOwnerWhileRunning: false);
+
+                        if (ok && rotInfo is not null)
+                        {
+                            _openUsbVaultEpoch = rotInfo["pfs_ratchet_epoch"]?.GetValue<int>() ?? (_openUsbVaultEpoch + 1);
+                            string? newSec = rotInfo["totp_secret_base32"]?.GetValue<string>();
+                            string? newUri = rotInfo["totp_uri"]?.GetValue<string>();
+                            if (!string.IsNullOrEmpty(newSec) && !string.IsNullOrEmpty(newUri))
+                            {
+                                await StepDialogs.ShowTotpQrEnrollmentModalAsync(this, _preset, _settings, posture.VaultLabel, newSec, newUri);
+                            }
+                            SetFooterStatus($"Rotated credentials on {posture.VaultLabel} (Epoch #{_openUsbVaultEpoch}).");
+                            RebuildUi();
+                        }
+                    }
+                    finally
+                    {
+                        Interlocked.Decrement(ref _activeMainVaultIoCount);
+                    }
+                };
+
                 var lockBtn = MakeOutlineButton("Lock Vault", danger: true);
-                lockBtn.Width = 110;
+                lockBtn.Width = 105;
                 lockBtn.Click += (_, _) =>
                 {
                     LockOpenUsbVaultSession(rebuild: true);
@@ -2619,6 +3016,7 @@ public sealed class MainWindow : Window
 
                 openActions.Children.Add(addVaultFilesBtn);
                 openActions.Children.Add(extractVaultBtn);
+                openActions.Children.Add(rotateBtn);
                 openActions.Children.Add(lockBtn);
                 left.Children.Add(openActions);
 
@@ -2683,13 +3081,38 @@ public sealed class MainWindow : Window
         chaffBox.TextChanged += (_, _) => _draftUsbChaff = chaffBox.Text ?? "0";
         right.Children.Add(ThreeColumnFields("Vault label", lblBox, "Partition quota (%)", qBox, "Decoy chaff (MB)", chaffBox));
 
+        var existingDataMode = _draftUsbWipeExisting ? "wipe" : "seal";
+        var existingDataCombo = MakeOptionCombo(UsbExistingDataOptions, existingDataMode);
+        existingDataCombo.SelectionChanged += (_, _) =>
+        {
+            if (existingDataCombo.SelectedItem is ComboOption c)
+            {
+                _draftUsbWipeExisting = c.Value == "wipe";
+                _draftUsbShredExisting = c.Value == "seal";
+                RebuildUi();
+            }
+        };
+        right.Children.Add(LabeledField("Existing files already on selected drive(s)", existingDataCombo));
+
+        if (selectedForInit.Count > 0)
+        {
+            var (looseCount, looseBytes) = UsbVaultEngine.InspectExistingLooseDriveData(selectedForInit.Select(d => d.Root).ToList());
+            string looseMsg = looseCount == 0
+                ? "Detected on selected drive(s): 0 pre-existing files."
+                : (_draftUsbWipeExisting
+                    ? $"Detected {looseCount:N0} existing file(s) ({FormatHumanBytes(looseBytes)}) — will be permanently 3-pass wiped before empty vault starts."
+                    : $"Detected {looseCount:N0} existing file(s) ({FormatHumanBytes(looseBytes)}) — will be encrypted file-by-file into vault & 3-pass shredded.");
+            right.Children.Add(Txt(looseMsg, 12, FontWeight.Medium, _draftUsbWipeExisting && looseCount > 0 ? "#DC2626" : _preset.TxtSecondary, wrap: true));
+        }
+
         var locksWrap = new WrapPanel { Orientation = Orientation.Horizontal };
-        var k1 = MakeCheckRow("System Lock (only open on this PC)", _draftUsbSystemLock, v => _draftUsbSystemLock = v); k1.Margin = new Thickness(0, 4, 18, 2);
-        var k2 = MakeCheckRow("Built-in USB QubitVault.exe", _draftUsbIncludeApp, v => _draftUsbIncludeApp = v); k2.Margin = new Thickness(0, 4, 18, 2);
-        var k3 = MakeCheckRow("2FA (TOTP)", _draftUsbTotp, v => _draftUsbTotp = v); k3.Margin = new Thickness(0, 4, 18, 2);
-        var kSso = MakeCheckRow("SSO Identity", _draftUsbSso, v => { _draftUsbSso = v; RebuildUi(); }); kSso.Margin = new Thickness(0, 4, 18, 2);
-        var k4 = MakeCheckRow("Shred loose USB files into vault", _draftUsbShredExisting, v => { _draftUsbShredExisting = v; if (v) _draftUsbWipeExisting = false; }); k4.Margin = new Thickness(0, 4, 0, 2);
-        locksWrap.Children.Add(k1); locksWrap.Children.Add(k2); locksWrap.Children.Add(k3); locksWrap.Children.Add(kSso); locksWrap.Children.Add(k4);
+        var k1 = MakeCheckRow("System Lock (this PC only)", _draftUsbSystemLock, v => _draftUsbSystemLock = v); k1.Margin = new Thickness(0, 3, 18, 2);
+        var k2 = MakeCheckRow("Built-in USB QubitVault.exe", _draftUsbIncludeApp, v => _draftUsbIncludeApp = v); k2.Margin = new Thickness(0, 3, 18, 2);
+        var k3 = MakeCheckRow("Phone 2FA (QR Code)", _draftUsbTotp, v => _draftUsbTotp = v); k3.Margin = new Thickness(0, 3, 18, 2);
+        var kRec = MakeCheckRow("Emergency Recovery Key (Opt-In)", _draftUsbRecoveryKey, v => _draftUsbRecoveryKey = v); kRec.Margin = new Thickness(0, 3, 18, 2);
+        var kScrub = MakeCheckRow("Scrub free space after setup", _draftUsbScrubFreeSpace, v => _draftUsbScrubFreeSpace = v); kScrub.Margin = new Thickness(0, 3, 18, 2);
+        var kSso = MakeCheckRow("SSO Identity", _draftUsbSso, v => { _draftUsbSso = v; RebuildUi(); }); kSso.Margin = new Thickness(0, 3, 0, 2);
+        locksWrap.Children.Add(k1); locksWrap.Children.Add(k2); locksWrap.Children.Add(k3); locksWrap.Children.Add(kRec); locksWrap.Children.Add(kScrub); locksWrap.Children.Add(kSso);
         right.Children.Add(locksWrap);
         if (_draftUsbSso)
         {
@@ -2739,8 +3162,10 @@ public sealed class MainWindow : Window
                 SsoAllowedSubject = _draftUsbSsoSubject.Trim(),
                 PartitionQuotaPct = quota,
                 ChaffPreallocMb = chaff,
-                SealExistingUsbFilesIntoVault = _draftUsbShredExisting,
+                SealExistingUsbFilesIntoVault = _draftUsbShredExisting && !_draftUsbWipeExisting,
                 WipeExistingUnencryptedUsbFiles = _draftUsbWipeExisting,
+                ScrubFreeSpaceAfterInit = _draftUsbScrubFreeSpace,
+                GenerateEmergencyRecoveryKey = _draftUsbRecoveryKey,
                 SelfDestruct = new SelfDestructPolicy
                 {
                     Enabled = _draftUsbSelfDestruct,
@@ -2793,8 +3218,21 @@ public sealed class MainWindow : Window
                 SetFooterStatus);
 
             RefreshDetectedUsbDrives();
-            if (ok)
+            if (ok && info is not null)
+            {
                 SetFooterStatus($"Initialized {selectedForInit.Count}-drive encrypted USB vault '{finalCfg.VaultLabel}'.");
+                string? mintedSec = info["totp_secret_base32"]?.GetValue<string>();
+                string? mintedUri = info["totp_uri"]?.GetValue<string>();
+                if (!string.IsNullOrEmpty(mintedSec) && !string.IsNullOrEmpty(mintedUri))
+                {
+                    await StepDialogs.ShowTotpQrEnrollmentModalAsync(this, _preset, _settings, finalCfg.VaultLabel, mintedSec, mintedUri);
+                }
+                string? mintedRec = info["emergency_recovery_key"]?.GetValue<string>();
+                if (!string.IsNullOrEmpty(mintedRec))
+                {
+                    await StepDialogs.ShowEmergencyRecoveryKeyModalAsync(this, _preset, _settings, finalCfg.VaultLabel, mintedRec);
+                }
+            }
             RebuildUi();
         };
         right.Children.Add(initBtn);
@@ -2827,6 +3265,385 @@ public sealed class MainWindow : Window
         Grid.SetRow(v, row); Grid.SetColumn(v, 1);
         g.Children.Add(l);
         g.Children.Add(v);
+    }
+
+    // ===================== PAGE 6B: PQC APP VAULT ("APP SHIELD") =============
+    private Control BuildFullAppVaultPage()
+    {
+        var root = new StackPanel { Spacing = 10 };
+
+        var topBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        var pickShortcutBtn = MakeOutlineButton("+ Pick App Shortcut / EXE…");
+        pickShortcutBtn.Width = 215;
+        pickShortcutBtn.Click += async (_, _) =>
+        {
+            var picked = await StepDialogs.PromptAddTargetsDialogAsync(
+                this, _preset, _settings, "Select Installed App Shortcut (.lnk) or Executable (.exe)", allowDirectories: false, allowFiles: true);
+            if (picked.Count > 0)
+            {
+                TryInspectAppVaultCandidate(picked[0]);
+                RebuildUi();
+            }
+        };
+        topBtns.Children.Add(pickShortcutBtn);
+
+        var refreshVaultsBtn = MakeOutlineButton("Refresh Vaults");
+        refreshVaultsBtn.Width = 135;
+        refreshVaultsBtn.Click += (_, _) =>
+        {
+            SetFooterStatus("Refreshed PQC App Vaults.");
+            RebuildUi();
+        };
+        topBtns.Children.Add(refreshVaultsBtn);
+
+        var headGrid = new SpacedGrid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 16 };
+        headGrid.Children.Add(new StackPanel
+        {
+            Spacing = 2,
+            Children =
+            {
+                Txt("PQC Application Mini-Vault (App Shield)", 20, FontWeight.Bold, _preset.TxtPrimary),
+                Txt("Seal installed desktop apps (Signal, Telegram, Obsidian, wallets) and their AppData folders inside an ML-KEM-1024 container with isolated TEMP and auto-seal on exit or Win+L.",
+                    13, FontWeight.Normal, _preset.TxtSecondary, wrap: true),
+            },
+        });
+        Grid.SetColumn(topBtns, 1);
+        headGrid.Children.Add(topBtns);
+        root.Children.Add(headGrid);
+
+        var cols = new SpacedGrid { ColumnDefinitions = new ColumnDefinitions("1.04*,*"), ColumnSpacing = 32 };
+
+        // Left Column: Protected PQC App Vaults List
+        var left = new StackPanel { Spacing = 8 };
+        var vaults = AppVaultEngine.ListAppVaults(_auditAppVaultStateDirOverride);
+        left.Children.Add(FlushSectionHeader($"PROTECTED PQC APP VAULTS ({vaults.Count})"));
+
+        if (vaults.Count == 0)
+        {
+            left.Children.Add(NotePill("No applications are vaulted yet. Right-click any app shortcut (.lnk) or .exe in Explorer -> 'Lock Application in QZip App Vault...' or click '+ Pick App Shortcut / EXE…' above."));
+        }
+        else
+        {
+            string rowLineHex = _preset.IsLight ? "#EDF0F5" : "#1C2538";
+            foreach (var v in vaults)
+            {
+                var rowGrid = new SpacedGrid
+                {
+                    ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto"),
+                    ColumnSpacing = 8,
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+
+                string stateTag = !v.CurrentlyUnlocked
+                    ? "SEALED"
+                    : (v.HasRunningAppProcesses ? "● UNLOCKED / RUNNING" : "● OPEN SESSION (APP CLOSED)");
+                string stateColor = !v.CurrentlyUnlocked
+                    ? (_preset.IsLight ? "#5326BA" : "#C4B5FD")
+                    : (v.HasRunningAppProcesses ? "#10B981" : "#D97706");
+                string subLine = $"{AppVaultLauncherWindow.DescribeAuthMode(v.AuthMode)}  ·  {FormatHumanBytes(v.EncryptedPayloadBytes)}  ·  AppVaults\\{v.VaultId}";
+
+                var infoStack = new StackPanel
+                {
+                    Spacing = 2,
+                    Children =
+                    {
+                        new StackPanel
+                        {
+                            Orientation = Orientation.Horizontal,
+                            Spacing = 10,
+                            Children =
+                            {
+                                Txt(v.AppName, 14, FontWeight.Bold, _preset.TxtPrimary),
+                                Txt(stateTag, 11.5, FontWeight.Bold, stateColor, mono: true),
+                            },
+                        },
+                        Txt(subLine, 12, FontWeight.Normal, _preset.TxtSecondary),
+                    },
+                };
+                rowGrid.Children.Add(infoStack);
+
+                string vidSnap = v.VaultId;
+                var vSnap = v;
+                Button actionBtn;
+                if (v.CurrentlyUnlocked)
+                {
+                    actionBtn = MakeOutlineButton("Force Stop & Seal", compact: true, danger: true);
+                    actionBtn.Width = 142;
+                    actionBtn.Height = 34;
+                    actionBtn.Click += async (_, _) =>
+                    {
+                        var (ok, stoppedCnt, _) = await StepDialogs.RunWithProgressModalAsync(
+                            this,
+                            _preset,
+                            _settings,
+                            $"Stopping & Sealing {vSnap.AppName}…",
+                            "Application Stopped & Vault Sealed",
+                            "Force Stop & Seal Failed",
+                            cnt => $"Application : {vSnap.AppName}\nProcesses   : {cnt} background process(es)/service(s) stopped\nStatus      : SEALED & ready to launch or unvault",
+                            () => Task.Run(() => AppVaultEngine.ForceStopAndSealAppVault(vidSnap, _auditAppVaultStateDirOverride)),
+                            SetFooterStatus);
+                        if (ok)
+                        {
+                            SetFooterStatus($"Stopped '{vSnap.AppName}' and sealed vault '{vidSnap}' into ready state ({stoppedCnt} process(es) closed).");
+                            RebuildUi();
+                        }
+                    };
+                }
+                else
+                {
+                    actionBtn = MakePrimaryButton("Unlock & Run");
+                    actionBtn.Width = 132;
+                    actionBtn.Height = 34;
+                    actionBtn.FontSize = 12.5;
+                    actionBtn.Click += (_, _) =>
+                    {
+                        var launcher = new AppVaultLauncherWindow(vidSnap, _settings, stateDirOverride: _auditAppVaultStateDirOverride);
+                        launcher.VaultStateChanged += () => Avalonia.Threading.Dispatcher.UIThread.Post(RebuildUi);
+                        launcher.Show();
+                    };
+                }
+                Grid.SetColumn(actionBtn, 1);
+                rowGrid.Children.Add(actionBtn);
+
+                var restoreBtn = MakeOutlineButton("Unvault…", compact: true);
+                restoreBtn.Height = 34;
+                restoreBtn.Click += async (_, _) =>
+                {
+                    var auth = await StepDialogs.PromptAppVaultRestoreAuthAsync(this, _preset, _settings, vSnap);
+                    if (auth is null) return;
+                    IntPtr hwnd = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+                    var (ok, _, _) = await StepDialogs.RunWithProgressModalAsync(
+                        this,
+                        _preset,
+                        _settings,
+                        $"Stopping & Restoring {vSnap.AppName}…",
+                        "Application Restored to Normal",
+                        "App Vault Restore Failed",
+                        _ => $"Stopped any active background helpers and restored '{vSnap.AppName}' and its AppData folders back to normal unencrypted storage.",
+                        () => Task.Run(() =>
+                        {
+                            AppVaultEngine.RestoreUnvaultedApplication(
+                                vSnap.VaultId,
+                                passphrase: auth.Value.Passphrase,
+                                totpCode: auth.Value.TotpCode,
+                                parentHwnd: hwnd,
+                                stateDirOverride: _auditAppVaultStateDirOverride,
+                                forceStopIfOpen: true);
+                            return true;
+                        }),
+                        SetFooterStatus);
+                    if (ok)
+                    {
+                        SetFooterStatus($"Restored '{vSnap.AppName}' back to normal unvaulted folders.");
+                        RebuildUi();
+                    }
+                };
+                Grid.SetColumn(restoreBtn, 2);
+                rowGrid.Children.Add(restoreBtn);
+
+                left.Children.Add(new Border
+                {
+                    Padding = new Thickness(0, 8, 0, 10),
+                    BorderBrush = ThemeManager.Brush(rowLineHex),
+                    BorderThickness = new Thickness(0, 0, 0, 1),
+                    Child = rowGrid,
+                });
+            }
+        }
+
+        left.Children.Add(FlushSectionHeader("ZERO-DOCKER ISOLATION & SECURITY ARCHITECTURE"));
+        left.Children.Add(Txt(
+            "• Zero background RAM/CPU daemon overhead (< 5 MB shield watcher only while unlocked).\n" +
+            "• Per-process TEMP / TMP environment isolation + temporary AppData folder junctions (zero impact on other PC apps).\n" +
+            "• Current-user-only NTFS ACL + Windows Search indexer block + VirtualLock RAM DEK pinning.\n" +
+            "• Zero-password P384 + ML-KEM-1024 public-key re-seal + 3-pass session shred on app close or Win+L.",
+            12, FontWeight.Normal, _preset.TxtSecondary, wrap: true));
+
+        // Right Column: Seal Installed Application Into PQC App Vault
+        var right = new StackPanel { Spacing = 7 };
+        right.Children.Add(FlushSectionHeader("SEAL INSTALLED APPLICATION IN PQC APP VAULT"));
+
+        var cand = _appVaultCandidate;
+        var exeDisplayBox = MakeTextInput(cand?.ResolvedExecutablePath ?? "", "Click '+ Pick App Shortcut / EXE…' above (or right-click any shortcut)");
+        exeDisplayBox.IsReadOnly = true;
+        right.Children.Add(LabeledField("Target application binary (auto-resolved from .lnk shortcut or .exe)", exeDisplayBox));
+
+        var nameBox = MakeTextInput(_draftAppVaultName, "e.g. Signal");
+        nameBox.TextChanged += (_, _) => _draftAppVaultName = nameBox.Text ?? "";
+        var authCombo = MakeOptionCombo(AppVaultAuthModeOptions, _draftAppVaultAuthMode);
+        authCombo.SelectionChanged += (_, _) =>
+        {
+            if (authCombo.SelectedItem is ComboOption c && c.Value != _draftAppVaultAuthMode)
+            {
+                _draftAppVaultAuthMode = c.Value;
+                RebuildUi();
+            }
+        };
+        right.Children.Add(TwoColumnFields("Application label", nameBox, "Unlock authentication method", authCombo));
+
+        if (cand is not null)
+        {
+            right.Children.Add(MakeCheckRow(
+                $"Seal application binary folder ({cand.AppProgramDir})",
+                _draftAppVaultSealProgram,
+                v => _draftAppVaultSealProgram = v));
+
+            string roamLabel = !string.IsNullOrEmpty(_draftAppVaultRoamingPath)
+                ? $"Seal AppData\\Roaming folder ({_draftAppVaultRoamingPath})"
+                : "Seal AppData\\Roaming folder (none auto-detected — optional)";
+            right.Children.Add(MakeCheckRow(roamLabel, _draftAppVaultSealRoaming && !string.IsNullOrEmpty(_draftAppVaultRoamingPath), v => _draftAppVaultSealRoaming = v));
+
+            string localLabel = !string.IsNullOrEmpty(_draftAppVaultLocalPath)
+                ? $"Seal AppData\\Local folder ({_draftAppVaultLocalPath})"
+                : "Seal AppData\\Local folder (none auto-detected — optional)";
+            right.Children.Add(MakeCheckRow(localLabel, _draftAppVaultSealLocal && !string.IsNullOrEmpty(_draftAppVaultLocalPath), v => _draftAppVaultSealLocal = v));
+        }
+
+        var idleCombo = MakeOptionCombo(IdleAutoLockOptions, _draftAppVaultIdleMins);
+        idleCombo.SelectionChanged += (_, _) => { if (idleCombo.SelectedItem is ComboOption c) _draftAppVaultIdleMins = c.Value; };
+        right.Children.Add(LabeledField("Optional idle auto-lock timer (Off by default so live apps like Signal aren't nagged)", idleCombo));
+
+        right.Children.Add(MakeCheckRow(
+            "Auto-seal & 3-pass shred session on app close, Win+L screen lock, and PC sleep",
+            _draftAppVaultAutoSealOnLock,
+            v => _draftAppVaultAutoSealOnLock = v));
+
+        right.Children.Add(MakeCheckRow(
+            "Replace / create launcher shortcut keeping application icon",
+            _draftAppVaultCreateShortcut,
+            v => _draftAppVaultCreateShortcut = v));
+
+        string authHint = _draftAppVaultAuthMode switch
+        {
+            "WindowsHelloTpm"     => "Windows Hello / PIN mode binds decryption to this PC's Hardware TPM/DPAPI P384-MLKEM1024 seal — zero extra password to remember.",
+            "TotpOnlyTpm"         => "Phone 2FA Code Only mode displays a QR code for Microsoft/Google Authenticator and binds your vault to this PC's Hardware TPM seal so typing ONLY your 6-digit phone code unlocks it safely!",
+            "PasswordAndTotp"     => "Dual-factor mode requires both your Argon2id passphrase and the 6-digit rotating code from your phone Authenticator app.",
+            "WindowsHelloAndTotp" => "Dual-factor hardware mode requires Windows Hello / PIN plus the 6-digit rotating code from your phone Authenticator app.",
+            _                     => "Password mode seals your application and AppData with Argon2id (64 MiB) + P384-MLKEM1024 + Cascade AES-256-GCM/ChaCha20.",
+        };
+        right.Children.Add(NotePill(authHint));
+
+        var sealAppBtn = MakePrimaryButton(cand is null ? "Select an Application Above to Seal" : $"Seal '{(string.IsNullOrWhiteSpace(_draftAppVaultName) ? cand.AppName : _draftAppVaultName)}' in PQC App Vault");
+        sealAppBtn.IsEnabled = cand is not null;
+        sealAppBtn.Margin = new Thickness(0, 6, 0, 0);
+        sealAppBtn.Click += async (_, _) =>
+        {
+            if (cand is null) return;
+            string displayAppName = string.IsNullOrWhiteSpace(_draftAppVaultName) ? cand.AppName : _draftAppVaultName.Trim();
+            string? progDirTarget = _draftAppVaultSealProgram ? cand.AppProgramDir : null;
+            string? roamDirTarget = (_draftAppVaultSealRoaming && !string.IsNullOrWhiteSpace(_draftAppVaultRoamingPath)) ? _draftAppVaultRoamingPath : null;
+            string? localDirTarget = (_draftAppVaultSealLocal && !string.IsNullOrWhiteSpace(_draftAppVaultLocalPath)) ? _draftAppVaultLocalPath : null;
+
+            // Pre-check if the target app (e.g. Signal in the system tray) is currently running and offer 1-click auto-close!
+            bool autoCloseApproved = false;
+            var runningProcs = AppVaultEngine.FindRunningTargetProcesses(
+                cand.ResolvedExecutablePath, progDirTarget, roamDirTarget, localDirTarget);
+            if (runningProcs.Count > 0)
+            {
+                bool okClose = await StepDialogs.ConfirmAsync(
+                    this,
+                    _preset,
+                    _settings,
+                    $"Close '{displayAppName}' First?",
+                    $"'{displayAppName}' is currently open ({runningProcs.Count} running process{(runningProcs.Count == 1 ? "" : "es")}, including any background tray helpers).\n\n" +
+                    $"Would you like QZip to close '{displayAppName}' cleanly for you now and place it into the Qubit Vault?",
+                    $"Close {displayAppName} & Continue");
+                if (!okClose)
+                    return;
+                autoCloseApproved = true;
+            }
+
+            var mode = Enum.Parse<AppVaultAuthMode>(_draftAppVaultAuthMode);
+            bool needPw = mode is AppVaultAuthMode.PasswordOnly or AppVaultAuthMode.PasswordAndTotp;
+            string pw = "";
+            if (needPw)
+            {
+                string? entered = await StepDialogs.PromptPassphraseAsync(
+                    this,
+                    _preset,
+                    _settings,
+                    $"Set Passphrase for {displayAppName} App Vault",
+                    "Minimum 8 characters. Required whenever launching this vaulted application.",
+                    requireConfirm: true,
+                    primaryLabel: "Seal Application");
+                if (entered is null) return;
+                if (entered.Length < 8)
+                {
+                    await StepDialogs.ShowAlertAsync(this, _preset, _settings, "Passphrase too short", "App Vault passphrase must be at least 8 characters.", "OK", isError: true);
+                    return;
+                }
+                pw = entered;
+            }
+
+            // Re-check right after passphrase/options entry in case user didn't see prompt earlier or app was opened meanwhile
+            if (!autoCloseApproved)
+            {
+                var runningNow = AppVaultEngine.FindRunningTargetProcesses(
+                    cand.ResolvedExecutablePath, progDirTarget, roamDirTarget, localDirTarget);
+                if (runningNow.Count > 0)
+                {
+                    bool okCloseNow = await StepDialogs.ConfirmAsync(
+                        this,
+                        _preset,
+                        _settings,
+                        $"Close '{displayAppName}' First?",
+                        $"'{displayAppName}' is currently open ({runningNow.Count} running process{(runningNow.Count == 1 ? "" : "es")}). Close it cleanly now and continue?",
+                        $"Close {displayAppName} & Continue");
+                    if (!okCloseNow)
+                        return;
+                    autoCloseApproved = true;
+                }
+            }
+
+            int idleM = int.TryParse(_draftAppVaultIdleMins, out int im) ? Math.Max(0, im) : 0;
+            var createOpts = new AppVaultCreateOptions
+            {
+                AppName = displayAppName,
+                ResolvedExecutablePath = cand.ResolvedExecutablePath,
+                AppProgramDirToVault = progDirTarget,
+                AppDataRoamingDirToVault = roamDirTarget,
+                AppDataLocalDirToVault = localDirTarget,
+                LaunchArguments = cand.LaunchArguments,
+                ShortcutToReplacePath = _draftAppVaultCreateShortcut ? cand.OriginalShortcutPath : null,
+                CreateDesktopShortcut = _draftAppVaultCreateShortcut,
+                AuthMode = mode,
+                Passphrase = pw,
+                AutoSealOnScreenLockOrSleep = _draftAppVaultAutoSealOnLock,
+                IdleAutoLockMinutes = idleM,
+                AutoCloseRunningTargetApp = autoCloseApproved,
+            };
+
+            sealAppBtn.IsEnabled = false;
+            var (ok, created, _) = await StepDialogs.RunWithProgressModalAsync(
+                this,
+                _preset,
+                _settings,
+                $"Sealing {createOpts.AppName} in PQC App Vault…",
+                "Application Sealed in PQC App Vault",
+                "App Vault Creation Failed",
+                c => $"Application  : {c.Summary.AppName}\nVault ID     : {c.Summary.VaultId}\nUnlock Mode  : {AppVaultLauncherWindow.DescribeAuthMode(c.Summary.AuthMode)}\nPayload Size : {FormatHumanBytes(c.Summary.EncryptedPayloadBytes)}\nShortcut     : {c.Summary.ShortcutLauncherPath}",
+                () => Task.Run(() => AppVaultEngine.CreateAppVault(createOpts, _auditAppVaultStateDirOverride)),
+                SetFooterStatus);
+
+            if (ok)
+            {
+                _appVaultCandidate = null;
+                SetFooterStatus($"Sealed '{createOpts.AppName}' inside PQC App Vault ({created.Summary.VaultId}).");
+                if (!string.IsNullOrEmpty(created.TotpSecretBase32) && !string.IsNullOrEmpty(created.TotpOtpAuthUri))
+                {
+                    await StepDialogs.ShowTotpQrEnrollmentModalAsync(
+                        this, _preset, _settings, createOpts.AppName, created.TotpSecretBase32, created.TotpOtpAuthUri);
+                }
+            }
+            RebuildUi();
+        };
+        right.Children.Add(sealAppBtn);
+
+        cols.Children.Add(left);
+        Grid.SetColumn(right, 1);
+        cols.Children.Add(right);
+        root.Children.Add(cols);
+        return root;
     }
 
     // ===================== PAGE 7: KEYS ======================================
@@ -3432,6 +4249,15 @@ public sealed class MainWindow : Window
         var sizeCombo = MakeOptionCombo(sizeOpts, _settings.FontBodyPx.ToString());
         left.Children.Add(TwoColumnFields("Color theme", themeCombo, "True 1:1 text size", sizeCombo));
 
+        left.Children.Add(FlushSectionHeader("SESSION SECURITY & AUTO-LOCK"));
+        bool wantLockOnScreenLock = _settings.AutoLockOnScreenLockOrSleep;
+        left.Children.Add(MakeCheckRow(
+            "Auto-lock open USB / archive / App Vault sessions on Win+L screen lock & PC sleep",
+            wantLockOnScreenLock,
+            v => wantLockOnScreenLock = v));
+        var globalIdleCombo = MakeOptionCombo(IdleAutoLockOptions, _settings.IdleAutoLockMinutes.ToString());
+        left.Children.Add(LabeledField("Optional global idle auto-lock timer (Off by default)", globalIdleCombo));
+
         var right = new StackPanel { Spacing = 8 };
         var shellSt = ShellIntegration.GetStatus();
         right.Children.Add(FlushSectionHeader($"OS INTEGRATION & SCOPE (ACTIVE: {shellSt.InstalledScope.ToUpperInvariant()})"));
@@ -3459,6 +4285,9 @@ public sealed class MainWindow : Window
                 _settings.FontBodyPx = px;
                 _settings.FontTabPx = Math.Max(12, px - 1);
             }
+            _settings.AutoLockOnScreenLockOrSleep = wantLockOnScreenLock;
+            if (globalIdleCombo.SelectedItem is ComboOption ic && int.TryParse(ic.Value, out int idleM))
+                _settings.IdleAutoLockMinutes = Math.Clamp(idleM, 0, 240);
             _settings = ThemeManager.Save(_settings, _settingsFilePath);
 
             bool sysWide = string.Equals(_draftInstallScope, "system", StringComparison.OrdinalIgnoreCase);
@@ -3664,12 +4493,12 @@ public sealed class MainWindow : Window
     {
         var g = new SpacedGrid
         {
-            ColumnDefinitions = new ColumnDefinitions("155,*,250"),
+            ColumnDefinitions = new ColumnDefinitions("185,*,250"),
             ColumnSpacing = 12,
             VerticalAlignment = VerticalAlignment.Center,
         };
 
-        var leftVer = Txt($"Qubit Vault {Program.VersionString}", 13, FontWeight.Normal, _preset.TxtSecondary);
+        var leftVer = Txt($"QZip {Program.VersionString} · Qubit Vault", 13, FontWeight.Normal, _preset.TxtSecondary);
         leftVer.VerticalAlignment = VerticalAlignment.Center;
         g.Children.Add(leftVer);
 

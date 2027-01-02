@@ -81,6 +81,7 @@ public static class CounterForensicCleaner
     private const long FreeSpaceSegmentMaxBytes = 1024L * 1024 * 1024; // 1 GiB per container (FAT32/exFAT/NTFS safe, 2x fewer metadata ops)
     private const long SystemDriveSafetyReserveBytes = 512L * 1024 * 1024; // Keep 512 MiB breathing room on live OS drive
     private const int ClusterAlignBytes = 4096;                        // 4 KiB standard NTFS/ext4/exFAT cluster slack alignment
+    private static readonly int[] DmaUsbHubStabilizeRetryDelaysMs = [250, 400, 600, 800, 1000, 1000, 1200, 1200];
     private static readonly DateTime NeutralForensicEpochUtc = new(2000, 1, 1, 0, 0, 0, DateTimeKind.Utc);
 
     /// <summary>
@@ -189,6 +190,134 @@ public static class CounterForensicCleaner
     private const uint FSCTL_DISMOUNT_VOLUME = 0x00090020;
     private const uint FSCTL_ALLOW_EXTENDED_DASD_IO = 0x00090083;
     private const uint IOCTL_DISK_GET_LENGTH_INFO = 0x0007405C;
+    private const uint IOCTL_STORAGE_GET_DEVICE_NUMBER = 0x002D1080;
+    private const uint IOCTL_STORAGE_QUERY_PROPERTY = 0x002D1400;
+    private const string ActiveWipeEventName = @"Local\QubitVaultActiveDriveWipe_v1";
+    private static int _inProcessActiveWipeCount;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct STORAGE_DEVICE_NUMBER
+    {
+        public int DeviceType;
+        public int DeviceNumber;
+        public int PartitionNumber;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool GetVolumeNameForVolumeMountPointW(
+        string lpszVolumeMountPoint,
+        StringBuilder lpszVolumeName,
+        uint cchBufferLength);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool SetVolumeMountPointW(
+        string lpszVolumeMountPoint,
+        string lpszVolumeName);
+
+    [DllImport("kernel32.dll", SetLastError = true, EntryPoint = "DeviceIoControl")]
+    private static extern bool DeviceIoControlStorageDeviceNumber(
+        SafeFileHandle hDevice,
+        uint dwIoControlCode,
+        IntPtr lpInBuffer,
+        uint nInBufferSize,
+        out STORAGE_DEVICE_NUMBER lpOutBuffer,
+        uint nOutBufferSize,
+        out uint lpBytesReturned,
+        IntPtr lpOverlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true, EntryPoint = "DeviceIoControl")]
+    private static extern bool DeviceIoControlBytes(
+        SafeFileHandle hDevice,
+        uint dwIoControlCode,
+        byte[] lpInBuffer,
+        uint nInBufferSize,
+        byte[] lpOutBuffer,
+        uint nOutBufferSize,
+        out uint lpBytesReturned,
+        IntPtr lpOverlapped);
+
+    private sealed class ActiveWipeHostLease : IDisposable
+    {
+        private EventWaitHandle? _evt;
+        private int _disposed;
+
+        public ActiveWipeHostLease()
+        {
+            Interlocked.Increment(ref _inProcessActiveWipeCount);
+            if (OperatingSystem.IsWindows())
+            {
+                try
+                {
+                    _evt = new EventWaitHandle(initialState: true, EventResetMode.ManualReset, ActiveWipeEventName);
+                    _evt.Set();
+                }
+                catch { }
+            }
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
+            int rem = Interlocked.Decrement(ref _inProcessActiveWipeCount);
+            if (rem <= 0 && _evt is not null)
+            {
+                try { _evt.Reset(); } catch { }
+            }
+            try { _evt?.Dispose(); } catch { }
+            _evt = null;
+        }
+    }
+
+    public sealed record PinnedWindowsPartitionIdentity(
+        string OriginalDriveSpec,
+        string VolumeGuidPath,
+        int DiskNumber,
+        int PartitionNumber,
+        long PartitionLength,
+        long TotalDiskBytes,
+        string VendorProduct,
+        string SerialNumber);
+
+    public static string SanitizeExternalToolErrorText(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return "";
+
+        string s = raw.Trim();
+        // Strip PowerShell #< CLIXML progress/error XML serialization into clean plain-English diagnostic lines
+        if (s.Contains("#< CLIXML", StringComparison.OrdinalIgnoreCase) ||
+            s.Contains("http://schemas.microsoft.com/powershell", StringComparison.OrdinalIgnoreCase))
+        {
+            var errMatches = Regex.Matches(s, @"<S S=""Error"">(.*?)</S>", RegexOptions.Singleline | RegexOptions.IgnoreCase);
+            if (errMatches.Count > 0)
+            {
+                var sb = new StringBuilder();
+                foreach (Match m in errMatches)
+                {
+                    string chunk = System.Net.WebUtility.HtmlDecode(m.Groups[1].Value)
+                        .Replace("_x000D_", "\r")
+                        .Replace("_x000A_", "\n")
+                        .Replace("_x0009_", " ");
+                    sb.Append(chunk);
+                }
+                var cleanLines = sb.ToString()
+                    .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .Where(l => !l.StartsWith("At line:", StringComparison.OrdinalIgnoreCase) &&
+                                !l.StartsWith("+ ", StringComparison.Ordinal) &&
+                                !l.StartsWith("CategoryInfo", StringComparison.OrdinalIgnoreCase) &&
+                                !l.StartsWith("FullyQualifiedErrorId", StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                if (cleanLines.Count > 0)
+                    return string.Join(" ", cleanLines);
+            }
+            s = Regex.Replace(s, @"#< CLIXML.*", "", RegexOptions.Singleline | RegexOptions.IgnoreCase).Trim();
+        }
+
+        s = s.Replace("_x000D_", " ").Replace("_x000A_", " ");
+        s = Regex.Replace(s, @"\s+", " ").Trim();
+        return s;
+    }
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern SafeFileHandle CreateFileW(
@@ -220,29 +349,157 @@ public static class CounterForensicCleaner
     [DllImport("libc", EntryPoint = "fcntl", SetLastError = true)]
     private static extern int LinuxFcntl(int fd, int cmd, int arg);
 
+    public static string GetCanonicalVolumeRoot(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return path ?? "";
+        string full;
+        try { full = Path.GetFullPath(path); }
+        catch { full = path.Trim(); }
+        string root = Path.GetPathRoot(full) ?? full;
+        if (OperatingSystem.IsWindows())
+        {
+            string trimmed = root.TrimEnd('\\', '/');
+            if (trimmed.Length == 2 && trimmed[1] == ':')
+                return char.ToUpperInvariant(trimmed[0]) + ":\\";
+        }
+        return string.IsNullOrEmpty(root) ? full : root;
+    }
+
+    public static bool IsVolumeRootOnline(string volumeRootPath)
+    {
+        if (string.IsNullOrWhiteSpace(volumeRootPath))
+            return false;
+        try
+        {
+            string canon = GetCanonicalVolumeRoot(volumeRootPath);
+            if (!Directory.Exists(canon))
+                return false;
+            if (OperatingSystem.IsWindows() && canon.Length == 3 && canon[1] == ':')
+                return new DriveInfo(canon).IsReady;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static string GetVolumeFileSystemFormat(string volumeRootPath)
+    {
+        try
+        {
+            string canon = GetCanonicalVolumeRoot(volumeRootPath);
+            var di = new DriveInfo(canon);
+            if (di.IsReady)
+                return (di.DriveFormat ?? "").Trim().ToUpperInvariant();
+        }
+        catch { }
+        return "";
+    }
+
+    public static bool IsHardwareIoOrDisconnectWin32Error(Exception ex)
+    {
+        if (ex is DirectoryNotFoundException or DriveNotFoundException)
+            return true;
+        int code = ex.HResult & 0xFFFF;
+        // Win32 storage / USB bus disconnect & media LBA fault codes:
+        // 20=BAD_UNIT, 21=NOT_READY, 23=CRC, 27=SECTOR_NOT_FOUND, 29=WRITE_FAULT, 31=GEN_FAILURE,
+        // 55=DEV_NOT_EXIST, 121=SEM_TIMEOUT, 433=NO_SUCH_DEVICE, 1117=IO_DEVICE, 1167=DEVICE_NOT_CONNECTED
+        return code is 20 or 21 or 23 or 27 or 29 or 31 or 55 or 121 or 433 or 1117 or 1167;
+    }
+
+    private static void WaitForTransientVolumeRecoveryOrThrow(
+        Exception cause,
+        string volumeRoot,
+        string? expectedScratchDir)
+    {
+        string canonRoot = GetCanonicalVolumeRoot(volumeRoot);
+        // Wait up to 5 seconds (10 x 500 ms) in case a USB flash controller had a brief xHCI reset and remounted intact
+        if (!IsVolumeRootOnline(canonRoot))
+        {
+            for (int tick = 0; tick < 10; tick++)
+            {
+                OperationProgressContext.ThrowIfCancellationRequested();
+                OperationProgressContext.Report(
+                    85,
+                    $"USB drive {canonRoot} paused or reset on the USB bus — waiting for controller recovery ({(tick + 1) * 0.5:F1}s/5.0s)…");
+                for (int s = 0; s < 5; s++)
+                {
+                    OperationProgressContext.ThrowIfCancellationRequested();
+                    Thread.Sleep(100);
+                }
+                if (IsVolumeRootOnline(canonRoot))
+                    break;
+            }
+        }
+
+        if (!IsVolumeRootOnline(canonRoot) ||
+            (expectedScratchDir is not null && !Directory.Exists(expectedScratchDir)) ||
+            IsHardwareIoOrDisconnectWin32Error(cause))
+        {
+            throw TranslateVolumeDisconnectException(cause, canonRoot, expectedScratchDir);
+        }
+    }
+
+    private static void EnsureScratchAndVolumeIntactOrThrow(string volumeRoot, string scratchDir, Exception? cause = null)
+    {
+        string canonRoot = GetCanonicalVolumeRoot(volumeRoot);
+        if (IsVolumeRootOnline(canonRoot) && Directory.Exists(scratchDir))
+            return;
+
+        Exception trigger = cause ?? new DirectoryNotFoundException($"Sanitization workspace missing: {scratchDir}");
+        WaitForTransientVolumeRecoveryOrThrow(trigger, canonRoot, scratchDir);
+    }
+
     public static int ResolveOptimalDmaQueueDepthForPath(string targetPath, DriveType? simulatedDriveType = null)
     {
         try
         {
-            DriveType dt = simulatedDriveType ?? new DriveInfo(Path.GetPathRoot(Path.GetFullPath(targetPath)) ?? targetPath).DriveType;
-            // DRAM-less USB flash thumb drives / SD cards report DriveType.Removable and run single-queue USBSTOR BOT:
-            // strictly sequential Queue Depth 1 prevents out-of-order NAND erase-block thrashing, overheating, and Event 153 resets,
-            // while internal & external NVMe/SATA SSDs report DriveType.Fixed and saturate full Queue Depth 8!
+            if (simulatedDriveType is DriveType simDt)
+                return simDt == DriveType.Removable ? 1 : DirectDmaQueueDepth;
+
+            string canonRoot = GetCanonicalVolumeRoot(targetPath);
+            DriveType dt = new DriveInfo(canonRoot).DriveType;
+            // DRAM-less USB flash thumb drives, SD/MMC cards, AND Windows-To-Go / USB-bridge drives reporting DriveType.Fixed
+            // on BusTypeUsb (0x07), BusTypeSd (0x0C), or BusTypeMmc (0x0D) MUST stream at strictly sequential Queue Depth 1
+            // so 8-way out-of-order writes never thrash NAND erase blocks or trigger Windows Disk Event 153 / 51 USB disconnects!
             if (dt == DriveType.Removable)
                 return 1;
+            if (OperatingSystem.IsWindows() &&
+                UsbVaultEngine.TryProbeWindowsVolumeBusType(canonRoot.TrimEnd('\\', '/'), out int bus, out bool remMedia) &&
+                (remMedia || bus is 0x07 or 0x0C or 0x0D))
+            {
+                return 1;
+            }
         }
         catch { }
         return DirectDmaQueueDepth;
     }
 
-    public static IOException TranslateVolumeDisconnectException(Exception ex, string targetRoot)
+    public static IOException TranslateVolumeDisconnectException(Exception ex, string targetRoot) =>
+        TranslateVolumeDisconnectException(ex, targetRoot, null);
+
+    public static IOException TranslateVolumeDisconnectException(Exception ex, string targetRoot, string? expectedScratchDir)
     {
-        bool rootStillPresent = false;
-        try { rootStillPresent = !string.IsNullOrWhiteSpace(targetRoot) && Directory.Exists(targetRoot); } catch { }
+        string canonRoot = GetCanonicalVolumeRoot(targetRoot);
+        bool rootStillPresent = IsVolumeRootOnline(canonRoot);
         if (!rootStillPresent)
         {
             return new IOException(
-                $"Drive {targetRoot} disconnected from the USB port or hub during wipe (power drop or flash controller overheat — common when wiping multiple USB sticks simultaneously on an unpowered USB hub). Replug {targetRoot} into a powered USB hub or direct PC port and retry.",
+                $"Drive {canonRoot} disconnected from the USB port or hub during wipe (USB controller overheat/reset, power drop, or bad flash sector — Windows Disk Event 51/153). Plug {canonRoot} directly into a motherboard USB port or powered USB hub and retry.",
+                ex);
+        }
+        if (!string.IsNullOrWhiteSpace(expectedScratchDir) && !Directory.Exists(expectedScratchDir))
+        {
+            return new IOException(
+                $"Drive {canonRoot} briefly disconnected and remounted (or its temporary sanitization folder was removed) mid-wipe. Plug {canonRoot} directly into a motherboard USB port or powered USB hub and re-run sanitization.",
+                ex);
+        }
+        if (IsHardwareIoOrDisconnectWin32Error(ex))
+        {
+            return new IOException(
+                $"Hardware storage I/O error on {canonRoot} during wipe ({ex.Message.Trim()}). The USB controller or flash media reported unreadable/bad blocks (Windows Disk Event 51/153). Try a direct motherboard USB port, or replace the drive if media errors persist.",
                 ex);
         }
         return ex as IOException ?? new IOException(ex.Message, ex);
@@ -1160,12 +1417,15 @@ public static class CounterForensicCleaner
         if (string.IsNullOrWhiteSpace(targetVolumeOrFolderPath))
             throw new ArgumentException("Select a target drive or folder.");
 
+        using var wipeHostLease = new ActiveWipeHostLease();
+
         string fullTarget = Path.GetFullPath(targetVolumeOrFolderPath);
         if (!Directory.Exists(fullTarget))
             throw new DirectoryNotFoundException($"Target volume or directory does not exist: {fullTarget}");
 
         string sysRoot = NormalizeRoot(GetSystemVolumeRoot());
         string targetRoot = NormalizeRoot(Path.GetPathRoot(fullTarget) ?? fullTarget);
+        string targetVolumeRoot = GetCanonicalVolumeRoot(fullTarget);
         var cmp = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
         bool isOnSystemVolume = cmp.Equals(targetRoot, sysRoot);
 
@@ -1314,20 +1574,28 @@ public static class CounterForensicCleaner
                         OperationProgressContext.Report(pct,
                             $"Pass 1/{schedule.Count} ({schedule[0].Desc}) · {curWritten / (1024 * 1024):N0} MB{(string.IsNullOrEmpty(spd) ? "" : " · " + spd)}");
                     },
-                    optimalQd);
+                    optimalQd,
+                    targetVolumeRoot,
+                    scratchDir);
 
                 if (actualSegLen <= 0)
+                {
+                    EnsureScratchAndVolumeIntactOrThrow(targetVolumeRoot, scratchDir);
                     break;
+                }
 
                 wipeSegments.Add((segPath, actualSegLen));
                 allocatedSoFar += actualSegLen;
 
-                // If disk hit physical capacity earlier than reported free space, stop allocating cleanly
+                // If disk hit physical capacity earlier than reported free space, verify volume is still online before stopping allocation
                 if (actualSegLen < segTarget && maxFreeSpaceBytesCapForTesting is null)
+                {
+                    EnsureScratchAndVolumeIntactOrThrow(targetVolumeRoot, scratchDir);
                     break;
+                }
             }
 
-            // Execute remaining passes 2..N across all pre-sized free-space segments using Direct-DMA QD=8 (fallback: 8 MiB SequentialScan)!
+            // Execute remaining passes 2..N across all pre-sized free-space segments using Direct-DMA (fallback: SequentialScan)!
             for (int p = 1; p < schedule.Count; p++)
             {
                 var pat = schedule[p];
@@ -1336,7 +1604,15 @@ public static class CounterForensicCleaner
 
                 foreach (var (segPath, segLen) in wipeSegments)
                 {
-                    if (!File.Exists(segPath)) continue;
+                    OperationProgressContext.ThrowIfCancellationRequested();
+                    if (!File.Exists(segPath))
+                    {
+                        EnsureScratchAndVolumeIntactOrThrow(targetVolumeRoot, scratchDir);
+                        throw TranslateVolumeDisconnectException(
+                            new FileNotFoundException($"Sanitization container vanished mid-wipe: {segPath}"),
+                            targetVolumeRoot,
+                            scratchDir);
+                    }
                     long alignedSeg = segLen & ~4095L;
                     if (SupportsDirectDmaHostOs() && alignedSeg >= WipeBufferBytes &&
                         TryDirectDmaOverwriteExistingFile(segPath, alignedSeg, pat, delta =>
@@ -1347,7 +1623,7 @@ public static class CounterForensicCleaner
                             string spd = FormatThroughputAndEta(curWritten, expectedTotalWrite, freeSw.Elapsed.TotalSeconds);
                             OperationProgressContext.Report(pct,
                                 $"Pass {p + 1}/{schedule.Count} ({pat.Desc}) · {curWritten / (1024 * 1024):N0} MB{(string.IsNullOrEmpty(spd) ? "" : " · " + spd)}");
-                        }, optimalQd))
+                        }, optimalQd, targetVolumeRoot, scratchDir))
                     {
                         long tail = segLen - alignedSeg;
                         if (tail > 0)
@@ -1382,10 +1658,10 @@ public static class CounterForensicCleaner
                             }
                             catch (IOException ioEx)
                             {
-                                if (!Directory.Exists(targetRoot))
-                                    throw TranslateVolumeDisconnectException(ioEx, targetRoot);
+                                if (!IsVolumeRootOnline(targetVolumeRoot) || !Directory.Exists(scratchDir))
+                                    WaitForTransientVolumeRecoveryOrThrow(ioEx, targetVolumeRoot, scratchDir);
                                 if (retry >= 2)
-                                    throw;
+                                    throw TranslateVolumeDisconnectException(ioEx, targetVolumeRoot, scratchDir);
                                 Thread.Sleep(150 * (retry + 1));
                                 fs.Seek(posBefore, SeekOrigin.Begin);
                             }
@@ -1411,7 +1687,13 @@ public static class CounterForensicCleaner
                 foreach (var (segPath, segLen) in wipeSegments)
                 {
                     OperationProgressContext.ThrowIfCancellationRequested();
-                    if (!File.Exists(segPath) || segLen <= 0) continue;
+                    if (segLen <= 0) continue;
+                    if (!File.Exists(segPath))
+                    {
+                        EnsureScratchAndVolumeIntactOrThrow(targetVolumeRoot, scratchDir);
+                        verifiedAll = false;
+                        break;
+                    }
                     using var vfs = new FileStream(segPath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.SequentialScan);
                     int toCheck = (int)Math.Min(verifyBuf.Length, segLen);
                     int got = vfs.Read(verifyBuf, 0, toCheck);
@@ -1441,25 +1723,50 @@ public static class CounterForensicCleaner
                 catch { }
             }
 
+            EnsureScratchAndVolumeIntactOrThrow(targetVolumeRoot, scratchDir);
+
             // Phase C: NTFS $MFT Resident File-Table & Directory Index ($I30) Slack Scrubbing
-            // Small deleted files (< 700 B) remain inside $MFT 1,024-byte records even after free-cluster wipes!
+            // Small deleted files (< 700 B) remain inside $MFT 1,024-byte records on NTFS even after free-cluster wipes!
+            // On FAT/FAT32/exFAT USB drives there is no $MFT resident table, so use a gentle 64-entry directory-table slack pass.
             if (scrubMftAndDirSlack)
             {
-                OperationProgressContext.Report(92, "Scrubbing NTFS $MFT resident file-table records & $I30 directory index slack…");
-                int targetRecords = maxFreeSpaceBytesCapForTesting is not null ? 128 : 1536;
+                string fsFmt = GetVolumeFileSystemFormat(targetVolumeRoot);
+                bool isFatFamily = fsFmt is "FAT" or "FAT12" or "FAT16" or "FAT32" or "EXFAT";
+                int targetRecords = maxFreeSpaceBytesCapForTesting is not null
+                    ? 128
+                    : (isFatFamily ? 64 : 1536);
+
+                OperationProgressContext.Report(
+                    92,
+                    isFatFamily
+                        ? $"Scrubbing {fsFmt} directory-entry slack on {targetVolumeRoot}…"
+                        : "Scrubbing NTFS $MFT resident file-table records & $I30 directory index slack…");
+
                 byte[] residentPayload = new byte[680]; // Fits inside 1 KB NTFS $MFT resident $DATA attribute!
+                byte[] zeroPayload = new byte[680];
                 var mftFiles = new List<string>(targetRecords);
                 try
                 {
+                    // Hold all targetRecords slots simultaneously so the filesystem allocates distinct $MFT / directory slots
                     for (int m = 0; m < targetRecords; m++)
                     {
                         OperationProgressContext.ThrowIfCancellationRequested();
                         string mf = Path.Combine(scratchDir, $"M_{GenerateRandomAlphaNum(20)}_{m:D4}.dat");
                         RandomNumberGenerator.Fill(residentPayload);
-                        using (var mfs = new FileStream(mf, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1024, FileOptions.WriteThrough))
+                        try
                         {
-                            mfs.Write(residentPayload, 0, residentPayload.Length);
-                            mfs.Flush(flushToDisk: true);
+                            using (var mfs = new FileStream(mf, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1024, FileOptions.WriteThrough))
+                            {
+                                mfs.Write(residentPayload, 0, residentPayload.Length);
+                                mfs.Flush(flushToDisk: true);
+                            }
+                        }
+                        catch (IOException ioEx)
+                        {
+                            EnsureScratchAndVolumeIntactOrThrow(targetVolumeRoot, scratchDir, ioEx);
+                            if (QueryAvailableFreeSpace(targetVolumeRoot) < ClusterAlignBytes)
+                                break;
+                            throw TranslateVolumeDisconnectException(ioEx, targetVolumeRoot, scratchDir);
                         }
                         ResetTimestampsToNeutralEpoch(mf, isDirectory: false);
                         mftFiles.Add(mf);
@@ -1467,7 +1774,6 @@ public static class CounterForensicCleaner
                         mftScrubbed++;
                     }
                     // Overwrite with zeros, rename to short name, truncate & unlink
-                    Array.Clear(residentPayload, 0, residentPayload.Length);
                     for (int m = 0; m < mftFiles.Count; m++)
                     {
                         OperationProgressContext.ThrowIfCancellationRequested();
@@ -1476,7 +1782,7 @@ public static class CounterForensicCleaner
                         {
                             using (var mfs = new FileStream(mf, FileMode.Open, FileAccess.Write, FileShare.None, 1024, FileOptions.WriteThrough))
                             {
-                                mfs.Write(residentPayload, 0, residentPayload.Length);
+                                mfs.Write(zeroPayload, 0, zeroPayload.Length);
                                 mfs.SetLength(0);
                                 mfs.Flush(flushToDisk: true);
                             }
@@ -1484,7 +1790,12 @@ public static class CounterForensicCleaner
                             File.Move(mf, shortPath);
                             File.Delete(shortPath);
                         }
-                        catch { try { File.Delete(mf); } catch { } }
+                        catch (IOException ioEx)
+                        {
+                            if (!IsVolumeRootOnline(targetVolumeRoot) || !Directory.Exists(scratchDir))
+                                throw TranslateVolumeDisconnectException(ioEx, targetVolumeRoot, scratchDir);
+                            try { File.Delete(mf); } catch { }
+                        }
                     }
                 }
                 finally
@@ -1493,9 +1804,10 @@ public static class CounterForensicCleaner
                 }
             }
         }
-        catch (Exception ex) when (ex is not OperationCanceledException && !Directory.Exists(targetRoot))
+        catch (Exception ex) when (ex is not OperationCanceledException &&
+                                   (!IsVolumeRootOnline(targetVolumeRoot) || !Directory.Exists(scratchDir) || IsHardwareIoOrDisconnectWin32Error(ex)))
         {
-            throw TranslateVolumeDisconnectException(ex, targetRoot);
+            throw TranslateVolumeDisconnectException(ex, targetVolumeRoot, scratchDir);
         }
         finally
         {
@@ -1566,6 +1878,9 @@ public static class CounterForensicCleaner
                         if (pat.IsRandom)
                             RandomNumberGenerator.Fill(slotBuf.GetSpan()[..chunk]);
 
+                        // Extended 8-step (~6.4s) USB hub hot-plug/unplug stabilization retry:
+                        // When another USB drive is unplugged or plugged into the same USB 3.x hub mid-wipe,
+                        // Windows xHCI / PnP bus reset & Disk Event 153 stabilization takes ~1.5s–4.5s.
                         for (int retry = 0; ; retry++)
                         {
                             try
@@ -1573,9 +1888,9 @@ public static class CounterForensicCleaner
                                 await RandomAccess.WriteAsync(asyncHandle, slotBuf.Memory[..chunk], off, cancelToken).ConfigureAwait(false);
                                 break;
                             }
-                            catch (IOException) when (retry < 2 && !cancelToken.IsCancellationRequested)
+                            catch (IOException) when (retry < DmaUsbHubStabilizeRetryDelaysMs.Length && !cancelToken.IsCancellationRequested)
                             {
-                                await Task.Delay(150 * (retry + 1), cancelToken).ConfigureAwait(false);
+                                await Task.Delay(DmaUsbHubStabilizeRetryDelaysMs[retry], cancelToken).ConfigureAwait(false);
                             }
                         }
                         onBytesDelta?.Invoke(chunk);
@@ -1608,7 +1923,9 @@ public static class CounterForensicCleaner
         long alignedTargetLen,
         PassPattern pat,
         Action<long>? onDelta,
-        int maxQueueDepth = DirectDmaQueueDepth)
+        int maxQueueDepth = DirectDmaQueueDepth,
+        string? volumeRoot = null,
+        string? scratchDir = null)
     {
         if (!SupportsDirectDmaHostOs() || alignedTargetLen < WipeBufferBytes || (alignedTargetLen & 4095L) != 0)
             return false;
@@ -1632,8 +1949,15 @@ public static class CounterForensicCleaner
         {
             throw;
         }
-        catch
+        catch (Exception ex)
         {
+            if (volumeRoot is not null &&
+                (!IsVolumeRootOnline(volumeRoot) ||
+                 (scratchDir is not null && !Directory.Exists(scratchDir)) ||
+                 IsHardwareIoOrDisconnectWin32Error(ex)))
+            {
+                WaitForTransientVolumeRecoveryOrThrow(ex, volumeRoot, scratchDir);
+            }
             return false;
         }
     }
@@ -1644,7 +1968,9 @@ public static class CounterForensicCleaner
         PassPattern pat,
         byte[] workBuf,
         Action<long>? onDelta,
-        int maxQueueDepth = DirectDmaQueueDepth)
+        int maxQueueDepth = DirectDmaQueueDepth,
+        string? volumeRoot = null,
+        string? scratchDir = null)
     {
         long alignedTarget = targetLen & ~4095L;
         if (SupportsDirectDmaHostOs() && alignedTarget >= WipeBufferBytes)
@@ -1683,11 +2009,19 @@ public static class CounterForensicCleaner
                 try { if (File.Exists(segPath)) File.Delete(segPath); } catch { }
                 throw;
             }
-            catch
+            catch (Exception ex)
             {
                 try { if (File.Exists(segPath)) File.Delete(segPath); } catch { }
                 if (dmaWritten > 0)
                     onDelta?.Invoke(-dmaWritten);
+
+                if (volumeRoot is not null &&
+                    (!IsVolumeRootOnline(volumeRoot) ||
+                     (scratchDir is not null && !Directory.Exists(scratchDir)) ||
+                     IsHardwareIoOrDisconnectWin32Error(ex)))
+                {
+                    WaitForTransientVolumeRecoveryOrThrow(ex, volumeRoot, scratchDir);
+                }
             }
         }
 
@@ -1711,8 +2045,15 @@ public static class CounterForensicCleaner
                     written += chunk;
                     onDelta?.Invoke(chunk);
                 }
-                catch (IOException)
+                catch (IOException ioEx)
                 {
+                    if (volumeRoot is not null &&
+                        (!IsVolumeRootOnline(volumeRoot) ||
+                         (scratchDir is not null && !Directory.Exists(scratchDir)) ||
+                         IsHardwareIoOrDisconnectWin32Error(ioEx)))
+                    {
+                        WaitForTransientVolumeRecoveryOrThrow(ioEx, volumeRoot, scratchDir);
+                    }
                     if (chunk <= ClusterAlignBytes) break;
                     int smallChunk = ClusterAlignBytes;
                     try
@@ -1723,8 +2064,15 @@ public static class CounterForensicCleaner
                         written += smallChunk;
                         onDelta?.Invoke(smallChunk);
                     }
-                    catch (IOException)
+                    catch (IOException innerEx)
                     {
+                        if (volumeRoot is not null &&
+                            (!IsVolumeRootOnline(volumeRoot) ||
+                             (scratchDir is not null && !Directory.Exists(scratchDir)) ||
+                             IsHardwareIoOrDisconnectWin32Error(innerEx)))
+                        {
+                            WaitForTransientVolumeRecoveryOrThrow(innerEx, volumeRoot, scratchDir);
+                        }
                         break;
                     }
                 }
@@ -1735,8 +2083,15 @@ public static class CounterForensicCleaner
             }
             fs.Flush(flushToDisk: true);
         }
-        catch (IOException)
+        catch (IOException ioEx)
         {
+            if (volumeRoot is not null &&
+                (!IsVolumeRootOnline(volumeRoot) ||
+                 (scratchDir is not null && !Directory.Exists(scratchDir)) ||
+                 IsHardwareIoOrDisconnectWin32Error(ioEx)))
+            {
+                WaitForTransientVolumeRecoveryOrThrow(ioEx, volumeRoot, scratchDir);
+            }
         }
         if (written == 0)
         {
@@ -2163,9 +2518,28 @@ public static class CounterForensicCleaner
 
     public static bool IsElevatedWipeActiveOnHost()
     {
+        if (Volatile.Read(ref _inProcessActiveWipeCount) > 0)
+            return true;
+
+        if (OperatingSystem.IsWindows())
+        {
+            try
+            {
+                if (EventWaitHandle.TryOpenExisting(ActiveWipeEventName, out var evt))
+                {
+                    using (evt)
+                    {
+                        if (evt.WaitOne(0))
+                            return true;
+                    }
+                }
+            }
+            catch { }
+        }
+
         try
         {
-            DateTime cutoffUtc = DateTime.UtcNow.AddHours(-6);
+            DateTime cutoffUtc = DateTime.UtcNow.AddMinutes(-15);
             string tmp = Path.GetTempPath();
             if (Directory.Exists(tmp))
             {
@@ -2173,7 +2547,9 @@ public static class CounterForensicCleaner
                 {
                     try
                     {
-                        if (Directory.GetLastWriteTimeUtc(d) >= cutoffUtc)
+                        string prog = Path.Combine(d, "progress.txt");
+                        if ((File.Exists(prog) && File.GetLastWriteTimeUtc(prog) >= cutoffUtc) ||
+                            Directory.GetLastWriteTimeUtc(d) >= cutoffUtc)
                             return true;
                     }
                     catch { }
@@ -2184,18 +2560,310 @@ public static class CounterForensicCleaner
         return false;
     }
 
-    private static void QuickFormatWindowsVolume(string driveSpec, string safeFs, string safeLabel)
+    private static int GetSystemBootDiskNumberWindows()
+    {
+        if (!OperatingSystem.IsWindows()) return 0;
+        try
+        {
+            string sysDrive = (Environment.GetEnvironmentVariable("SystemDrive") ?? "C:").Trim().TrimEnd('\\', '/');
+            using SafeFileHandle hSys = CreateFileW(@"\\.\" + sysDrive, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+            if (!hSys.IsInvalid &&
+                DeviceIoControlStorageDeviceNumber(hSys, IOCTL_STORAGE_GET_DEVICE_NUMBER, IntPtr.Zero, 0, out var sdn, (uint)Marshal.SizeOf<STORAGE_DEVICE_NUMBER>(), out _, IntPtr.Zero))
+            {
+                return sdn.DeviceNumber;
+            }
+        }
+        catch { }
+        return 0;
+    }
+
+    private static (long TotalBytes, string VendorProduct, string Serial) QueryPhysicalDiskHardwareDescriptor(int diskNumber)
+    {
+        if (!OperatingSystem.IsWindows() || diskNumber < 0)
+            return (0L, "", "");
+        try
+        {
+            using SafeFileHandle hDisk = CreateFileW(
+                $@"\\.\PhysicalDrive{diskNumber}",
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                0,
+                IntPtr.Zero);
+            if (hDisk.IsInvalid)
+                return (0L, "", "");
+
+            long diskLen = 0;
+            _ = DeviceIoControl(hDisk, IOCTL_DISK_GET_LENGTH_INFO, IntPtr.Zero, 0, out diskLen, sizeof(long), out _, IntPtr.Zero);
+
+            byte[] query = new byte[12];
+            byte[] desc = new byte[1024];
+            string vendor = "", product = "", serial = "";
+            if (DeviceIoControlBytes(hDisk, IOCTL_STORAGE_QUERY_PROPERTY, query, (uint)query.Length, desc, (uint)desc.Length, out uint ret, IntPtr.Zero) && ret >= 32)
+            {
+                int vOff = BinaryPrimitives.ReadInt32LittleEndian(desc.AsSpan(12, 4));
+                int pOff = BinaryPrimitives.ReadInt32LittleEndian(desc.AsSpan(16, 4));
+                int sOff = BinaryPrimitives.ReadInt32LittleEndian(desc.AsSpan(24, 4));
+                vendor = ReadNullTerminatedAscii(desc, vOff, (int)ret);
+                product = ReadNullTerminatedAscii(desc, pOff, (int)ret);
+                serial = ReadNullTerminatedAscii(desc, sOff, (int)ret);
+            }
+            return (diskLen, $"{vendor}|{product}".Trim('|'), serial);
+        }
+        catch
+        {
+            return (0L, "", "");
+        }
+    }
+
+    private static string ReadNullTerminatedAscii(byte[] buf, int offset, int limit)
+    {
+        if (offset <= 0 || offset >= limit || offset >= buf.Length)
+            return "";
+        int end = offset;
+        int max = Math.Min(limit, buf.Length);
+        while (end < max && buf[end] != 0)
+            end++;
+        return Encoding.ASCII.GetString(buf, offset, end - offset).Trim();
+    }
+
+    public static PinnedWindowsPartitionIdentity? TryCapturePartitionIdentity(string driveSpec)
+    {
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(driveSpec))
+            return null;
+        string norm = driveSpec.Trim().TrimEnd('\\', '/').ToUpperInvariant();
+        if (!Regex.IsMatch(norm, @"^[A-Z]:$"))
+            return null;
+
+        string volGuid = "";
+        try
+        {
+            var sb = new StringBuilder(128);
+            if (GetVolumeNameForVolumeMountPointW(norm + "\\", sb, (uint)sb.Capacity))
+                volGuid = sb.ToString();
+        }
+        catch { }
+
+        int diskNum = -1;
+        int partNum = -1;
+        long partLen = 0;
+        try
+        {
+            using SafeFileHandle hVol = CreateFileW(
+                @"\\.\" + norm,
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                0,
+                IntPtr.Zero);
+            if (!hVol.IsInvalid)
+            {
+                if (DeviceIoControlStorageDeviceNumber(
+                    hVol,
+                    IOCTL_STORAGE_GET_DEVICE_NUMBER,
+                    IntPtr.Zero,
+                    0,
+                    out var sdn,
+                    (uint)Marshal.SizeOf<STORAGE_DEVICE_NUMBER>(),
+                    out _,
+                    IntPtr.Zero))
+                {
+                    diskNum = sdn.DeviceNumber;
+                    partNum = sdn.PartitionNumber;
+                }
+                _ = DeviceIoControl(hVol, IOCTL_DISK_GET_LENGTH_INFO, IntPtr.Zero, 0, out partLen, sizeof(long), out _, IntPtr.Zero);
+            }
+        }
+        catch { }
+
+        if (partLen <= 0)
+        {
+            try
+            {
+                var di = new DriveInfo(norm + "\\");
+                if (di.IsReady) partLen = di.TotalSize;
+            }
+            catch { }
+        }
+
+        var (diskBytes, vendorProd, serial) = diskNum >= 0
+            ? QueryPhysicalDiskHardwareDescriptor(diskNum)
+            : (0L, "", "");
+
+        if (diskNum < 0 && string.IsNullOrEmpty(volGuid) && partLen <= 0)
+            return null;
+
+        return new PinnedWindowsPartitionIdentity(
+            norm,
+            volGuid,
+            diskNum,
+            partNum,
+            partLen,
+            diskBytes,
+            vendorProd,
+            serial);
+    }
+
+    public static bool DoesPhysicalDiskMatchPinnedTarget(
+        PinnedWindowsPartitionIdentity pin,
+        long candidateDiskBytes,
+        string candidateVendorProduct,
+        string candidateSerial,
+        bool sameDiskNumber)
+    {
+        const long sizeToleranceBytes = 16L * 1024 * 1024;
+        if (pin.TotalDiskBytes > 0 && candidateDiskBytes > 0 &&
+            Math.Abs(pin.TotalDiskBytes - candidateDiskBytes) > sizeToleranceBytes)
+        {
+            return false;
+        }
+        if (!string.IsNullOrEmpty(pin.VendorProduct) && !string.IsNullOrEmpty(candidateVendorProduct) &&
+            !string.Equals(pin.VendorProduct, candidateVendorProduct, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        if (pin.SerialNumber.Length >= 4 && candidateSerial.Length >= 4 &&
+            !string.Equals(pin.SerialNumber, candidateSerial, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        // If disk number changed (USB hub re-enumeration), require non-empty vendor/product or serial match + exact size
+        if (!sameDiskNumber && string.IsNullOrEmpty(pin.SerialNumber) && string.IsNullOrEmpty(pin.VendorProduct))
+            return false;
+        return candidateDiskBytes > 0 || sameDiskNumber;
+    }
+
+    private static int ResolveVerifiedPhysicalDiskNumber(PinnedWindowsPartitionIdentity? pin)
+    {
+        if (pin is null || pin.DiskNumber < 0)
+            return -1;
+
+        int sysDisk = GetSystemBootDiskNumberWindows();
+        if (pin.DiskNumber == sysDisk)
+            return -1;
+
+        // 1. Fast path: check pinned DiskNumber first
+        var (curBytes, curVp, curSer) = QueryPhysicalDiskHardwareDescriptor(pin.DiskNumber);
+        if (curBytes > 0 && DoesPhysicalDiskMatchPinnedTarget(pin, curBytes, curVp, curSer, sameDiskNumber: true))
+            return pin.DiskNumber;
+
+        // 2. If another USB drive was unplugged while our USB hub briefly re-enumerated, scan PhysicalDrive1..32
+        int matchedDisk = -1;
+        for (int d = 1; d <= 32; d++)
+        {
+            if (d == sysDisk || d == pin.DiskNumber) continue;
+            var (b, vp, ser) = QueryPhysicalDiskHardwareDescriptor(d);
+            if (b <= 0) continue;
+            if (DoesPhysicalDiskMatchPinnedTarget(pin, b, vp, ser, sameDiskNumber: false))
+            {
+                if (matchedDisk >= 0)
+                    return -1; // Ambiguous twin no-serial sticks after bus shuffle -> fail closed, never guess!
+                matchedDisk = d;
+            }
+        }
+        return matchedDisk;
+    }
+
+    private static bool IsDriveLetterCurrentlyFreeWindows(string driveSpec)
+    {
+        if (string.IsNullOrWhiteSpace(driveSpec)) return false;
+        string root = driveSpec.Trim().TrimEnd('\\', '/') + "\\";
+        try
+        {
+            if (Directory.Exists(root)) return false;
+            using SafeFileHandle h = CreateFileW(@"\\.\" + driveSpec.Trim().TrimEnd('\\', '/'), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+            return h.IsInvalid;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private static bool DoesDriveLetterStillMatchPinnedTarget(string driveSpec, PinnedWindowsPartitionIdentity? pin)
+    {
+        if (pin is null) return true;
+        var cur = TryCapturePartitionIdentity(driveSpec);
+        if (cur is null) return false;
+
+        // Kernel Volume GUID match is exact
+        if (!string.IsNullOrEmpty(pin.VolumeGuidPath) && !string.IsNullOrEmpty(cur.VolumeGuidPath) &&
+            string.Equals(pin.VolumeGuidPath, cur.VolumeGuidPath, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        // Otherwise require physical disk + partition size match (prevents formatting newly-inserted Drive 3 if Windows reused letter F:!)
+        const long tol = 32L * 1024 * 1024;
+        if (pin.PartitionLength > 0 && cur.PartitionLength > 0 && Math.Abs(pin.PartitionLength - cur.PartitionLength) > tol)
+            return false;
+
+        return DoesPhysicalDiskMatchPinnedTarget(
+            pin,
+            cur.TotalDiskBytes,
+            cur.VendorProduct,
+            cur.SerialNumber,
+            sameDiskNumber: pin.DiskNumber >= 0 && cur.DiskNumber == pin.DiskNumber);
+    }
+
+    private static void QuickFormatWindowsVolume(
+        string driveSpec,
+        string safeFs,
+        string safeLabel,
+        PinnedWindowsPartitionIdentity? pinnedTarget = null,
+        bool rawSectorWasWiped = false)
     {
         if (!Regex.IsMatch(driveSpec, @"^[A-Za-z]:$"))
             throw new ArgumentException($"Blocked invalid drive spec: {driveSpec}");
 
+        // Wait up to 8 seconds if another USB drive was just unplugged/plugged in on the shared USB hub causing PnP re-enumeration
+        if (pinnedTarget is not null && pinnedTarget.DiskNumber >= 0)
+        {
+            for (int settle = 0; settle < 16; settle++)
+            {
+                OperationProgressContext.ThrowIfCancellationRequested();
+                if (ResolveVerifiedPhysicalDiskNumber(pinnedTarget) >= 0)
+                    break;
+                OperationProgressContext.Report(96, $"Waiting for USB hub PnP bus settle after USB device change ({(settle + 1) * 0.5:F1}s/8.0s)…");
+                Thread.Sleep(500);
+            }
+        }
+
         string formatExe = Path.Combine(Environment.SystemDirectory, "format.com");
         Exception? lastErr = null;
 
-        if (File.Exists(formatExe))
+        // Determine safe format.com target:
+        // - If driveSpec (e.g. "F:") was reassigned by Windows to a newly-inserted Drive 3 during a USB hub hot-swap,
+        //   NEVER run format.com against "F:"! Format strictly by pinned Kernel Volume GUID (\\?\Volume{...}) or verified diskpart Disk+Partition!
+        bool letterMatchesTarget = DoesDriveLetterStillMatchPinnedTarget(driveSpec, pinnedTarget);
+        string? guidTarget = !string.IsNullOrWhiteSpace(pinnedTarget?.VolumeGuidPath)
+            ? pinnedTarget!.VolumeGuidPath.TrimEnd('\\')
+            : null;
+
+        var formatTargets = new List<string>();
+        if (letterMatchesTarget)
+            formatTargets.Add(driveSpec);
+        if (!string.IsNullOrEmpty(guidTarget))
+            formatTargets.Add(guidTarget!);
+
+        if (File.Exists(formatExe) && formatTargets.Count > 0)
         {
-            for (int attempt = 0; attempt < 2; attempt++)
+            for (int attempt = 0; attempt < 4; attempt++)
             {
+                OperationProgressContext.ThrowIfCancellationRequested();
+                string fmtTarget = formatTargets[Math.Min(attempt, formatTargets.Count - 1)];
+                // Re-verify before every drive-letter attempt that another USB hot-plug did not hijack driveSpec!
+                if (string.Equals(fmtTarget, driveSpec, StringComparison.OrdinalIgnoreCase) &&
+                    !DoesDriveLetterStillMatchPinnedTarget(driveSpec, pinnedTarget))
+                {
+                    if (!string.IsNullOrEmpty(guidTarget))
+                        fmtTarget = guidTarget!;
+                    else
+                        break;
+                }
+
                 var psi = new ProcessStartInfo(formatExe)
                 {
                     UseShellExecute = false,
@@ -2204,7 +2872,7 @@ public static class CounterForensicCleaner
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
                 };
-                psi.ArgumentList.Add(driveSpec);
+                psi.ArgumentList.Add(fmtTarget);
                 psi.ArgumentList.Add($"/FS:{safeFs}");
                 if (!string.IsNullOrEmpty(safeLabel))
                     psi.ArgumentList.Add($"/V:{safeLabel}");
@@ -2223,22 +2891,101 @@ public static class CounterForensicCleaner
                     lastErr = new TimeoutException($"Timed out waiting for quick format on {driveSpec}.");
                     break;
                 }
-                string so = stdOutTask.GetAwaiter().GetResult();
-                string se = stdErrTask.GetAwaiter().GetResult();
+                string so = SanitizeExternalToolErrorText(stdOutTask.GetAwaiter().GetResult());
+                string se = SanitizeExternalToolErrorText(stdErrTask.GetAwaiter().GetResult());
                 if (proc.ExitCode == 0)
+                {
+                    // If formatted via Volume GUID and original drive letter is currently free, re-mount original drive letter!
+                    if (!string.IsNullOrEmpty(pinnedTarget?.VolumeGuidPath) && IsDriveLetterCurrentlyFreeWindows(driveSpec))
+                    {
+                        try { _ = SetVolumeMountPointW(driveSpec + "\\", pinnedTarget!.VolumeGuidPath); } catch { }
+                    }
                     return;
+                }
 
-                string detail = string.IsNullOrWhiteSpace(se) ? so.Trim() : se.Trim();
+                string detail = string.IsNullOrWhiteSpace(se) ? so : se;
                 lastErr = new InvalidOperationException($"Windows volume quick-format on {driveSpec} returned code {proc.ExitCode}: {detail}");
-                if (attempt == 0)
-                    Thread.Sleep(350);
+                Thread.Sleep(600 * (attempt + 1));
             }
         }
 
-        // Secondary WMI Storage Fallback (Format-Volume -Force) if format.com could not dismount an OEM/Recovery volume:
-        // Strictly validated single drive letter ^[A-Z]$, allowlisted safeFs ^(NTFS|exFAT|FAT32)$, and ^[A-Za-z0-9_-]{0,32}$ label.
+        // Secondary Native Windows VDS Fallback (diskpart.exe) pinned to Verified Physical DiskNumber + PartitionNumber!
+        // Works 100% reliably on SMI/Phison/Realtek removable USB flash drives and RAW zeroed partitions where
+        // Windows 11 WMI MSFT_Volume (Format-Volume) fails with "No MSFT_Volume objects found" after USB hot-swap!
+        int verifiedDisk = ResolveVerifiedPhysicalDiskNumber(pinnedTarget);
+        int sysBootDisk = GetSystemBootDiskNumberWindows();
+        string diskpartExe = Path.Combine(Environment.SystemDirectory, "diskpart.exe");
         char letter = char.ToUpperInvariant(driveSpec[0]);
+
+        if (verifiedDisk > 0 &&
+            verifiedDisk != sysBootDisk &&
+            File.Exists(diskpartExe) &&
+            safeFs is "NTFS" or "exFAT" or "FAT32" &&
+            Regex.IsMatch(safeLabel, @"^[A-Za-z0-9_-]{0,32}$"))
+        {
+            string dpFs = safeFs.ToLowerInvariant();
+            string dpLabel = string.IsNullOrEmpty(safeLabel) ? "" : $" label=\"{safeLabel}\"";
+            bool origLetterFreeOrSame = IsDriveLetterCurrentlyFreeWindows(driveSpec) || DoesDriveLetterStillMatchPinnedTarget(driveSpec, pinnedTarget);
+            string assignCmd = origLetterFreeOrSame ? $"assign letter={letter}" : "assign";
+            int partNum = pinnedTarget?.PartitionNumber > 0 ? pinnedTarget.PartitionNumber : 1;
+
+            // Attempt A: select existing partition on verified physical disk and quick-format
+            // Attempt B (only when rawSectorWasWiped == true and partition entry vanished): initialize clean primary partition on verified disk
+            int maxDpPasses = rawSectorWasWiped ? 2 : 1;
+            for (int dpPass = 0; dpPass < maxDpPasses; dpPass++)
+            {
+                string dpScriptPath = Path.Combine(Path.GetTempPath(), $"qv_dp_{Guid.NewGuid():N}.txt");
+                try
+                {
+                    var sb = new StringBuilder();
+                    sb.AppendLine("rescan");
+                    sb.AppendLine($"select disk {verifiedDisk}");
+                    if (dpPass == 0)
+                    {
+                        sb.AppendLine($"select partition {partNum}");
+                    }
+                    else
+                    {
+                        sb.AppendLine("clean");
+                        sb.AppendLine("create partition primary");
+                    }
+                    sb.AppendLine($"format fs={dpFs}{dpLabel} quick");
+                    sb.AppendLine(assignCmd);
+                    sb.AppendLine("exit");
+                    File.WriteAllText(dpScriptPath, sb.ToString(), Encoding.ASCII);
+
+                    var dpPsi = new ProcessStartInfo(diskpartExe)
+                    {
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                    };
+                    dpPsi.ArgumentList.Add("/s");
+                    dpPsi.ArgumentList.Add(dpScriptPath);
+
+                    using var dpProc = Process.Start(dpPsi);
+                    if (dpProc is not null)
+                    {
+                        var dpOutTask = Task.Run(() => dpProc.StandardOutput.ReadToEnd());
+                        var dpErrTask = Task.Run(() => dpProc.StandardError.ReadToEnd());
+                        if (dpProc.WaitForExit(180_000) && dpProc.ExitCode == 0)
+                            return;
+                        string dpOut = SanitizeExternalToolErrorText(dpOutTask.GetAwaiter().GetResult());
+                        string dpErr = SanitizeExternalToolErrorText(dpErrTask.GetAwaiter().GetResult());
+                        lastErr = new InvalidOperationException($"DiskPart VDS format on Disk {verifiedDisk} ({driveSpec}) failed: {(string.IsNullOrEmpty(dpErr) ? dpOut : dpErr)}");
+                    }
+                }
+                finally
+                {
+                    try { if (File.Exists(dpScriptPath)) File.Delete(dpScriptPath); } catch { }
+                }
+            }
+        }
+
+        // Tertiary WMI Storage Fallback (ONLY when driveSpec is verified to still match the target drive, with CLIXML suppressed)
         if (letter is >= 'A' and <= 'Z' &&
+            DoesDriveLetterStillMatchPinnedTarget(driveSpec, pinnedTarget) &&
             safeFs is "NTFS" or "exFAT" or "FAT32" &&
             Regex.IsMatch(safeLabel, @"^[A-Za-z0-9_-]{0,32}$"))
         {
@@ -2246,7 +2993,7 @@ public static class CounterForensicCleaner
             if (File.Exists(psExe))
             {
                 string labelClause = string.IsNullOrEmpty(safeLabel) ? "" : $" -NewFileSystemLabel '{safeLabel}'";
-                string script = $"$ErrorActionPreference='Stop'; Format-Volume -DriveLetter '{letter}' -FileSystem '{safeFs}'{labelClause} -Force -Confirm:$false | Out-Null";
+                string script = $"$ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Stop'; Format-Volume -DriveLetter '{letter}' -FileSystem '{safeFs}'{labelClause} -Force -Confirm:$false | Out-Null";
                 string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
                 var psPsi = new ProcessStartInfo(psExe)
                 {
@@ -2257,6 +3004,8 @@ public static class CounterForensicCleaner
                 };
                 psPsi.ArgumentList.Add("-NoProfile");
                 psPsi.ArgumentList.Add("-NonInteractive");
+                psPsi.ArgumentList.Add("-OutputFormat");
+                psPsi.ArgumentList.Add("Text");
                 psPsi.ArgumentList.Add("-EncodedCommand");
                 psPsi.ArgumentList.Add(encoded);
 
@@ -2266,14 +3015,21 @@ public static class CounterForensicCleaner
                     var errTask = Task.Run(() => psProc.StandardError.ReadToEnd());
                     if (psProc.WaitForExit(180_000) && psProc.ExitCode == 0)
                         return;
-                    string psErr = errTask.GetAwaiter().GetResult().Trim();
+                    string psErr = SanitizeExternalToolErrorText(errTask.GetAwaiter().GetResult());
                     if (!string.IsNullOrWhiteSpace(psErr))
                         lastErr = new InvalidOperationException($"Windows Format-Volume on {driveSpec} failed: {psErr}");
                 }
             }
         }
 
-        throw lastErr ?? new InvalidOperationException($"Unable to quick-format {driveSpec}.");
+        if (pinnedTarget is not null && ResolveVerifiedPhysicalDiskNumber(pinnedTarget) < 0)
+        {
+            throw new IOException(
+                $"Drive {driveSpec}\\ disconnected from the USB hub while other USB drives were plugged or unplugged during format. Keep {driveSpec}\\ connected to a direct motherboard USB port (or powered USB hub) and retry.",
+                lastErr);
+        }
+
+        throw lastErr ?? new InvalidOperationException($"Unable to quick-format {driveSpec}\\.");
     }
 
     private static SanitizationReport ExecuteWindowsEntireVolumeWipeElevated(
@@ -2303,6 +3059,7 @@ public static class CounterForensicCleaner
         try { if (di.IsReady) rawLabel = di.VolumeLabel; } catch { }
 
         var (driveSpec, safeFs, safeLabel) = ValidateAndSanitizeFormatParameters(fullVolumeRoot, rawFs, rawLabel, totalBytes);
+        PinnedWindowsPartitionIdentity? pinnedPartition = TryCapturePartitionIdentity(driveSpec);
         var sw = Stopwatch.StartNew();
         var schedule = BuildPassSchedule(standard);
 
@@ -2315,6 +3072,7 @@ public static class CounterForensicCleaner
             safeLabel,
             schedule,
             verifyFinalPass,
+            pinnedPartition,
             out long rawPhysicalWritten,
             out bool rawVerified))
         {
@@ -2333,14 +3091,10 @@ public static class CounterForensicCleaner
                 elapsedSec: sw.Elapsed.TotalSeconds);
         }
 
-        // Tier B Fallback (if Explorer / Defender / USB bridge blocked direct raw \\.\X: writes with ERROR_ACCESS_DENIED):
-        // 1. Force-dismount & quick-format the partition first via format.com /Q /X /Y (destroying all ACL-locked
-        //    MSOCache / TrustedInstaller / Windows trees & severing open Explorer handles in ~1.5s).
-        // 2. Retry raw \\.\X: Direct-DMA sector wipe once now that all handles are severed; if a filter driver still
-        //    blocks raw device writes, run 100% Queue-Depth-8 FILE_FLAG_NO_BUFFERING Direct-DMA cluster & $MFT saturation
-        //    across the entire freshly formatted volume!
+        // Tier B Fallback (if Explorer / Defender / USB bridge blocked direct raw \\.\X: writes at sector 0 with ERROR_ACCESS_DENIED):
         OperationProgressContext.Report(4, $"Force-dismounting & clearing protected filesystem table on {driveSpec}\\ ({safeFs})…");
-        QuickFormatWindowsVolume(driveSpec, safeFs, safeLabel);
+        QuickFormatWindowsVolume(driveSpec, safeFs, safeLabel, pinnedPartition, rawSectorWasWiped: false);
+        pinnedPartition = TryCapturePartitionIdentity(driveSpec) ?? pinnedPartition;
 
         if (TryWipeRawWindowsPartitionSectors(
             driveSpec,
@@ -2348,6 +3102,7 @@ public static class CounterForensicCleaner
             safeLabel,
             schedule,
             verifyFinalPass,
+            pinnedPartition,
             out long postFmtRawWritten,
             out bool postFmtVerified))
         {
@@ -2424,6 +3179,7 @@ public static class CounterForensicCleaner
         string safeLabel,
         IReadOnlyList<PassPattern> schedule,
         bool verifyFinalPass,
+        PinnedWindowsPartitionIdentity? pinnedPartition,
         out long physicalWritten,
         out bool verifiedOk)
     {
@@ -2595,7 +3351,7 @@ public static class CounterForensicCleaner
                     try
                     {
                         OperationProgressContext.Report(98, $"Restoring clean {safeFs} filesystem on {driveSpec}\\ after cancel…");
-                        QuickFormatWindowsVolume(driveSpec, safeFs, safeLabel);
+                        QuickFormatWindowsVolume(driveSpec, safeFs, safeLabel, pinnedPartition, rawSectorWasWiped: true);
                     }
                     catch { }
                 }
@@ -2605,11 +3361,19 @@ public static class CounterForensicCleaner
             {
                 try { _ = DeviceIoControl(hVol, FSCTL_UNLOCK_VOLUME, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero); } catch { }
                 hVol.Close();
-                if (touchedBootSector)
+                if (!touchedBootSector)
+                    return false;
+
+                // Sector 0 was already overwritten before the USB hub/device error exceeded the 6.4s retry budget:
+                // best-effort restore a clean filesystem on the pinned target partition (never leaving a RAW USB stick!)
+                // and throw a clear USB hub hot-swap / disconnect error instead of silently falling into Tier B.
+                try
                 {
-                    try { QuickFormatWindowsVolume(driveSpec, safeFs, safeLabel); } catch { }
+                    OperationProgressContext.Report(97, $"Recovering clean {safeFs} filesystem on {driveSpec}\\ after USB interruption…");
+                    QuickFormatWindowsVolume(driveSpec, safeFs, safeLabel, pinnedPartition, rawSectorWasWiped: true);
                 }
-                return false;
+                catch { }
+                throw TranslateVolumeDisconnectException(ex, driveSpec + "\\");
             }
 
             try { _ = DeviceIoControl(hVol, FSCTL_UNLOCK_VOLUME, IntPtr.Zero, 0, out _, 0, out _, IntPtr.Zero); } catch { }
@@ -2617,7 +3381,7 @@ public static class CounterForensicCleaner
         }
 
         OperationProgressContext.Report(96, $"Initializing clean {safeFs} filesystem on wiped volume {driveSpec}\\…");
-        QuickFormatWindowsVolume(driveSpec, safeFs, safeLabel);
+        QuickFormatWindowsVolume(driveSpec, safeFs, safeLabel, pinnedPartition, rawSectorWasWiped: true);
         return true;
     }
 

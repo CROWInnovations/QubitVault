@@ -1,6 +1,6 @@
 cff-version: 1.2.0
-title: "QUBIT VAULT (QZip · qz): Post-Quantum Cryptography 7-Zip Archiver, Multi-USB Quantum RAID-0 & Counter-Forensic Suite"
-message: "If you use, redistribute, or reference QUBIT VAULT in personal, commercial, academic, or government work, please credit CROW Innovations as below."
+title: "QZip (QUBIT VAULT · qz): Post-Quantum Cryptography 7-Zip Archiver, App Vault, Multi-USB Quantum RAID-0 & Counter-Forensic Suite"
+message: "If you use, redistribute, or reference QZip (QUBIT VAULT) in personal, commercial, academic, or government work, please credit CROW Innovations as below."
 type: software
 authors:
   - name: "CROW Innovations"
@@ -8,7 +8,7 @@ authors:
 repository-code: "https://github.com/CROWInnovations/QubitVault"
 url: "https://crowinnovations.com"
 license: Apache-2.0
-version: 2.5.6
+version: 2.6.0
 date-released: "2027-01-01"
 keywords:
   - post-quantum-cryptography

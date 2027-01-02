@@ -18,7 +18,7 @@ public sealed class AboutWindow : Window
         var preset = ThemeManager.GetPreset(cfg.ThemeId);
 
         Icon = BrandAssets.GetWindowIcon();
-        Title = $"About Qubit Vault {Program.VersionString}";
+        Title = $"About QZip {Program.VersionString} (Qubit Vault)";
         Width = 640;
         SizeToContent = SizeToContent.Height;
         CanResize = false;
@@ -49,7 +49,7 @@ public sealed class AboutWindow : Window
             Spacing = 3,
             Children =
             {
-                Txt($"Qubit Vault {Program.VersionString} (QZip · .qz)", 20, FontWeight.Bold, preset.TxtPrimary),
+                Txt($"QZip {Program.VersionString} — Qubit Vault (.qz)", 20, FontWeight.Bold, preset.TxtPrimary),
                 Txt("Engineered by CROW Innovations  ·  https://crowinnovations.com", 13, FontWeight.SemiBold, preset.TxtSecondary, wrap: true),
             },
         });
@@ -75,7 +75,7 @@ public sealed class AboutWindow : Window
             RowSpacing = 7,
         };
         AddSpec(specGrid, 0, "Key exchange (FIPS 203)", "Hybrid ECDH-P384 + ML-KEM-1024 (HKDF-SHA-512) & X25519 + ML-KEM-768", preset);
-        AddSpec(specGrid, 1, "Signatures (FIPS 204/205)", "Composite ML-DSA-87 + ECDSA-P384, ML-DSA-65 + Ed25519, SLH-DSA-SHA2-128s", preset);
+        AddSpec(specGrid, 1, "Signatures (FIPS 204/205)", "Composite ML-DSA-87 + ECDSA-P384, ML-DSA-65 + ECDSA-P384, SLH-DSA-SHA2-128s", preset);
         AddSpec(specGrid, 2, "Encryption & KDF", "Argon2id (64–256 MiB) + Cascade AES-256-GCM + ChaCha20-Poly1305 + encrypted names", preset);
         AddSpec(specGrid, 3, "Integrity & recovery", "Dual SHA-384 + 256-bit BLAKE3 digests + GF(2^8) Reed-Solomon (.par) healing", preset);
         root.Children.Add(specGrid);
@@ -88,7 +88,7 @@ public sealed class AboutWindow : Window
             CornerRadius = new CornerRadius(7),
             Padding = new Thickness(14, 11),
             Child = Txt(
-                "Apache-2.0 Attribution & Shoutout: Special credit and thanks to Igor Pavlov, original creator of 7-Zip (licensed under Apache-2.0 / LGPL). Qubit Vault is an independent Post-Quantum Cryptography suite by CROW Innovations.",
+                "Apache-2.0 Attribution & Shoutout: Special credit and thanks to Igor Pavlov, original creator of 7-Zip (licensed under Apache-2.0 / LGPL). QZip (Qubit Vault) is an independent Post-Quantum Cryptography suite by CROW Innovations.",
                 12.5, FontWeight.Medium, preset.IsLight ? "#4E319A" : "#E9D5FF", wrap: true),
         });
 

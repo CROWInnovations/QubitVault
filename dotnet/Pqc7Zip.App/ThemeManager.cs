@@ -71,6 +71,8 @@ public sealed class FortressUiSettings
     public int FontTabPx { get; set; } = 13;
     public string SidebarDock { get; set; } = "right";
     public string LastFolder { get; set; } = "";
+    public bool AutoLockOnScreenLockOrSleep { get; set; } = true;
+    public int IdleAutoLockMinutes { get; set; } = 0;
 }
 
 public static class ThemeManager
@@ -181,6 +183,8 @@ public static class ThemeManager
             FontTabPx = Math.Clamp(s.FontTabPx, 11, 20),
             SidebarDock = s.SidebarDock == "left" ? "left" : "right",
             LastFolder = s.LastFolder ?? "",
+            AutoLockOnScreenLockOrSleep = s.AutoLockOnScreenLockOrSleep,
+            IdleAutoLockMinutes = Math.Clamp(s.IdleAutoLockMinutes, 0, 240),
         };
     }
 
