@@ -8,7 +8,7 @@
     <LangVersion>latest</LangVersion>
     <AssemblyName Condition="'$(RuntimeIdentifier)' != 'linux-x64'">QubitVault</AssemblyName>
     <AssemblyName Condition="'$(RuntimeIdentifier)' == 'linux-x64'">qz-linux-x64</AssemblyName>
-    <Version>2.6.1</Version>
+    <Version>2.6.2</Version>
     <Company>CROW Innovations</Company>
     <Product>QZip · QUBIT VAULT</Product>
     <ApplicationIcon>Assets\qubit_vault.ico</ApplicationIcon>

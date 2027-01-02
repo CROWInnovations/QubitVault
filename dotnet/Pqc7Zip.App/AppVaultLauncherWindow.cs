@@ -85,7 +85,8 @@ public sealed class AppVaultLauncherWindow : Window
             try
             {
                 string? badgedIco = Directory.Exists(_summary.VaultDir)
-                    ? Directory.EnumerateFiles(_summary.VaultDir, "app_vault_badge_*.*").FirstOrDefault()
+                    ? (Directory.EnumerateFiles(_summary.VaultDir, "app_vault_v2_badge_*.*").FirstOrDefault()
+                       ?? Directory.EnumerateFiles(_summary.VaultDir, "app_vault_badge_*.*").FirstOrDefault())
                     : null;
                 if (!string.IsNullOrEmpty(badgedIco) && File.Exists(badgedIco))
                 {

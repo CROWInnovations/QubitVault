@@ -1461,7 +1461,7 @@ public sealed class Pqc7ZipCrossPlatformTests
         var fvi = FileVersionInfo.GetVersionInfo(setupExe);
         Assert.Contains("CROW Innovations", fvi.CompanyName ?? "");
         Assert.Contains("QUBIT VAULT", fvi.ProductName ?? "");
-        Assert.Equal("2.6.1.0", fvi.FileVersion);
+        Assert.Equal("2.6.2.0", fvi.FileVersion);
 
         // 2. Verify embedded Win32 RT_MANIFEST (Windows 10/11 GUID + PerMonitorV2 + asInvoker) is present in PE resources
         string setupAscii = Encoding.UTF8.GetString(File.ReadAllBytes(setupExe), 0, (int)Math.Min(1024 * 1024, new FileInfo(setupExe).Length));
@@ -1490,7 +1490,7 @@ public sealed class Pqc7ZipCrossPlatformTests
             Assert.Contains("CROW Innovations", installedNotice);
             Assert.Contains("Section 4(d)", installedNotice);
             Assert.Contains("Igor Pavlov", installedNotice);
-            Assert.Equal("2.6.1.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
+            Assert.Equal("2.6.2.0", FileVersionInfo.GetVersionInfo(Path.Combine(instDir, "Uninstall.exe")).FileVersion);
 
             // 4. NEGATIVE CORRUPTION TEST: Flip 1 bit in the embedded payload of a copied QubitVault-Setup.exe!
             //    Must fail SHA-384 verification (exit code != 0) AND leave the existing installed QubitVault.exe 100% untouched!
@@ -2971,8 +2971,8 @@ public sealed class Pqc7ZipCrossPlatformTests
                     pInst.WaitForExit(30000);
                     Assert.Equal(0, pInst.ExitCode);
                 }
-                Assert.Equal("2.6.1.0", FileVersionInfo.GetVersionInfo(Path.Combine(freshDir, "QubitVault.exe")).FileVersion);
-                Assert.Equal("2.6.1.0", FileVersionInfo.GetVersionInfo(Path.Combine(freshDir, "qz.exe")).FileVersion);
+                Assert.Equal("2.6.2.0", FileVersionInfo.GetVersionInfo(Path.Combine(freshDir, "QubitVault.exe")).FileVersion);
+                Assert.Equal("2.6.2.0", FileVersionInfo.GetVersionInfo(Path.Combine(freshDir, "qz.exe")).FileVersion);
                 Assert.Empty(Directory.GetFiles(freshDir, "*.bak"));
                 Assert.Empty(Directory.GetFiles(freshDir, "*.old"));
             }
@@ -3337,15 +3337,22 @@ public sealed class Pqc7ZipCrossPlatformTests
 
             AppIconBadger.OverlayCornerQubitVaultBadge(baseBlueApp256, 256, qvCrow256);
 
-            // Top-left original app icon pixel (40, 40) MUST still be the original Signal-blue (#2C6BED)!
-            int tlOff = (40 * 256 + 40) * 4;
+            // Outer QZip Purple Vault Frame pixel (16, 128) MUST be vivid purple (#9333EA: R=0x93, G=0x33, B=0xEA)!
+            int frameOff = (128 * 256 + 16) * 4;
+            Assert.Equal(0xEA, baseBlueApp256[frameOff]);
+            Assert.Equal(0x33, baseBlueApp256[frameOff + 1]);
+            Assert.Equal(0x93, baseBlueApp256[frameOff + 2]);
+
+            // Inset original app icon pixel (62, 62) MUST still be the original Signal-blue (#2C6BED)!
+            int tlOff = (62 * 256 + 62) * 4;
             Assert.Equal(0xED, baseBlueApp256[tlOff]);
             Assert.Equal(0x6B, baseBlueApp256[tlOff + 1]);
             Assert.Equal(0x2C, baseBlueApp256[tlOff + 2]);
 
-            // Bottom-right corner pixel (210, 210) MUST be composited with the Qubit Vault corner shield badge!
-            int brOff = (210 * 256 + 210) * 4;
-            Assert.False(baseBlueApp256[brOff] == 0xED && baseBlueApp256[brOff + 1] == 0x6B && baseBlueApp256[brOff + 2] == 0x2C);
+            // Bottom-right corner padlock body pixel (206, 222) MUST be bright high-contrast Gold (R >= 220, G >= 150)!
+            int brOff = (222 * 256 + 206) * 4;
+            Assert.True(baseBlueApp256[brOff + 2] >= 220 && baseBlueApp256[brOff + 1] >= 150,
+                $"Expected bright gold padlock pixel at (206, 222), got R={baseBlueApp256[brOff + 2]}, G={baseBlueApp256[brOff + 1]}, B={baseBlueApp256[brOff]}");
 
             byte[] previewPng = AppIconBadger.EncodeBgraToPng(baseBlueApp256, 256, 256);
             Assert.Equal(new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A }, previewPng[..8]);

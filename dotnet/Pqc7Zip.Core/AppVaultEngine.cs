@@ -561,9 +561,9 @@ public static class AppVaultEngine
                 ? Path.Combine(sessionDir, "program_dir", meta["exe_rel_in_program_dir"]?.GetValue<string>() ?? "")
                 : (meta["original_exe_path"]?.GetValue<string>() ?? "");
 
-            // Auto-upgrade any pre-existing App Vault shortcut that still uses a plain unbadged fallback icon
+            // Auto-upgrade any pre-existing App Vault shortcut that uses an unbadged fallback or older v1 USB corner badge
             string curIcon = meta["icon_path"]?.GetValue<string>() ?? "";
-            if (File.Exists(exeToRun) && (!File.Exists(curIcon) || !Path.GetFileName(curIcon).StartsWith("app_vault_badge_", StringComparison.OrdinalIgnoreCase)))
+            if (File.Exists(exeToRun) && (!File.Exists(curIcon) || !Path.GetFileName(curIcon).StartsWith("app_vault_v2_badge_", StringComparison.OrdinalIgnoreCase)))
             {
                 string? upgradedBadge = AppIconBadger.CreateBadgedAppVaultIcon(exeToRun, null, vaultDir);
                 if (!string.IsNullOrEmpty(upgradedBadge) && File.Exists(upgradedBadge))

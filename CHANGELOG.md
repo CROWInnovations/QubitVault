@@ -2,6 +2,11 @@
 
 All notable changes to **QZip (`QUBIT VAULT` · `qz`)** are documented in this file.
 
+## [2.6.2] - 2027-01-02
+### Improved
+- **High-Visibility Glowing Purple Vault Frame + Bright Gold Padlock App Vault Icons (`AppIconBadger.cs`, `AppVaultEngine.cs`)**:
+  - Upgraded vaulted application shortcut icons from the small dark corner USB emblem to **Option 1: Glowing QZip Purple Vault Frame (`#9333EA` / `#C4B5FD`) + Inset Original App Icon (`68%`) + Bright Gold Vector Padlock Badge with Crisp White Halo (`256/64/48/32/16 px` `.ico`)**, making vaulted applications unmistakable at `32×32` and `48×48` on both dark and light desktops while automatically upgrading pre-existing vaulted app icons on next unlock.
+
 ## [2.6.1] - 2027-01-02
 ### Improved & Hardened
 - **Universal Live `0%–100%` Streaming Progress Bars Across Every Long Operation (`AppVaultLauncherWindow.cs`, `AppVaultEngine.cs`, `QuickShellWindow.cs`, `VaultLoginWindow.cs`, `StepDialogs.cs`, `MainWindow.cs`, `CryptoEngine.cs`)**:

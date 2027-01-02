@@ -6,11 +6,12 @@ using System.Security.Cryptography;
 namespace Pqc7Zip.Core;
 
 /// <summary>
-/// Zero-dependency Cross-Platform Application Icon Extractor & Qubit Vault Corner-Badge Compositor.
+/// Zero-dependency Cross-Platform Application Icon Extractor &amp; QZip Purple Vault Frame + Bright Gold Padlock Compositor.
 /// - Extracts the original application's full-resolution 32-bit ARGB icon directly from its .exe PE resources,
 ///   .lnk IconLocation, or .ico/.png file (via Win32 PrivateExtractIconsW / SHGetFileInfoW + top-down 32-bpp DIB).
-/// - Overlays a high-contrast Qubit Vault USB/Padlock shield badge in the bottom-right corner (~44% width) so
-///   every locked application keeps its own unmistakable icon while clearly showing it is PQC-vaulted.
+/// - Frames the original application icon (~68% inset) inside a glowing QZip Purple rounded vault border (#9333EA / #C4B5FD)
+///   with a bright high-contrast Gold Padlock shield badge (+ crisp white outer halo) in the bottom-right corner so
+///   every vaulted application is unmistakable even at 32x32 and 48x48 on dark or light desktops.
 /// - Writes a standard multi-resolution Windows .ico (16, 32, 48, 64, 256 px PNG-encoded ARGB layers) and .png.
 /// </summary>
 public static class AppIconBadger
@@ -32,39 +33,32 @@ public static class AppIconBadger
             if (baseBgra256 is null)
                 return null;
 
-            // 2. Extract Qubit Vault's own Crow USB icon at 256x256 for the corner badge (with crisp vector padlock fallback)
-            var (guiExe, _, _) = ShellIntegration.ResolveAppBinaries();
-            string badgeExeSource = !string.IsNullOrWhiteSpace(qubitVaultGuiExeOverride) && File.Exists(qubitVaultGuiExeOverride)
-                ? qubitVaultGuiExeOverride
-                : guiExe;
-            byte[]? qvEmblem256 = (!string.IsNullOrWhiteSpace(badgeExeSource) && File.Exists(badgeExeSource))
-                ? TryExtractWin32IconBgra(badgeExeSource, 0, 256)
-                : null;
+            _ = qubitVaultGuiExeOverride;
 
-            // 3. Build multi-resolution badged layers (256, 64, 48, 32, 16)
+            // 2. Build multi-resolution Option-1 Vault Frame + Gold Padlock layers (256, 64, 48, 32, 16)
             var pngLayers = new List<(int Size, byte[] PngBytes)>(IcoLayerSizes.Length);
             byte[]? png256Out = null;
 
             foreach (int sz in IcoLayerSizes)
             {
                 byte[] layerBgra = sz == 256 ? (byte[])baseBgra256.Clone() : ResizeBgraBilinear(baseBgra256, 256, 256, sz, sz);
-                OverlayCornerQubitVaultBadge(layerBgra, sz, qvEmblem256);
+                OverlayCornerQubitVaultBadge(layerBgra, sz);
                 byte[] png = EncodeBgraToPng(layerBgra, sz, sz);
                 if (sz == 256) png256Out = png;
                 pngLayers.Add((sz, png));
             }
 
-            // Unique content-derived suffix busts Windows Explorer's iconcache.db on shortcut updates
+            // Unique v2 content-derived suffix busts Windows Explorer's iconcache.db and auto-upgrades older v1 badges
             string tag = Convert.ToHexStringLower(SHA256.HashData(png256Out!))[..8];
             if (OperatingSystem.IsWindows())
             {
-                string outIco = Path.Combine(vaultDir, $"app_vault_badge_{tag}.ico");
+                string outIco = Path.Combine(vaultDir, $"app_vault_v2_badge_{tag}.ico");
                 CodecsAndVolumes.AtomicWrite(outIco, PackPngLayersIntoIco(pngLayers));
                 return outIco;
             }
             else
             {
-                string outPng = Path.Combine(vaultDir, $"app_vault_badge_{tag}.png");
+                string outPng = Path.Combine(vaultDir, $"app_vault_v2_badge_{tag}.png");
                 CodecsAndVolumes.AtomicWrite(outPng, png256Out!);
                 return outPng;
             }
@@ -76,108 +70,156 @@ public static class AppIconBadger
     }
 
     /// <summary>
-    /// Composites the Qubit Vault corner shield badge onto an arbitrary BGRA square canvas (exposed for unit testing & previews).
+    /// Composites Option 1 (Glowing QZip Purple Vault Frame + Inset Original App Icon + Bright Gold Padlock Corner Shield
+    /// with White Halo) onto an arbitrary BGRA square canvas.
     /// </summary>
     public static void OverlayCornerQubitVaultBadge(byte[] canvasBgra, int canvasSize, byte[]? qvEmblemBgra256 = null)
     {
-        // Badge occupies ~45% of the bottom-right corner so the main app icon stays 80%+ visible
-        int badgeSize = Math.Max(8, (int)Math.Round(canvasSize * 0.46));
-        int bx0 = canvasSize - badgeSize;
-        int by0 = canvasSize - badgeSize;
+        _ = qvEmblemBgra256;
+        byte[] origAppBgra = (byte[])canvasBgra.Clone();
+        Array.Clear(canvasBgra, 0, canvasBgra.Length);
+
+        // ---------------------------------------------------------------------
+        // LAYER 1: Glowing QZip Purple Rounded Vault Frame + Dark Vault Chamber
+        // ---------------------------------------------------------------------
+        float vCx = canvasSize * 0.5f;
+        float vCy = canvasSize * 0.5f;
+        float vPad = MathF.Max(1.0f, canvasSize * 0.048f);
+        float vHalf = canvasSize * 0.5f - vPad;
+        float vRad = canvasSize * 0.22f;
+        float outerFrameW = MathF.Max(1.4f, canvasSize * 0.042f);
+        float innerRimW = canvasSize >= 32 ? MathF.Max(0.9f, canvasSize * 0.013f) : 0f;
+        float glowSpan = MathF.Max(1.5f, canvasSize * 0.045f);
+
+        for (int y = 0; y < canvasSize; y++)
+        {
+            for (int x = 0; x < canvasSize; x++)
+            {
+                float sdf = SignedDistanceRoundedBox(x + 0.5f - vCx, y + 0.5f - vCy, vHalf, vHalf, vRad);
+                if (sdf <= 0.75f)
+                {
+                    float cov = Math.Clamp(0.75f - sdf, 0f, 1f);
+                    float inward = -sdf;
+                    if (inward < outerFrameW)
+                    {
+                        // Vivid QZip Purple vault border (#9333EA)
+                        BlendPixelBgra(canvasBgra, canvasSize, x, y, 0xEA, 0x33, 0x93, (byte)Math.Round(255 * cov));
+                    }
+                    else if (innerRimW > 0f && inward < outerFrameW + innerRimW)
+                    {
+                        // Crisp pale lavender inner rim (#C4B5FD) so frame glows on dark backgrounds too
+                        BlendPixelBgra(canvasBgra, canvasSize, x, y, 0xFD, 0xB5, 0xC4, (byte)Math.Round(235 * cov));
+                    }
+                    else
+                    {
+                        // Deep obsidian-violet vault chamber (#130E26)
+                        BlendPixelBgra(canvasBgra, canvasSize, x, y, 0x26, 0x0E, 0x13, (byte)Math.Round(248 * cov));
+                    }
+                }
+                else if (sdf < glowSpan)
+                {
+                    float g = 1f - (sdf - 0.75f) / glowSpan;
+                    if (g > 0f)
+                    {
+                        // Soft outer violet vault glow (#8B5CF6)
+                        BlendPixelBgra(canvasBgra, canvasSize, x, y, 0xF6, 0x5C, 0x8B, (byte)Math.Round(135 * g * g));
+                    }
+                }
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // LAYER 2: Original Application Icon Inset (~68%) Inside Vault Chamber
+        // ---------------------------------------------------------------------
+        int insetSz = Math.Max(10, (int)Math.Round(canvasSize * 0.68));
+        byte[] scaledApp = ResizeBgraBilinear(origAppBgra, canvasSize, canvasSize, insetSz, insetSz);
+        int appOff = (canvasSize - insetSz) / 2 - Math.Max(0, (int)Math.Round(canvasSize * 0.018));
+
+        for (int yy = 0; yy < insetSz; yy++)
+        {
+            int dstY = appOff + yy;
+            if (dstY < 0 || dstY >= canvasSize) continue;
+            for (int xx = 0; xx < insetSz; xx++)
+            {
+                int dstX = appOff + xx;
+                if (dstX < 0 || dstX >= canvasSize) continue;
+                int sOff = (yy * insetSz + xx) * 4;
+                byte a = scaledApp[sOff + 3];
+                if (a == 0) continue;
+                BlendPixelBgra(canvasBgra, canvasSize, dstX, dstY, scaledApp[sOff], scaledApp[sOff + 1], scaledApp[sOff + 2], a);
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // LAYER 3: Bottom-Right Bright Gold Padlock Shield + Crisp White Halo
+        // ---------------------------------------------------------------------
+        int badgeSize = Math.Max(8, (int)Math.Round(canvasSize * 0.44));
+        int margin = Math.Max(0, (int)Math.Round(canvasSize * 0.015));
+        int bx0 = canvasSize - badgeSize - margin;
+        int by0 = canvasSize - badgeSize - margin;
 
         float cx = bx0 + badgeSize * 0.5f;
         float cy = by0 + badgeSize * 0.5f;
-        float outerR = badgeSize * 0.49f;
-        float ringInnerR = outerR - Math.Max(1.1f, badgeSize * 0.075f);
-        float cornerRad = badgeSize * 0.24f;
+        float shieldR = badgeSize * 0.46f;
+        float haloW = MathF.Max(1.05f, canvasSize * 0.022f);
+        float violetStrokeW = MathF.Max(1.0f, badgeSize * 0.065f);
+        float cornerRad = badgeSize * 0.27f;
+        int shadowPad = Math.Max(2, badgeSize / 7);
 
-        // 1. Soft outer drop-shadow + high-contrast rounded-squircle obsidian shield + Qubit Violet (#8B5CF6) border
-        int shadowPad = Math.Max(1, badgeSize / 10);
         for (int y = Math.Max(0, by0 - shadowPad); y < canvasSize; y++)
         {
             for (int x = Math.Max(0, bx0 - shadowPad); x < canvasSize; x++)
             {
-                float sdf = SignedDistanceRoundedBox(
-                    x + 0.5f - cx,
-                    y + 0.5f - cy,
-                    outerR,
-                    outerR,
-                    cornerRad);
-
+                float sdf = SignedDistanceRoundedBox(x + 0.5f - cx, y + 0.5f - cy, shieldR, shieldR, cornerRad);
                 if (sdf <= 0.75f)
                 {
                     float cov = Math.Clamp(0.75f - sdf, 0f, 1f);
-                    float borderDist = -sdf;
-                    float borderThickness = Math.Max(1.15f, badgeSize * 0.085f);
-                    if (borderDist < borderThickness)
+                    float inward = -sdf;
+                    if (inward < violetStrokeW)
                     {
-                        // Vibrant Qubit Vault Violet border ring (#9333EA -> #A855F7)
-                        BlendPixelBgra(canvasBgra, canvasSize, x, y, 0xF7, 0x55, 0xA8, (byte)Math.Round(250 * cov));
+                        // Bright inner violet ring (#A855F7)
+                        BlendPixelBgra(canvasBgra, canvasSize, x, y, 0xF7, 0x55, 0xA8, (byte)Math.Round(255 * cov));
                     }
                     else
                     {
-                        // Deep obsidian-violet badge backing (#140F24) so emblem pops on both white and black app icons
-                        BlendPixelBgra(canvasBgra, canvasSize, x, y, 0x26, 0x11, 0x16, (byte)Math.Round(244 * cov));
+                        // Deep rich royal purple shield fill (#4C1D95)
+                        BlendPixelBgra(canvasBgra, canvasSize, x, y, 0x95, 0x1D, 0x4C, (byte)Math.Round(252 * cov));
                     }
                 }
-                else if (sdf < shadowPad + 0.5f)
+                else if (sdf <= haloW + 0.75f)
                 {
-                    float sh = 1f - (sdf - 0.75f) / (shadowPad + 0.5f);
+                    // Crisp Bright White outer halo ring (#FFFFFF) for high contrast on dark wallpapers & dark icons
+                    float hCov = sdf <= haloW ? 1f : Math.Clamp(1f - (sdf - haloW) / 0.75f, 0f, 1f);
+                    BlendPixelBgra(canvasBgra, canvasSize, x, y, 0xFF, 0xFF, 0xFF, (byte)Math.Round(250 * hCov));
+                }
+                else if (sdf < haloW + shadowPad)
+                {
+                    float sh = 1f - (sdf - haloW - 0.75f) / shadowPad;
                     if (sh > 0f)
-                        BlendPixelBgra(canvasBgra, canvasSize, x, y, 0x00, 0x00, 0x00, (byte)Math.Round(115 * sh * sh));
+                        BlendPixelBgra(canvasBgra, canvasSize, x, y, 0x00, 0x00, 0x00, (byte)Math.Round(130 * sh * sh));
                 }
             }
         }
 
-        _ = ringInnerR;
-
-        // 2. For >= 28 px icons when Qubit Vault's Crow USB emblem is available, composite the crisp Crow USB emblem inside the badge,
-        //    plus a tiny bright gold/emerald lock indicator; for tiny 16x16 icons (or headless tests without guiExe), draw a razor-sharp vector padlock!
-        if (qvEmblemBgra256 is not null && canvasSize >= 28)
-        {
-            int inset = Math.Max(2, (int)Math.Round(badgeSize * 0.12));
-            int embSz = Math.Max(8, badgeSize - inset * 2);
-            byte[] scaledEmb = ResizeBgraBilinear(qvEmblemBgra256, 256, 256, embSz, embSz);
-            int ex0 = bx0 + (badgeSize - embSz) / 2;
-            int ey0 = by0 + (badgeSize - embSz) / 2;
-
-            for (int yy = 0; yy < embSz; yy++)
-            {
-                int dstY = ey0 + yy;
-                if (dstY < 0 || dstY >= canvasSize) continue;
-                for (int xx = 0; xx < embSz; xx++)
-                {
-                    int dstX = ex0 + xx;
-                    if (dstX < 0 || dstX >= canvasSize) continue;
-                    int sOff = (yy * embSz + xx) * 4;
-                    byte a = scaledEmb[sOff + 3];
-                    if (a == 0) continue;
-                    BlendPixelBgra(canvasBgra, canvasSize, dstX, dstY, scaledEmb[sOff], scaledEmb[sOff + 1], scaledEmb[sOff + 2], a);
-                }
-            }
-        }
-        else
-        {
-            DrawCrispVectorPadlock(canvasBgra, canvasSize, cx, cy, badgeSize);
-        }
+        DrawBrightGoldVectorPadlock(canvasBgra, canvasSize, cx, cy, badgeSize);
     }
 
-    private static void DrawCrispVectorPadlock(byte[] canvasBgra, int canvasSize, float cx, float cy, int badgeSize)
+    private static void DrawBrightGoldVectorPadlock(byte[] canvasBgra, int canvasSize, float cx, float cy, int badgeSize)
     {
-        // Body: crisp bright silver-white & violet keyhole padlock centered in the badge
-        float bodyW = badgeSize * 0.48f;
-        float bodyH = badgeSize * 0.38f;
+        float bodyW = badgeSize * 0.52f;
+        float bodyH = badgeSize * 0.41f;
         float bodyCy = cy + badgeSize * 0.11f;
-        float bodyRad = Math.Max(1f, badgeSize * 0.08f);
+        float bodyTop = bodyCy - bodyH * 0.5f;
+        float bodyRad = MathF.Max(1.0f, badgeSize * 0.085f);
 
-        float shackleR = badgeSize * 0.165f;
-        float shackleStroke = Math.Max(1.2f, badgeSize * 0.085f);
-        float shackleCy = bodyCy - bodyH * 0.5f - shackleR * 0.35f;
+        float shackleR = bodyW * 0.31f;
+        float shackleStroke = MathF.Max(1.25f, badgeSize * 0.095f);
+        float shackleArchCy = bodyTop - shackleR * 0.18f;
 
-        int xMin = Math.Max(0, (int)(cx - badgeSize * 0.45f));
-        int xMax = Math.Min(canvasSize - 1, (int)(cx + badgeSize * 0.45f));
-        int yMin = Math.Max(0, (int)(cy - badgeSize * 0.45f));
-        int yMax = Math.Min(canvasSize - 1, (int)(cy + badgeSize * 0.45f));
+        int xMin = Math.Max(0, (int)(cx - badgeSize * 0.46f));
+        int xMax = Math.Min(canvasSize - 1, (int)(cx + badgeSize * 0.46f));
+        int yMin = Math.Max(0, (int)(cy - badgeSize * 0.46f));
+        int yMax = Math.Min(canvasSize - 1, (int)(cy + badgeSize * 0.46f));
 
         for (int y = yMin; y <= yMax; y++)
         {
@@ -186,35 +228,57 @@ public static class AppIconBadger
                 float px = x + 0.5f;
                 float py = y + 0.5f;
 
-                // Shackle arch above lock body
-                if (py <= bodyCy - bodyH * 0.35f)
+                // 1. Cream-gold padlock shackle (top semicircular arch + vertical legs down into lock body)
+                if (py <= bodyTop + shackleStroke * 0.6f)
                 {
                     float dx = px - cx;
-                    float dy = py - shackleCy;
-                    float dist = MathF.Sqrt(dx * dx + dy * dy);
-                    float ringSdf = MathF.Abs(dist - shackleR) - shackleStroke * 0.5f;
-                    if (dy <= shackleR * 0.45f && ringSdf < 0.75f)
+                    float ringSdf;
+                    if (py <= shackleArchCy)
+                    {
+                        float dy = py - shackleArchCy;
+                        float dist = MathF.Sqrt(dx * dx + dy * dy);
+                        ringSdf = MathF.Abs(dist - shackleR) - shackleStroke * 0.5f;
+                    }
+                    else
+                    {
+                        ringSdf = MathF.Abs(MathF.Abs(dx) - shackleR) - shackleStroke * 0.5f;
+                    }
+
+                    if (ringSdf < 0.75f)
                     {
                         float cov = Math.Clamp(0.75f - ringSdf, 0f, 1f);
-                        BlendPixelBgra(canvasBgra, canvasSize, x, y, 0xFF, 0xF5, 0xF3, (byte)Math.Round(255 * cov));
+                        // Warm cream-gold shackle (#FEF3C7)
+                        BlendPixelBgra(canvasBgra, canvasSize, x, y, 0xC7, 0xF3, 0xFE, (byte)Math.Round(255 * cov));
                     }
                 }
 
-                // Padlock body
+                // 2. Bright Gold Padlock Body (#FCD34D fill + #F59E0B warm amber edge + dark keyhole)
                 float bSdf = SignedDistanceRoundedBox(px - cx, py - bodyCy, bodyW * 0.5f, bodyH * 0.5f, bodyRad);
                 if (bSdf < 0.75f)
                 {
                     float cov = Math.Clamp(0.75f - bSdf, 0f, 1f);
-                    // Keyhole cutout in Qubit Violet (#7C3AED)
+                    float inward = -bSdf;
                     float khDx = px - cx;
-                    float khDy = py - bodyCy;
-                    bool inKeyhole = (khDx * khDx + (khDy + bodyH * 0.06f) * (khDy + bodyH * 0.06f)) <= MathF.Pow(Math.Max(1.0f, badgeSize * 0.06f), 2)
-                        || (MathF.Abs(khDx) <= Math.Max(0.8f, badgeSize * 0.035f) && khDy >= -bodyH * 0.05f && khDy <= bodyH * 0.28f);
+                    float khDy = py - (bodyCy - bodyH * 0.04f);
+                    float khR = MathF.Max(1.0f, bodyW * 0.115f);
+                    bool inKeyhole = (khDx * khDx + khDy * khDy) <= (khR * khR)
+                        || (MathF.Abs(khDx) <= khR * 0.58f && khDy >= 0f && khDy <= bodyH * 0.27f);
 
                     if (inKeyhole && badgeSize >= 14)
-                        BlendPixelBgra(canvasBgra, canvasSize, x, y, 0x5B, 0x1D, 0x3B, (byte)Math.Round(255 * cov));
+                    {
+                        // Deep obsidian keyhole (#1E1238)
+                        BlendPixelBgra(canvasBgra, canvasSize, x, y, 0x38, 0x12, 0x1E, (byte)Math.Round(255 * cov));
+                    }
+                    else if (inward < MathF.Max(0.9f, badgeSize * 0.025f))
+                    {
+                        // Rich amber gold bevel (#F59E0B)
+                        BlendPixelBgra(canvasBgra, canvasSize, x, y, 0x0B, 0x9E, 0xF5, (byte)Math.Round(255 * cov));
+                    }
                     else
-                        BlendPixelBgra(canvasBgra, canvasSize, x, y, 0xFF, 0xD8, 0xEC, (byte)Math.Round(255 * cov));
+                    {
+                        // Bright high-visibility Gold fill (#FCD34D)
+                        BlendPixelBgra(canvasBgra, canvasSize, x, y, 0x4D, 0xD3, 0xFC, (byte)Math.Round(255 * cov));
+                    }
                 }
             }
         }
